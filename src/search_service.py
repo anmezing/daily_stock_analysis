@@ -11,6 +11,7 @@ A股自选股智能分析系统 - 搜索服务模块
 4. 搜索结果缓存和格式化
 """
 
+import html
 import logging
 import os
 import re
@@ -476,11 +477,20 @@ class SerpAPISearchProvider(BaseSearchProvider):
     
     文档：https://serpapi.com/baidu-search-api?utm_source=github_daily_stock_analysis
     """
+
+    supports_stock_lookup = True
     
     def __init__(self, api_keys: List[str]):
         super().__init__(api_keys, "SerpAPI")
     
-    def _do_search(self, query: str, api_key: str, max_results: int, days: int = 7) -> SearchResponse:
+    def _do_search(
+        self,
+        query: str,
+        api_key: str,
+        max_results: int,
+        days: int = 7,
+        stock_code: Optional[str] = None,
+    ) -> SearchResponse:
         """执行 SerpAPI 搜索"""
         try:
             from serpapi import GoogleSearch
@@ -506,13 +516,17 @@ class SerpAPISearchProvider(BaseSearchProvider):
                 tbs = "qdr:y"  # 过去一年
 
             # 使用 Google 搜索 (获取 Knowledge Graph, Answer Box 等)
+            # 美股代码或纯英文查询自动切换美区英文参数，即使 stock_name 是中文映射（如 "英伟达"）也不回落中国区
+            is_us_target = bool(stock_code and get_market_for_stock(stock_code) == "us")
+            is_cjk_query = bool(re.search(r"[\u4e00-\u9fff]", query or ""))
+            use_us_locale = is_us_target or (not is_cjk_query)
             params = {
                 "engine": "google",
                 "q": query,
                 "api_key": api_key,
-                "google_domain": "google.com.hk", # 使用香港谷歌，中文支持较好
-                "hl": "zh-cn",  # 中文界面
-                "gl": "cn",     # 中国地区偏好
+                "google_domain": "google.com" if use_us_locale else "google.com.hk",
+                "hl": "en" if use_us_locale else "zh-cn",
+                "gl": "us" if use_us_locale else "cn",
                 "tbs": tbs,     # 时间范围限制
                 "num": max_results # 请求的结果数量，注意：Google API有时不严格遵守
             }
@@ -610,36 +624,71 @@ class SerpAPISearchProvider(BaseSearchProvider):
 
             # 4. 解析 Organic Results (自然搜索结果)
             organic_results = response.get('organic_results', [])
+            _skip_scrape_domains = (
+                "seekingalpha.com",
+                "forbes.com",
+                "wsj.com",
+                "bloomberg.com",
+                "ft.com",
+                "barrons.com",
+                "nytimes.com",
+                "reuters.com",
+                "facebook.com",
+                "instagram.com",
+                "x.com",
+                "twitter.com",
+                "linkedin.com",
+                "reddit.com",
+                "youtube.com",
+                "tiktok.com",
+                "barchart.com",
+                "kalkine.ca",
+                "whitecase.com",
+                "marketscreener.com",
+                "investing.com",
+                "yahoo.com",
+            )
+            scrape_attempts = 0
+            valid_organic_count = 0
 
-            for item in organic_results[:max_results]:
+            for item in organic_results:
+                if valid_organic_count >= max_results:
+                    break
+                clean_title = html.unescape(str(item.get('title', '') or '')).strip()
+                if not clean_title or "META_TITLE_QUOTE" in clean_title.upper():
+                    continue
                 link = item.get('link', '')
-                snippet = item.get('snippet', '')
-
-                # 增强：如果需要，解析网页正文
-                # 策略：如果摘要太短，或者为了获取更多信息，可以请求网页
-                # 这里我们对所有结果尝试获取正文，但为了性能，仅获取前1000字符
-                content = ""
-                if link:
-                   try:
-                       fetched_content = fetch_url_content(link, timeout=5)
-                       if fetched_content:
-                           # 如果获取到了正文，将其拼接到 snippet 中，或者替换 snippet
-                           # 这里选择拼接，保留原摘要
-                           content = fetched_content
-                           if len(content) > 500:
-                               snippet = f"{snippet}\n\n【网页详情】\n{content[:500]}..."
-                           else:
-                               snippet = f"{snippet}\n\n【网页详情】\n{content}"
-                   except Exception as e:
-                       logger.debug(f"[SerpAPI] Fetch content failed: {e}")
+                snippet = html.unescape(str(item.get('snippet', '') or '')).strip()
+                domain_l = self._extract_domain(link).lower() if link else ""
+                should_scrape = (
+                    bool(link)
+                    and len(snippet) < 160
+                    and scrape_attempts < 2
+                    and not any(
+                        domain_l == d or domain_l.endswith("." + d)
+                        for d in _skip_scrape_domains
+                    )
+                )
+                if should_scrape:
+                    scrape_attempts += 1
+                    try:
+                        fetched_content = fetch_url_content(link, timeout=2)
+                        if fetched_content:
+                            if len(fetched_content) > 500:
+                                snippet = f"{snippet}\n\n【网页详情】\n{fetched_content[:500]}..."
+                            else:
+                                snippet = f"{snippet}\n\n【网页详情】\n{fetched_content}"
+                    except Exception as e:
+                        logger.debug(f"[SerpAPI] Fetch content failed: {e}")
 
                 results.append(SearchResult(
-                    title=item.get('title', ''),
+                    title=clean_title,
                     snippet=snippet[:1000], # 限制总长度
                     url=link,
                     source=item.get('source', self._extract_domain(link)),
                     published_date=item.get('date'),
                 ))
+                valid_organic_count += 1
 
             return SearchResponse(
                 query=query,
@@ -1834,12 +1883,12 @@ class RSSNewsProvider(BaseSearchProvider):
 
         results: List[SearchResult] = []
         for item in root.iter("item"):
-            title = (item.findtext("title") or "").strip()
+            title = html.unescape((item.findtext("title") or "").strip())
             link = (item.findtext("link") or "").strip()
-            if not title or not link:
+            if not title or not link or "META_TITLE_QUOTE" in title.upper():
                 continue
             source_el = item.find("source")
-            source = (source_el.text or "").strip() if source_el is not None else "Google News"
+            source = html.unescape((source_el.text or "").strip()) if source_el is not None else "Google News"
             results.append(
                 SearchResult(
                     title=title,
@@ -1866,11 +1915,14 @@ class RSSNewsProvider(BaseSearchProvider):
 
     @staticmethod
     def _clean_description(value: Optional[str]) -> str:
-        """去掉 RSS description 里的 HTML 标签，截断过长摘要。"""
+        """去掉 RSS description 里的 HTML 标签与实体字符，截断过长摘要。"""
         if not value:
             return ""
         text = re.sub(r"<[^>]+>", " ", value)
+        text = html.unescape(text).replace("\xa0", " ")
         text = re.sub(r"\s+", " ", text).strip()
+        if "META_TITLE_QUOTE" in text.upper():
+            text = re.sub(r"(?i)META_TITLE_QUOTE", "", text).strip()
         return text[:300]
 
 
@@ -3376,6 +3428,10 @@ class SearchService:
         dropped_future = 0
 
         for item in response.results:
+            clean_title = html.unescape(str(item.title or "")).replace("\xa0", " ").strip()
+            if not clean_title or "META_TITLE_QUOTE" in clean_title.upper():
+                continue
+            clean_snippet = html.unescape(str(item.snippet or "")).replace("\xa0", " ").strip()
             published = self._normalize_news_publish_date(item.published_date)
             if published is None:
                 dropped_unknown += 1
@@ -3389,8 +3445,8 @@ class SearchService:
 
             filtered.append(
                 SearchResult(
-                    title=item.title,
-                    snippet=item.snippet,
+                    title=clean_title,
+                    snippet=clean_snippet,
                     url=item.url,
                     source=item.source,
                     published_date=published.isoformat(),
@@ -3433,12 +3489,16 @@ class SearchService:
             return response
 
         normalized_results: List[SearchResult] = []
-        for item in response.results[:max_results]:
+        for item in response.results:
+            clean_title = html.unescape(str(item.title or "")).replace("\xa0", " ").strip()
+            if not clean_title or "META_TITLE_QUOTE" in clean_title.upper():
+                continue
+            clean_snippet = html.unescape(str(item.snippet or "")).replace("\xa0", " ").strip()
             normalized_date = self._normalize_news_publish_date(item.published_date)
             normalized_results.append(
                 SearchResult(
-                    title=item.title,
-                    snippet=item.snippet,
+                    title=clean_title,
+                    snippet=clean_snippet,
                     url=item.url,
                     source=item.source,
                     published_date=(
@@ -3446,6 +3506,8 @@ class SearchService:
                     ),
                 )
             )
+            if len(normalized_results) >= max_results:
+                break
 
         return SearchResponse(
             query=response.query,
@@ -3486,8 +3548,11 @@ class SearchService:
             # 如果提供了关键词，直接使用关键词作为查询
             query = " ".join(focus_keywords)
         elif is_foreign:
-            # 港股/美股使用英文搜索关键词
-            query = f"{stock_name} {stock_code} stock latest news"
+            # 港股/美股使用英文搜索关键词；美股若映射了中文译名（如"英伟达"），用纯英文代码避免污染英文检索
+            if get_market_for_stock(stock_code) == "us" and re.search(r"[\u4e00-\u9fff]", stock_name or ""):
+                query = f"{stock_code} stock latest news"
+            else:
+                query = f"{stock_name} {stock_code} stock latest news"
         else:
             # 默认主查询：股票名称 + 核心关键词
             query = f"{stock_name} {stock_code} 股票 最新消息"
@@ -3758,17 +3823,28 @@ class SearchService:
 
         # --- Phase 2: search-engine dimensions (with strict_freshness / tavily_topic) ---
         if is_foreign:
+            has_cjk_name = bool(re.search(r"[\u4e00-\u9fff]", stock_name or ""))
+            if market == "us" and has_cjk_name:
+                subject_with_code = f"{stock_code} stock"
+                subject_primary = f"{stock_code} stock"
+            else:
+                subject_with_code = f"{stock_name} {stock_code}".strip()
+                subject_primary = (
+                    f"{stock_name} {stock_code}".strip()
+                    if (market == "us" and stock_code and stock_code.upper() not in (stock_name or "").upper())
+                    else stock_name
+                )
             search_dimensions = [
                 {
                     'name': 'latest_news',
-                    'query': f"{stock_name} {stock_code} latest news events",
+                    'query': f"{subject_with_code} latest news events",
                     'desc': '最新消息',
                     'tavily_topic': 'news',
                     'strict_freshness': True,
                 },
                 {
                     'name': 'market_analysis',
-                    'query': f"{stock_name} analyst rating target price report",
+                    'query': f"{subject_primary} analyst rating target price report",
                     'desc': '机构分析',
                     'tavily_topic': None,
                     'strict_freshness': False,
@@ -3776,8 +3852,8 @@ class SearchService:
                 {
                     'name': 'risk_check',
                     'query': (
-                        f"{stock_name} {stock_code} index performance outlook tracking error"
-                        if is_index_etf else f"{stock_name} risk insider selling lawsuit litigation"
+                        f"{subject_with_code} index performance outlook tracking error"
+                        if is_index_etf else f"{subject_primary} risk insider selling lawsuit litigation"
                     ),
                     'desc': '风险排查',
                     'tavily_topic': None if is_index_etf else 'news',
@@ -3786,8 +3862,8 @@ class SearchService:
                 {
                     'name': 'earnings',
                     'query': (
-                        f"{stock_name} {stock_code} index performance composition outlook"
-                        if is_index_etf else f"{stock_name} earnings revenue profit growth forecast"
+                        f"{subject_with_code} index performance composition outlook"
+                        if is_index_etf else f"{subject_primary} earnings revenue profit growth forecast"
                     ),
                     'desc': '业绩预期',
                     'tavily_topic': None,
@@ -3796,9 +3872,9 @@ class SearchService:
                 {
                     'name': 'industry',
                     'query': (
-                        f"{stock_name} {stock_code} index sector allocation holdings"
+                        f"{subject_with_code} index sector allocation holdings"
                         if is_index_etf else (
-                            f"{stock_name} industry competitors market share outlook "
+                            f"{subject_primary} industry competitors market share outlook "
                             f"{_BACKGROUND_SOURCE_EXCLUSIONS}"
                         )
                     ),

@@ -17,6 +17,7 @@ Everything here is pure computation: no network, no LLM, no database.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
@@ -52,6 +53,49 @@ def _empty_text(value: Any) -> bool:
         normalized = value.strip()
         return normalized in ("", "-", "—", "N/A", "n/a", "NA", "null", "None", "待补充", "无")
     return False
+
+
+_PRICE_NUM_TOKEN = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+_LEADING_PRICE_RE = re.compile(
+    rf"(?<![A-Za-z0-9_.,])(?:[\$¥￥]\s*)?({_PRICE_NUM_TOKEN})"
+    rf"(?:\s*(?:[-~–—至到])\s*(?:[\$¥￥]\s*)?({_PRICE_NUM_TOKEN}))?"
+    r"(?![\s]*[,0-9]|[\s]*(?:分钟|小时|个|日|天|周|月|年|分|秒|%|成|股|倍|档|层|批|次))"
+)
+
+
+def _extract_price_bounds(value: Any) -> Optional[Tuple[float, float]]:
+    """Extract the first plausible (low, high) price token from a sniper point value."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = _to_float(value)
+        return (num, num) if (num is not None and num > 0) else None
+    text = str(value).strip()
+    if _empty_text(text):
+        return None
+    for match in _LEADING_PRICE_RE.finditer(text):
+        g1 = match.group(1).replace(",", "") if match.group(1) else None
+        g2 = match.group(2).replace(",", "") if match.group(2) else None
+        low = _to_float(g1)
+        high = _to_float(g2) if g2 else low
+        if low is not None and low > 0 and high is not None and high > 0:
+            return (min(low, high), max(low, high))
+    return None
+
+
+def _detect_currency_suffix(value: Any) -> str:
+    text = str(value or "")
+    for unit in (" 美元", "美元", " 港元", "港元", " 元", "元"):
+        if unit in text:
+            return unit if unit.startswith(" ") else f" {unit}"
+    return ""
+
+
+def _derive_long_stop_below(anchor_low: float, atr: Optional[float]) -> float:
+    eff_atr = atr if (atr is not None and atr > 0) else (anchor_low * 0.025)
+    raw = min(anchor_low - 0.8 * eff_atr, anchor_low * 0.985)
+    floored = max(0.01, anchor_low * 0.92, raw)
+    return round(min(floored, max(0.01, anchor_low * 0.992)), 2)
 
 
 def compute_atr(history: Sequence[Dict[str, Any]], period: int = 14) -> Optional[float]:
@@ -524,6 +568,102 @@ def apply_trade_plan_fallback(
             cur_tp = _to_float(merged_watch.get("take_profit_1"))
             if ref_cost and ref_cost > 0 and ref_tp and (cur_tp is None or cur_tp < ref_cost * 1.01):
                 merged_watch["take_profit_1"] = _round_price(ref_tp)
+        elif decision_type != "sell":
+            # Flat long-entry geometric invariants:
+            # 1) pullback_buy_low <= pullback_buy_high, and hard_stop MUST sit strictly below pullback_buy_low
+            #    (fixes inverted LLM outputs such as pullback=[120, 124] with stop=126.79).
+            # 2) breakout_stop < breakout_buy < breakout_target.
+            # 3) take_profit_1 > pullback_buy_high (and > breakout_buy on breakout-only plans).
+            plan_atr = _to_float(plan.get("atr"))
+            pb_low = _to_float(merged_watch.get("pullback_buy_low"))
+            pb_high = _to_float(merged_watch.get("pullback_buy_high"))
+            if pb_low and pb_high and pb_low > pb_high:
+                pb_low, pb_high = pb_high, pb_low
+                merged_watch["pullback_buy_low"] = _round_price(pb_low)
+                merged_watch["pullback_buy_high"] = _round_price(pb_high)
+            cur_stop = _to_float(merged_watch.get("hard_stop"))
+            if pb_low and pb_low > 0 and (cur_stop is None or cur_stop >= pb_low):
+                cur_stop = _derive_long_stop_below(pb_low, plan_atr)
+                merged_watch["hard_stop"] = cur_stop
+
+            bo_buy = _to_float(merged_watch.get("breakout_buy"))
+            if bo_buy and bo_buy > 0:
+                bo_atr = plan_atr if (plan_atr and plan_atr > 0) else (bo_buy * 0.025)
+                bo_stop = _to_float(merged_watch.get("breakout_stop"))
+                if bo_stop is None or bo_stop >= bo_buy or (bo_buy - bo_stop) / bo_buy > 0.12:
+                    merged_watch["breakout_stop"] = _derive_long_stop_below(bo_buy, bo_atr)
+                bo_tp = _to_float(merged_watch.get("breakout_target"))
+                if bo_tp is None or bo_tp <= bo_buy * 1.015:
+                    merged_watch["breakout_target"] = _round_price(max(bo_buy + 2.0 * bo_atr, bo_buy * 1.04))
+
+            cur_tp1 = _to_float(merged_watch.get("take_profit_1"))
+            if pb_high and pb_high > 0:
+                eff_atr = plan_atr if (plan_atr and plan_atr > 0) else (pb_high * 0.025)
+                if cur_tp1 is None or cur_tp1 <= pb_high * 1.01:
+                    cur_tp1 = _round_price(max(pb_high + 1.5 * eff_atr, pb_high * 1.03))
+                    merged_watch["take_profit_1"] = cur_tp1
+            elif bo_buy and bo_buy > 0:
+                if cur_tp1 is None or cur_tp1 <= bo_buy * 1.015:
+                    merged_watch["take_profit_1"] = merged_watch.get("breakout_target")
+
+            # Reconcile human-readable sniper_points so report never displays stop_loss >= buy point
+            ideal_b = _extract_price_bounds(sniper.get("ideal_buy"))
+            sec_b = _extract_price_bounds(sniper.get("secondary_buy"))
+            stop_b = _extract_price_bounds(sniper.get("stop_loss"))
+            tp_b = _extract_price_bounds(sniper.get("take_profit"))
+            buy_bounds = [b for b in (ideal_b, sec_b) if b is not None]
+            unit = (
+                _detect_currency_suffix(sniper.get("stop_loss"))
+                or _detect_currency_suffix(sniper.get("ideal_buy"))
+                or _detect_currency_suffix(sniper.get("secondary_buy"))
+                or _detect_currency_suffix(sniper.get("take_profit"))
+            )
+            if buy_bounds and stop_b is not None:
+                stop_val = stop_b[0]
+                lowest_entry = min(b[0] for b in buy_bounds)
+                primary_b = ideal_b if ideal_b is not None else sec_b
+                if primary_b is not None and stop_val >= primary_b[0]:
+                    watch_stop = _to_float(merged_watch.get("hard_stop"))
+                    fixed_sniper_stop = (
+                        watch_stop
+                        if (watch_stop is not None and 0 < watch_stop < lowest_entry)
+                        else _derive_long_stop_below(lowest_entry, plan_atr)
+                    )
+                    sniper["stop_loss"] = f"{fixed_sniper_stop:.2f}{unit}"
+                    if pb_low is None or fixed_sniper_stop < pb_low:
+                        merged_watch["hard_stop"] = fixed_sniper_stop
+                    tp_num_stop = _to_float(trade_plan.get("stop_loss"))
+                    if tp_num_stop is not None and tp_num_stop >= lowest_entry:
+                        trade_plan["stop_loss"] = fixed_sniper_stop
+                elif (
+                    ideal_b is not None
+                    and sec_b is not None
+                    and sec_b[0] <= stop_val < ideal_b[0]
+                ):
+                    watch_stop = _to_float(merged_watch.get("hard_stop"))
+                    pb_sniper_stop = (
+                        watch_stop
+                        if (watch_stop is not None and 0 < watch_stop < sec_b[0])
+                        else _derive_long_stop_below(sec_b[0], plan_atr)
+                    )
+                    is_breakout_ideal = bool(bo_buy and ideal_b[0] >= bo_buy * 0.985)
+                    if is_breakout_ideal:
+                        sniper["stop_loss"] = f"{pb_sniper_stop:.2f}{unit}（突破仓止损 {stop_val:.2f}）"
+                    else:
+                        sniper["stop_loss"] = f"{pb_sniper_stop:.2f}{unit}"
+                    tp_num_stop = _to_float(trade_plan.get("stop_loss"))
+                    if tp_num_stop is not None and tp_num_stop >= sec_b[0]:
+                        trade_plan["stop_loss"] = pb_sniper_stop
+
+            if buy_bounds and tp_b is not None:
+                highest_entry = max(b[1] for b in buy_bounds)
+                if tp_b[1] <= highest_entry:
+                    eff_atr = plan_atr if (plan_atr and plan_atr > 0) else (highest_entry * 0.025)
+                    fixed_tp = round(max(highest_entry + 2.0 * eff_atr, highest_entry * 1.04), 2)
+                    tp_unit = _detect_currency_suffix(sniper.get("take_profit")) or unit
+                    sniper["take_profit"] = f"{fixed_tp:.2f}{tp_unit}"
+
+        battle["sniper_points"] = sniper
         battle["intraday_watch"] = merged_watch
 
     dashboard["battle_plan"] = battle

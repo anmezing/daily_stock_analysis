@@ -82,7 +82,7 @@ class TestAlpacaFetcherAndUSPriorityChain(unittest.TestCase):
         hk_chain = [f.name for f in mgr._get_us_hk_priority_chain("hk00700", daily=True)]
         self.assertNotIn("AlpacaFetcher", hk_chain)
 
-        # US Realtime chain prefers FinnhubFetcher #1, then AlpacaFetcher #2, TwelveData #3, Yfinance #4
+        # US Realtime chain keeps AlpacaFetcher(P1) #1, then promotes FinnhubFetcher(P2) #2 ahead of TwelveData(P2) #3
         us_rt_chain = [
             f.name
             for f in mgr._prefer_realtime_source(
@@ -90,7 +90,7 @@ class TestAlpacaFetcherAndUSPriorityChain(unittest.TestCase):
                 "FinnhubFetcher",
             )
         ]
-        self.assertEqual(us_rt_chain[:2], ["FinnhubFetcher", "AlpacaFetcher"])
+        self.assertEqual(us_rt_chain[:3], ["AlpacaFetcher", "FinnhubFetcher", "TwelveDataFetcher"])
 
     def test_realtime_supplement_skips_alpaca_when_finnhub_succeeds_but_uses_alpaca_when_finnhub_fails(self) -> None:
         fh = MagicMock()

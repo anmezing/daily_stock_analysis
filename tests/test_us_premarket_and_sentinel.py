@@ -1082,6 +1082,319 @@ class TestPositionTrackerSentinelAndTelegramClosedLoop(unittest.TestCase):
                 )
             self.assertEqual(ev_ah_fallback, [])
 
+    def test_live_spcx_and_nvda_twelve_regressions(self):
+        """Regression suite for the 12 live SPCX/NVDA server report & debug-log fixes."""
+        from data_provider.base import DataFetcherManager
+        from data_provider.finnhub_fetcher import FinnhubFetcher
+        from data_provider.realtime_types import RealtimeSource, UnifiedRealtimeQuote
+        from data_provider.twelvedata_fetcher import TwelveDataFetcher, TwelveDataRateLimited
+        from src.core.pipeline import StockAnalysisPipeline
+        from src.core.us_market_intelligence import clear_us_intelligence_caches, fetch_us_macro_calendar_alert
+        from src.notification import NotificationService
+        from src.search_service import RSSNewsProvider, SerpAPISearchProvider
+        from src.stock_analyzer import BuySignal, TrendAnalysisResult, TrendStatus, VolumeStatus
+
+        # 1) FRED release_id=101 (daily target rate update) MUST NOT trigger false FOMC high-risk alert
+        clear_us_intelligence_caches()
+        with patch("src.core.us_market_intelligence.requests.get") as mock_fred_get:
+            rel_resp = MagicMock(status_code=200)
+            rel_resp.json.return_value = {
+                "release_dates": [{"release_id": 101, "release_name": "FOMC Press Release", "date": "2026-12-18"}]
+            }
+            obs_resp = MagicMock(status_code=200)
+            obs_resp.json.return_value = {"observations": [{"value": "0.18"}]}
+            mock_fred_get.side_effect = [rel_resp, obs_resp]
+            cal_1218 = fetch_us_macro_calendar_alert(date(2026, 12, 18), fred_api_key="fred_key_live")
+            self.assertFalse(cal_1218["is_high_risk_day"])
+            self.assertFalse(cal_1218["has_afternoon_fomc"])
+            self.assertEqual(cal_1218["events"], [])
+            # True FOMC decision day (2026-12-09) still triggers
+            mock_fred_get.side_effect = [rel_resp, obs_resp]
+            cal_1209 = fetch_us_macro_calendar_alert(date(2026, 12, 9), fred_api_key="fred_key_live")
+            self.assertTrue(cal_1209["is_high_risk_day"])
+            self.assertTrue(cal_1209["has_afternoon_fomc"])
+
+        # 2) Finnhub & TwelveData skip quote supplementing; RealtimeSource display names never show "降级兜底" for real APIs
+        self.assertIs(FinnhubFetcher.provides_quote_supplements, False)
+        self.assertIs(TwelveDataFetcher.provides_quote_supplements, False)
+        self.assertEqual(NotificationService._SOURCE_DISPLAY_NAMES.get(RealtimeSource.ALPACA.value), "Alpaca")
+        self.assertEqual(NotificationService._SOURCE_DISPLAY_NAMES.get(RealtimeSource.FINNHUB.value), "Finnhub")
+        self.assertEqual(NotificationService._SOURCE_DISPLAY_NAMES.get(RealtimeSource.TWELVEDATA.value), "Twelve Data")
+        self.assertEqual(NotificationService._SOURCE_DISPLAY_NAMES.get(RealtimeSource.YFINANCE.value), "Yahoo Finance")
+
+        # 3) TwelveData shares 429 cooldown across separate production instances
+        td1 = TwelveDataFetcher()
+        td2 = TwelveDataFetcher()
+        td1._available = True
+        td2._available = True
+        td1._api_keys = ["shared-td-key-test-9911"]
+        td2._api_keys = ["shared-td-key-test-9911"]
+        try:
+            td1._cool_down_key("shared-td-key-test-9911")
+            self.assertTrue(td2.is_temporarily_unavailable())
+            with self.assertRaises(TwelveDataRateLimited):
+                td2._request("time_series", {"symbol": "META"})
+        finally:
+            td1._key_cooldown.pop("shared-td-key-test-9911", None)
+
+        # 4) Fundamental pipeline reuses Step-1 realtime_quote without re-running get_realtime_quote
+        mgr = DataFetcherManager(fetchers=[])
+        cached_q = UnifiedRealtimeQuote(
+            code="SPCX",
+            source=RealtimeSource.ALPACA,
+            price=152.12,
+            pe_ratio=42.5,
+            pb_ratio=8.1,
+            total_mv=1.8e12,
+        )
+        with patch.object(mgr, "get_realtime_quote", side_effect=AssertionError("must not re-fetch")) as mock_rt, \
+             patch.object(mgr._us_fundamental_adapter, "get_fundamental_bundle", return_value={"status": "ok", "growth": {}, "earnings": {}, "institution": {}}), \
+             patch.object(mgr._us_yfinance_adapter, "get_fundamental_bundle", return_value={"status": "ok"}):
+            f_ctx = mgr.get_fundamental_context("SPCX", budget_seconds=5.0, realtime_quote=cached_q)
+            mock_rt.assert_not_called()
+            self.assertEqual(f_ctx["valuation"]["data"]["pe_ratio"], 42.5)
+
+        # 5) Pre-market SPCX snapshot alignment: Dec 17 bar (152.40) shifts to yesterday & history,
+        #    clearing yesterday's 148.56 open (< 151.21 low), $17.18B amount, 2.43% turnover, and 0.8676 volume_ratio
+        pipe = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+        pipe.config = SimpleNamespace(enable_realtime_quote=True)
+        pipe.search_service = None
+        pipe.fetcher_manager = MagicMock()
+        stale_fh_quote = UnifiedRealtimeQuote(
+            code="SPCX",
+            name="SPACE EXPLORATION TECHN-CL A",
+            source=RealtimeSource.FINNHUB,
+            price=152.40,
+            pre_close=147.21,
+            open_price=148.56,
+            high=153.00,
+            low=148.10,
+            volume=113_880_000,
+            amount=17_180_000_000.0,
+            volume_ratio=0.8676,
+            turnover_rate=2.43,
+        )
+        ext_pm = {
+            "status": "ok",
+            "data_source": "alpaca_iex_5m",
+            "session_date": "2026-12-18",
+            "prev_regular_close": 152.40,
+            "has_premarket": True,
+            "has_regular": False,
+            "premarket_open": 151.80,
+            "premarket_price": 152.12,
+            "premarket_high": 152.55,
+            "premarket_low": 151.21,
+            "premarket_volume": 450_000,
+            "premarket_vwap": 152.00,
+            "premarket_gap_pct": -0.18,
+            "premarket_rvol": 1.42,
+        }
+        pm_quote = StockAnalysisPipeline._apply_us_extended_to_quote(
+            code="SPCX",
+            stock_name="SPACE EXPLORATION TECHN-CL A",
+            market_session="pre_market",
+            realtime_quote=stale_fh_quote,
+            extended_session=ext_pm,
+        )
+        self.assertEqual(pm_quote.source, RealtimeSource.ALPACA)
+        self.assertAlmostEqual(pm_quote.pre_close, 152.40)
+        self.assertAlmostEqual(pm_quote.change_amount, -0.28)
+        self.assertAlmostEqual(pm_quote.open_price, 151.80)
+        self.assertEqual(pm_quote.volume, 450_000)
+        self.assertAlmostEqual(pm_quote.volume_ratio, 1.42)
+        self.assertLess(pm_quote.turnover_rate, 0.05)  # scaled to premarket volume, NOT yesterday's 2.43%!
+
+        trend_stub = TrendAnalysisResult(
+            code="SPCX",
+            trend_status=TrendStatus.STRONG_BULL,
+            ma_alignment="多头排列",
+            trend_strength=90.0,
+            ma5=149.59,
+            ma10=143.32,
+            ma20=138.36,
+            ma60=130.0,
+            bias_ma5=1.69,
+            bias_ma10=6.1,
+            bias_ma20=9.9,
+            volume_status=VolumeStatus.NORMAL,
+            volume_ratio_5d=1.0,
+            volume_trend="稳定",
+            buy_signal=BuySignal.STRONG_BUY,
+            signal_score=75,
+            signal_reasons=[],
+            risk_factors=[],
+        )
+        raw_db_ctx = {
+            "code": "SPCX",
+            "date": "2026-12-17",
+            "today": {
+                "date": "2026-12-17",
+                "open": 148.56,
+                "high": 153.00,
+                "low": 148.10,
+                "close": 152.40,
+                "volume": 113_880_000,
+                "amount": 17_180_000_000.0,
+                "pct_chg": 3.53,
+            },
+            "yesterday": {"date": "2026-12-16", "close": 147.21, "volume": 95_000_000},
+            "history": [
+                {"date": f"2026-12-{d:02d}", "open": 140.0, "high": 146.0, "low": 139.0, "close": 145.0, "volume": 80_000_000, "pct_chg": 1.0}
+                for d in range(8, 17)
+            ],
+        }
+        with patch("src.core.pipeline.get_market_now", return_value=datetime(2026, 12, 18, 5, 50, tzinfo=_NY_TZ)), \
+             patch("src.core.pipeline.get_market_today", return_value=date(2026, 12, 18)), \
+             patch("src.core.pipeline.is_market_open", return_value=True):
+            enh = pipe._enhance_context(
+                raw_db_ctx,
+                realtime_quote=pm_quote,
+                chip_data=None,
+                trend_result=trend_stub,
+                stock_name="SPACE EXPLORATION TECHN-CL A",
+                extended_session=ext_pm,
+                market_session="pre_market",
+                before_regular_open=True,
+            )
+        self.assertEqual(enh["date"], "2026-12-18")
+        self.assertAlmostEqual(enh["yesterday"]["close"], 152.40)  # Promoted from Dec 17, NOT Dec 16 (147.21)!
+        self.assertEqual(enh["history"][-1]["date"], "2026-12-17")
+        self.assertLessEqual(enh["today"]["low"], enh["today"]["open"])
+        self.assertLessEqual(enh["today"]["open"], enh["today"]["high"])
+        self.assertNotAlmostEqual(enh["today"].get("amount", 0), 17_180_000_000.0)
+        self.assertAlmostEqual(enh["realtime"]["volume_ratio"], 1.42)
+
+        # 6) NVDA inverted stop-loss (pullback=[120, 124], ideal_buy="120.00 美元", stop="126.79 美元") MUST be clamped < 120.00
+        nvda_plan = build_trade_plan(
+            {
+                "market": "us",
+                "today": {"close": 137.77, "ma5": 126.28, "ma10": 128.94, "ma20": 139.63},
+                "history": [
+                    {"high": 141.0, "low": 134.0, "close": 137.5}
+                    for _ in range(16)
+                ],
+                "position_context": {"has_position": False},
+            }
+        )
+        nvda_res = AnalysisResult(
+            code="NVDA",
+            name="英伟达",
+            sentiment_score=42,
+            trend_prediction="震荡偏空",
+            operation_advice="观望",
+            decision_type="hold",
+            dashboard={
+                "data_perspective": {
+                    "chip_structure": {
+                        "profit_ratio": None,
+                        "avg_cost": None,
+                        "concentration": None,
+                        "chip_health": None,
+                    }
+                },
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "120.00 美元（下方Put墙支撑位）",
+                        "secondary_buy": "130.40 美元（盘前VWAP/关键回踩位）",
+                        "stop_loss": "126.79 美元",
+                        "take_profit": "165.31 美元",
+                    },
+                    "intraday_watch": {
+                        "playbook_mode": "wait_watch",
+                        "breakout_buy": 139.63,
+                        "pullback_buy_low": 120.00,
+                        "pullback_buy_high": 124.00,
+                        "hard_stop": 126.79,
+                        "take_profit_1": 165.31,
+                        "min_rvol": 1.3,
+                    },
+                },
+            },
+        )
+        apply_trade_plan_fallback(nvda_res, nvda_plan)
+        fixed_watch = nvda_res.dashboard["battle_plan"]["intraday_watch"]
+        self.assertLess(fixed_watch["hard_stop"], 120.00)
+        fixed_stop_str = nvda_res.dashboard["battle_plan"]["sniper_points"]["stop_loss"]
+        self.assertIn("美元", fixed_stop_str)
+        self.assertLess(float(fixed_stop_str.split()[0]), 120.00)
+
+        # 7) Report template hides null US chip_structure completely (no "🚨None")
+        notif = NotificationService.__new__(NotificationService)
+        notif._report_summary_only = False
+        notif._history_compare_cache = {}
+        with patch("src.notification.get_config", return_value=SimpleNamespace(report_renderer_enabled=False)):
+            md_report = notif.generate_dashboard_report([nvda_res], report_date="2026-12-18")
+        self.assertNotIn("🚨None", md_report)
+        self.assertNotIn("**筹码**:", md_report)
+
+        # 8) GoogleNewsRSS drops META_TITLE_QUOTE & decodes &nbsp;; SerpAPI uses gl=us, hl=en for US English queries
+        rss = RSSNewsProvider()
+        xml_payload = b"""<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item><title>META_TITLE_QUOTE - Yahoo Finance</title><link>https://finance.yahoo.com/x</link><description>META_TITLE_QUOTE &amp;nbsp;&amp;nbsp; Yahoo</description></item>
+          <item><title>Nvidia Blackwell Ultra Demand Surges &amp;amp; Beats</title><link>https://example.com/nvda</link><description>Strong AI capex &amp;nbsp;&amp;nbsp; outlook</description><source>Reuters</source></item>
+        </channel></rss>"""
+        with patch("src.search_service.requests.get", return_value=MagicMock(content=xml_payload, raise_for_status=lambda: None)):
+            rss_resp = rss._do_search("NVDA news", "rss-no-key", max_results=5)
+        self.assertEqual(len(rss_resp.results), 1)
+        self.assertEqual(rss_resp.results[0].title, "Nvidia Blackwell Ultra Demand Surges & Beats")
+        self.assertNotIn("&nbsp;", rss_resp.results[0].snippet)
+
+        serp = SerpAPISearchProvider(["fake-serp-key"])
+        captured_params = {}
+
+        class _FakeGoogleSearch:
+            def __init__(self, params):
+                captured_params.update(params)
+
+            def get_dict(self):
+                return {
+                    "organic_results": [
+                        {
+                            "title": "SeekingAlpha Paywall Article",
+                            "link": "https://seekingalpha.com/article/123",
+                            "snippet": "Short snippet",
+                        }
+                    ]
+                }
+
+        with patch.dict(sys.modules, {"serpapi": SimpleNamespace(GoogleSearch=_FakeGoogleSearch)}), \
+             patch("src.search_service.fetch_url_content", side_effect=AssertionError("must skip anti-bot domain")):
+            serp_resp = serp.search("英伟达 NVDA risk lawsuit", max_results=5, days=3, stock_code="NVDA")
+        self.assertTrue(serp_resp.success)
+        self.assertEqual(captured_params.get("gl"), "us")
+        self.assertEqual(captured_params.get("hl"), "en")
+        self.assertEqual(captured_params.get("google_domain"), "google.com")
+
+        # 9) Adversarial audit regression checks: thousands-comma prices, MA120/EMA21/15分钟/52周, and 02:30 ET overnight stale quote guard
+        from src.core.trade_plan import _extract_price_bounds
+
+        self.assertEqual(_extract_price_bounds("$1,250.50"), (1250.5, 1250.5))
+        self.assertEqual(_extract_price_bounds("1,200~1,250 元"), (1200.0, 1250.0))
+        self.assertEqual(_extract_price_bounds("回踩 MA120（130.40 美元）"), (130.4, 130.4))
+        self.assertEqual(_extract_price_bounds("回踩 EMA21（130.40 美元）"), (130.4, 130.4))
+        self.assertEqual(_extract_price_bounds("开盘 15 分钟站稳 152.00 美元"), (152.0, 152.0))
+        self.assertEqual(_extract_price_bounds("突破 52 周高点 155.00 美元"), (155.0, 155.0))
+
+        # At 02:30 ET Friday (before 04:00 ET pre-market open), stale Thursday quote MUST NOT duplicate Thursday bar onto Friday
+        with patch("src.core.pipeline.get_market_now", return_value=datetime(2026, 12, 18, 2, 30, tzinfo=_NY_TZ)), \
+             patch("src.core.pipeline.get_market_today", return_value=date(2026, 12, 18)), \
+             patch("src.core.pipeline.is_market_open", return_value=True):
+            enh_overnight = pipe._enhance_context(
+                raw_db_ctx,
+                realtime_quote=stale_fh_quote,
+                chip_data=None,
+                trend_result=trend_stub,
+                stock_name="SPACE EXPLORATION TECHN-CL A",
+                extended_session={"status": "prev_close_only", "has_premarket": False, "has_regular": False},
+                market_session="closed",
+                before_regular_open=True,
+            )
+        self.assertEqual(enh_overnight["date"], "2026-12-17")
+        self.assertAlmostEqual(enh_overnight["yesterday"]["close"], 147.21)
+        self.assertNotIn("realtime", enh_overnight)
+
 
 if __name__ == "__main__":
     unittest.main()

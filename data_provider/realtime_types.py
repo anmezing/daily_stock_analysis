@@ -102,6 +102,9 @@ class RealtimeSource(Enum):
     STOOQ = "stooq"                 # Stooq 美股兜底
     TWELVEDATA = "twelvedata"       # Twelve Data 美港股 API 数据源
     ALPACA = "alpaca"               # Alpaca Market Data v2 美股官方数据源
+    FINNHUB = "finnhub"             # Finnhub 美股实时行情源
+    ALPHAVANTAGE = "alphavantage"   # Alpha Vantage 美股行情源
+    YFINANCE = "yfinance"           # Yahoo Finance 美港股行情源
     LONGBRIDGE = "longbridge"       # 长桥 OpenAPI 美港股兜底
     IBKR = "ibkr"                   # Interactive Brokers 券商数据源
     FALLBACK = "fallback"           # 降级兜底

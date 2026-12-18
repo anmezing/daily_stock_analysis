@@ -310,10 +310,42 @@ class IntradaySentinelService:
                             entry["hard_stop"] = best_saved
             elif pos_now.get("status") == "flat":
                 state["position_trails"].pop(sym, None)
+            if not pos_now.get("has_position") and entry["decision_type"] != "sell":
+                pb_l = _safe_float(entry.get("pullback_buy_low"))
+                pb_h = _safe_float(entry.get("pullback_buy_high"))
+                if pb_l and pb_h and pb_l > pb_h:
+                    pb_l, pb_h = pb_h, pb_l
+                    entry["pullback_buy_low"] = pb_l
+                    entry["pullback_buy_high"] = pb_h
+                h_stop = _safe_float(entry.get("hard_stop"))
+                if pb_l and pb_l > 0 and (h_stop is None or h_stop >= pb_l):
+                    entry["hard_stop"] = round(max(0.01, pb_l * 0.972), 2)
+                bo_b = _safe_float(entry.get("breakout_buy"))
+                if bo_b and bo_b > 0:
+                    bo_s = _safe_float(entry.get("breakout_stop"))
+                    if bo_s is None or bo_s >= bo_b or (bo_b - bo_s) / bo_b > 0.12:
+                        entry["breakout_stop"] = round(max(0.01, bo_b * 0.972), 2)
+                    bo_t = _safe_float(entry.get("breakout_target"))
+                    if bo_t is None or bo_t <= bo_b * 1.015:
+                        entry["breakout_target"] = round(bo_b * 1.05, 2)
+                tp_1 = _safe_float(entry.get("take_profit_1"))
+                if pb_h and pb_h > 0 and (tp_1 is None or tp_1 <= pb_h * 1.01):
+                    entry["take_profit_1"] = round(pb_h * 1.04, 2)
+                elif not pb_l and bo_b and bo_b > 0 and (tp_1 is None or tp_1 <= bo_b * 1.015):
+                    entry["take_profit_1"] = entry.get("breakout_target")
             state["watches"][sym] = entry
             self._save_state(state)
+            bo_tp_suffix = (
+                f" bo_tp={entry['breakout_target']}"
+                if (
+                    not pos_now.get("has_position")
+                    and entry.get("breakout_buy")
+                    and entry.get("breakout_target")
+                )
+                else ""
+            )
             logger.info(
-                "[IntradaySentinel] 已挂载 %s 盘中盯盘单: mode=%s breakout=%s pullback=[%s,%s] stop=%s tp1=%s",
+                "[IntradaySentinel] 已挂载 %s 盘中盯盘单: mode=%s breakout=%s pullback=[%s,%s] stop=%s tp1=%s%s",
                 sym,
                 entry["playbook_mode"],
                 entry["breakout_buy"],
@@ -321,6 +353,7 @@ class IntradaySentinelService:
                 entry["pullback_buy_high"],
                 entry["hard_stop"],
                 entry["take_profit_1"],
+                bo_tp_suffix,
             )
             return entry
 
@@ -864,8 +897,22 @@ class IntradaySentinelService:
                     and f"{sym}:breakout_buy" not in alerts_sent
                 ):
                     alerts_sent[f"{sym}:breakout_buy"] = now_ts
-                    stop_ref = _safe_float(watch.get("breakout_stop")) or hard_stop or round(price * 0.965, 2)
-                    tp_ref = _safe_float(watch.get("breakout_target")) or tp1 or round(price * 1.06, 2)
+                    raw_bo_stop = _safe_float(watch.get("breakout_stop"))
+                    stop_ref = (
+                        raw_bo_stop
+                        if (raw_bo_stop and 0 < raw_bo_stop < price and (price - raw_bo_stop) / price <= 0.12)
+                        else (
+                            hard_stop
+                            if (hard_stop and 0 < hard_stop < price and (price - hard_stop) / price <= 0.12)
+                            else round(price * 0.965, 2)
+                        )
+                    )
+                    raw_bo_tp = _safe_float(watch.get("breakout_target"))
+                    tp_ref = (
+                        raw_bo_tp
+                        if (raw_bo_tp and raw_bo_tp > price * 1.015)
+                        else (tp1 if (tp1 and tp1 > price * 1.015) else round(price * 1.06, 2))
+                    )
                     sizing = calculate_position_sizing(
                         price,
                         stop_ref,
@@ -893,8 +940,12 @@ class IntradaySentinelService:
                         and f"{sym}:pullback_buy" not in alerts_sent
                     ):
                         alerts_sent[f"{sym}:pullback_buy"] = now_ts
-                        stop_ref = hard_stop or round(pb_low * 0.975, 2)
-                        tp_ref = tp1 or round(price * 1.05, 2)
+                        stop_ref = (
+                            hard_stop
+                            if (hard_stop and 0 < hard_stop < min(price, pb_low))
+                            else round(min(price, pb_low) * 0.975, 2)
+                        )
+                        tp_ref = tp1 if (tp1 and tp1 > price * 1.015) else round(price * 1.05, 2)
                         sizing = calculate_position_sizing(
                             price,
                             stop_ref,

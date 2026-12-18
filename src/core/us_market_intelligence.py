@@ -61,12 +61,14 @@ _FOMC_DECISION_DATES = {
 }
 
 # FRED official release_id -> event label
+# NOTE: Do NOT include release_id=101 ("FOMC Press Release"): FRED updates daily
+# target-rate series (DFEDTARU/DFEDTARL) under rid=101 on every business day.
+# Actual 8x/year FOMC rate decision days are covered by _FOMC_DECISION_DATES above.
 _FRED_HIGH_IMPACT_RELEASES: Dict[int, Tuple[str, str]] = {
     10: ("美国 CPI 通胀数据", "08:30 ET"),
     50: ("美国非农就业报告 (NFP)", "08:30 ET"),
     54: ("美国 PCE 核心通胀数据", "08:30 ET"),
     53: ("美国 GDP 初值/修正值", "08:30 ET"),
-    101: ("美联储 FOMC 利率决议", "14:00 ET"),
 }
 
 # Built-in US sector buckets for instant correlation / concentration risk control
@@ -608,10 +610,8 @@ def fetch_us_macro_calendar_alert(
                     if rid in _FRED_HIGH_IMPACT_RELEASES:
                         label, t_str = _FRED_HIGH_IMPACT_RELEASES[rid]
                         desc = f"{label} ({t_str})"
-                        if desc not in events and not (rid == 101 and has_1400_fomc):
+                        if desc not in events:
                             events.append(desc)
-                            if rid == 101:
-                                has_1400_fomc = True
         except Exception as exc:
             logger.debug("[USIntel] FRED releases/dates skipped: %s", exc)
 

@@ -664,13 +664,39 @@ class HistoryService:
                     "",
                 ])
             # 筹码结构
-            if chip_data:
-                chip_health = chip_data.get('chip_health', 'N/A')
-                chip_emoji = "✅" if chip_health == "健康" else ("⚠️" if chip_health == "一般" else "🚨")
-                report_lines.extend([
-                    f"**筹码**: 获利比例 {chip_data.get('profit_ratio', 'N/A')} | 平均成本 {chip_data.get('avg_cost', 'N/A')} | 集中度 {chip_data.get('concentration', 'N/A')} {chip_emoji}{chip_health}",
-                    "",
-                ])
+            if chip_data and isinstance(chip_data, dict):
+                _empty_chip_tokens = {None, "", "N/A", "n/a", "NA", "null", "None", "不适用", "-"}
+                profit_ratio = chip_data.get('profit_ratio')
+                avg_cost = chip_data.get('avg_cost')
+                concentration = chip_data.get('concentration')
+                raw_chip_health = chip_data.get('chip_health')
+                is_agent_zero_placeholder = (
+                    avg_cost in (0, 0.0, "0", "0.0")
+                    and concentration in (0, 0.0, "0", "0.0")
+                    and (raw_chip_health is None or str(raw_chip_health).strip() in _empty_chip_tokens)
+                )
+                has_real_chip = (not is_agent_zero_placeholder) and any(
+                    (str(val).strip() if isinstance(val, str) else val) not in _empty_chip_tokens
+                    for val in (profit_ratio, avg_cost, concentration, raw_chip_health)
+                )
+                if has_real_chip:
+                    chip_health = (
+                        str(raw_chip_health).strip()
+                        if (raw_chip_health is not None and str(raw_chip_health).strip() not in _empty_chip_tokens)
+                        else "N/A"
+                    )
+                    chip_emoji = (
+                        "✅" if chip_health == "健康"
+                        else ("⚠️" if chip_health == "一般" else ("🚨" if chip_health != "N/A" else ""))
+                    )
+                    health_suffix = f" {chip_emoji}{chip_health}" if chip_health != "N/A" else ""
+                    pr_disp = profit_ratio if (profit_ratio is not None and str(profit_ratio).strip() not in _empty_chip_tokens) else 'N/A'
+                    ac_disp = avg_cost if (avg_cost is not None and str(avg_cost).strip() not in _empty_chip_tokens) else 'N/A'
+                    cc_disp = concentration if (concentration is not None and str(concentration).strip() not in _empty_chip_tokens) else 'N/A'
+                    report_lines.extend([
+                        f"**筹码**: 获利比例 {pr_disp} | 平均成本 {ac_disp} | 集中度 {cc_disp}{health_suffix}",
+                        "",
+                    ])
 
         # ========== 作战计划 ==========
         battle = dashboard.get('battle_plan', {}) if dashboard else {}

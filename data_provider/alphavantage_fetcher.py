@@ -32,6 +32,8 @@ class AlphaVantageFetcher(BaseFetcher):
 
     name = "AlphaVantageFetcher"
     priority = int(os.getenv("ALPHAVANTAGE_PRIORITY", "3"))
+    # Alpha Vantage GLOBAL_QUOTE 不含估值倍数/换手率/量比且免费档仅 25 次/天，不用于次级补字段
+    provides_quote_supplements = False
 
     def __init__(self):
         from src.config import get_config
@@ -164,7 +166,7 @@ class AlphaVantageFetcher(BaseFetcher):
 
         return UnifiedRealtimeQuote(
             code=symbol,
-            source=RealtimeSource.FALLBACK,
+            source=RealtimeSource.ALPHAVANTAGE,
             price=price,
             change_pct=round(change_pct, 2) if change_pct is not None else None,
             change_amount=round(float(gq.get("09. change", 0)), 4),

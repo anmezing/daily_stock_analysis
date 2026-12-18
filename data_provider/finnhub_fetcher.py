@@ -34,6 +34,8 @@ class FinnhubFetcher(BaseFetcher):
 
     name = "FinnhubFetcher"
     priority = int(os.getenv("FINNHUB_PRIORITY", "2"))
+    # Finnhub /quote 不含估值倍数、换手率或量比，不参与主源成功后的次级补字段请求
+    provides_quote_supplements = False
     # 免费档 60 calls/min/Key；429 只冷却当前 Key
     RATE_LIMIT_COOLDOWN_SECONDS = 60
 
@@ -268,7 +270,7 @@ class FinnhubFetcher(BaseFetcher):
 
         return UnifiedRealtimeQuote(
             code=symbol,
-            source=RealtimeSource.FALLBACK,
+            source=RealtimeSource.FINNHUB,
             price=price,
             change_pct=round(change_pct, 2) if change_pct is not None else None,
             change_amount=round(change_amount, 4) if change_amount is not None else None,

@@ -11,6 +11,7 @@ TwelveDataFetcher - Twelve Data API 数据源 (Priority 2)
 
 import logging
 import os
+from threading import RLock
 import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -59,16 +60,27 @@ def _is_retryable_request_error(exc: BaseException) -> bool:
     return isinstance(exc, (requests.RequestException, DataFetchError))
 
 
+_SHARED_STATE_LOCK = RLock()
+_SHARED_KEY_COOLDOWN: Dict[str, float] = {}
+_SHARED_DEAD_KEYS: set = set()
+_SHARED_UNSUPPORTED_ENDPOINTS: Dict[str, float] = {}
+_SHARED_SYMBOL_CACHE: Dict[str, str] = {}
+_SHARED_STOCK_NAME_CACHE: Dict[str, str] = {}
+_SHARED_KEY_INDEX: int = 0
+
+
 class TwelveDataFetcher(BaseFetcher):
     """Twelve Data 美股/港股 API 数据源。"""
 
     name = "TwelveDataFetcher"
     priority = int(os.getenv("TWELVEDATA_PRIORITY", "2"))
+    # 免费档仅 8 次/分钟/Key：只作为主力行情链候选，不参与主源成功后的次级补字段消耗额度
+    provides_quote_supplements = False
 
     BASE_URL = "https://api.twelvedata.com"
     DEFAULT_TIMEOUT = 10
     _FALSEY_VALUES = {"0", "false", "no", "off"}
-    # 某个接口被套餐限制后，多久内不再尝试（进程内）
+    # 某个接口被套餐限制后，多久内不再尝试（进程内全局共享）
     UNSUPPORTED_ENDPOINT_TTL_SECONDS = 3600
     # 免费档限流窗口：8 credits/分钟/Key。命中 429 后只冷却该 Key，
     # 有多个 Key 时继续用下一个（多账号的额度是独立的）。
@@ -76,15 +88,16 @@ class TwelveDataFetcher(BaseFetcher):
 
     def __init__(self):
         self._api_keys: List[str] = []
+        self._isolated_state = False
         self._key_index = 0
-        self._key_cooldown: Dict[str, float] = {}
-        self._dead_keys: set = set()
+        self._key_cooldown: Dict[str, float] = _SHARED_KEY_COOLDOWN
+        self._dead_keys: set = _SHARED_DEAD_KEYS
         self._available: Optional[bool] = None
         self._timeout_seconds = self.DEFAULT_TIMEOUT
         self._us_hk_enable = True
-        self._symbol_cache: Dict[str, str] = {}
-        self._stock_name_cache: Dict[str, str] = {}
-        self._unsupported_endpoints: Dict[str, float] = {}
+        self._symbol_cache: Dict[str, str] = _SHARED_SYMBOL_CACHE
+        self._stock_name_cache: Dict[str, str] = _SHARED_STOCK_NAME_CACHE
+        self._unsupported_endpoints: Dict[str, float] = _SHARED_UNSUPPORTED_ENDPOINTS
 
     @property
     def _api_key(self) -> str:
@@ -95,6 +108,12 @@ class TwelveDataFetcher(BaseFetcher):
     def _api_key(self, value: str) -> None:
         key = (value or "").strip()
         self._api_keys = [key] if key else []
+        # 测试辅助赋值时自动隔离冷却字典，避免跨单测互相污染
+        self._isolated_state = True
+        self._key_index = 0
+        self._key_cooldown = {}
+        self._dead_keys = set()
+        self._unsupported_endpoints = {}
 
     def _load_runtime_config(self) -> None:
         raw_keys = (os.getenv("TWELVEDATA_API_KEYS") or "").strip()
@@ -376,34 +395,41 @@ class TwelveDataFetcher(BaseFetcher):
 
     def _next_available_key(self, *, advance: bool = True) -> Optional[str]:
         """轮询返回下一个未冷却/未失效的 Key；全部不可用时返回 None。"""
+        global _SHARED_KEY_INDEX
         if not self._api_keys:
             return None
-        now = time.time()
-        total = len(self._api_keys)
-        for offset in range(total):
-            index = (self._key_index + offset) % total
-            key = self._api_keys[index]
-            if key in self._dead_keys:
-                continue
-            until = self._key_cooldown.get(key, 0.0)
-            if until > now:
-                continue
-            if advance:
-                self._key_index = (index + 1) % total
-            return key
-        return None
+        with _SHARED_STATE_LOCK:
+            now = time.time()
+            total = len(self._api_keys)
+            base_idx = self._key_index if self._isolated_state else _SHARED_KEY_INDEX
+            for offset in range(total):
+                index = (base_idx + offset) % total
+                key = self._api_keys[index]
+                if key in self._dead_keys:
+                    continue
+                until = self._key_cooldown.get(key, 0.0)
+                if until > now:
+                    continue
+                if advance:
+                    next_idx = (index + 1) % total
+                    self._key_index = next_idx
+                    if not self._isolated_state:
+                        _SHARED_KEY_INDEX = next_idx
+                return key
+            return None
 
     def _cool_down_key(self, api_key: str) -> None:
         """单个 Key 进入冷却；只在该 Key 首次命中时记一条日志。"""
-        now = time.time()
-        if self._key_cooldown.get(api_key, 0.0) > now:
-            return
-        self._key_cooldown[api_key] = now + self.RATE_LIMIT_COOLDOWN_SECONDS
-        remaining_keys = sum(
-            1
-            for key in self._api_keys
-            if key not in self._dead_keys and self._key_cooldown.get(key, 0.0) <= now
-        )
+        with _SHARED_STATE_LOCK:
+            now = time.time()
+            if self._key_cooldown.get(api_key, 0.0) > now:
+                return
+            self._key_cooldown[api_key] = now + self.RATE_LIMIT_COOLDOWN_SECONDS
+            remaining_keys = sum(
+                1
+                for key in self._api_keys
+                if key not in self._dead_keys and self._key_cooldown.get(key, 0.0) <= now
+            )
         logger.warning(
             "[TwelveDataFetcher] Key %s 触发免费档限流（429），冷却 %ss；仍有 %d/%d 个 Key 可用",
             self._mask_key(api_key),
@@ -414,18 +440,20 @@ class TwelveDataFetcher(BaseFetcher):
 
     def _endpoint_unsupported(self, endpoint: str) -> bool:
         """该接口是否在 TTL 内被判定为套餐不支持。"""
-        marked_at = self._unsupported_endpoints.get(endpoint)
-        if marked_at is None:
-            return False
-        if time.time() - marked_at >= self.UNSUPPORTED_ENDPOINT_TTL_SECONDS:
-            self._unsupported_endpoints.pop(endpoint, None)
-            return False
-        return True
+        with _SHARED_STATE_LOCK:
+            marked_at = self._unsupported_endpoints.get(endpoint)
+            if marked_at is None:
+                return False
+            if time.time() - marked_at >= self.UNSUPPORTED_ENDPOINT_TTL_SECONDS:
+                self._unsupported_endpoints.pop(endpoint, None)
+                return False
+            return True
 
     def _mark_endpoint_unsupported(self, endpoint: str, reason: str) -> None:
-        if self._endpoint_unsupported(endpoint):
-            return
-        self._unsupported_endpoints[endpoint] = time.time()
+        with _SHARED_STATE_LOCK:
+            if self._endpoint_unsupported(endpoint):
+                return
+            self._unsupported_endpoints[endpoint] = time.time()
         logger.info(
             "[TwelveDataFetcher] 接口 %s 不可用（%s），%ss 内不再尝试",
             endpoint,

@@ -1103,12 +1103,21 @@ class DataFetcherManager:
 
     @staticmethod
     def _prefer_realtime_source(fetchers: List[BaseFetcher], preferred_name: str) -> List[BaseFetcher]:
-        """把指定数据源提到实时链路首位（其余顺序不变）。"""
-        preferred = [f for f in fetchers if f.name == preferred_name]
-        if not preferred:
+        """在已排序链路中把指定源提到同级/低优先级 API 源之前，但不越过原本已在前方的更高优先级源，也不拉起末尾兜底源。"""
+        pref_indices = [idx for idx, f in enumerate(fetchers) if f.name == preferred_name]
+        if not pref_indices:
             return fetchers
-        rest = [f for f in fetchers if f.name != preferred_name]
-        return preferred + rest
+        first_pref_idx = pref_indices[0]
+        preferred = [f for f in fetchers if f.name == preferred_name]
+        pref_prio = min(getattr(f, "priority", 99) for f in preferred)
+        ahead_higher = [
+            f
+            for idx, f in enumerate(fetchers)
+            if idx < first_pref_idx and f.name != preferred_name and getattr(f, "priority", 99) < pref_prio
+        ]
+        ahead_ids = {id(f) for f in ahead_higher}
+        remaining = [f for f in fetchers if f.name != preferred_name and id(f) not in ahead_ids]
+        return ahead_higher + preferred + remaining
 
     @staticmethod
     def _fetcher_supports_code(fetcher: BaseFetcher, stock_code: str) -> bool:
@@ -2290,7 +2299,8 @@ class DataFetcherManager:
     def get_fundamental_context(
         self,
         stock_code: str,
-        budget_seconds: Optional[float] = None
+        budget_seconds: Optional[float] = None,
+        realtime_quote: Any = None,
     ) -> Dict[str, Any]:
         """
         Aggregate fundamental blocks with fail-open semantics.
@@ -2348,16 +2358,19 @@ class DataFetcherManager:
             nonlocal remaining_seconds
             remaining_seconds = max(0.0, remaining_seconds - consumed_ms / 1000.0)
 
-        valuation_timeout = min(fetch_timeout, remaining_seconds)
-        if valuation_timeout > 0:
-            quote_payload, valuation_err, valuation_ms = self._run_with_retry(
-                lambda: self.get_realtime_quote(stock_code),
-                valuation_timeout,
-                "fundamental_valuation",
-            )
-            _consume_budget(valuation_ms)
+        if realtime_quote is not None:
+            quote_payload, valuation_err, valuation_ms = realtime_quote, None, 0
         else:
-            quote_payload, valuation_err, valuation_ms = None, "fundamental stage timeout", 0
+            valuation_timeout = min(fetch_timeout, remaining_seconds)
+            if valuation_timeout > 0:
+                quote_payload, valuation_err, valuation_ms = self._run_with_retry(
+                    lambda: self.get_realtime_quote(stock_code),
+                    valuation_timeout,
+                    "fundamental_valuation",
+                )
+                _consume_budget(valuation_ms)
+            else:
+                quote_payload, valuation_err, valuation_ms = None, "fundamental stage timeout", 0
 
         valuation_payload = {
             "pe_ratio": getattr(quote_payload, "pe_ratio", None) if quote_payload else None,

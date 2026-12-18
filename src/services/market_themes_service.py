@@ -136,18 +136,57 @@ def _format_return(value: Optional[float]) -> str:
     return "N/A" if value is None else f"{value:+.2f}%"
 
 
-def _download_closes_via_twelvedata(symbols: List[str]) -> Dict[str, List[float]]:
-    """Fallback when Yahoo rate-limits: reuse the configured Twelve Data keys."""
+def _download_closes_via_alpaca(symbols: List[str]) -> Dict[str, List[float]]:
+    """High-quota fallback (200 calls/min) for US sector/benchmark ETFs before Twelve Data."""
     try:
-        from data_provider.twelvedata_fetcher import TwelveDataFetcher
+        from data_provider.alpaca_fetcher import AlpacaFetcher
 
-        fetcher = TwelveDataFetcher()
+        fetcher = AlpacaFetcher()
         if not fetcher.is_api_ready():
             return {}
         result: Dict[str, List[float]] = {}
         for symbol in symbols:
+            if fetcher.is_temporarily_unavailable():
+                break
+            if not fetcher.supports_code(symbol):
+                continue
             try:
-                frame, _ = fetcher.get_daily_data(symbol, days=260)
+                frame = fetcher.get_daily_data(symbol, days=260)
+                if isinstance(frame, tuple):
+                    frame = frame[0]
+                if frame is None or getattr(frame, "empty", True):
+                    continue
+                series = frame["close"].dropna()
+                closes = [float(item) for item in series.tolist() if _to_float(item)]
+                if len(closes) >= 2:
+                    result[symbol] = closes
+            except Exception:
+                continue
+        return result
+    except Exception as exc:
+        logger.debug("[市场热点] Alpaca 兜底失败: %s", exc)
+        return {}
+
+
+def _download_closes_via_twelvedata(symbols: List[str]) -> Dict[str, List[float]]:
+    """Fallback when Yahoo & Alpaca cannot cover symbols: reuse configured Twelve Data keys."""
+    result: Dict[str, List[float]] = _download_closes_via_alpaca(symbols)
+    remaining = [sym for sym in symbols if sym not in result]
+    if not remaining:
+        return result
+    try:
+        from data_provider.twelvedata_fetcher import TwelveDataFetcher
+
+        fetcher = TwelveDataFetcher()
+        if not fetcher.is_api_ready() or fetcher.is_temporarily_unavailable():
+            return result
+        for symbol in remaining:
+            if fetcher.is_temporarily_unavailable():
+                break
+            try:
+                frame = fetcher.get_daily_data(symbol, days=260)
+                if isinstance(frame, tuple):
+                    frame = frame[0]
                 if frame is None or getattr(frame, "empty", True):
                     continue
                 series = frame["close"].dropna()
@@ -159,7 +198,7 @@ def _download_closes_via_twelvedata(symbols: List[str]) -> Dict[str, List[float]
         return result
     except Exception as exc:
         logger.debug("[市场热点] Twelve Data 兜底失败: %s", exc)
-        return {}
+        return result
 
 
 class MarketThemesService:
@@ -209,7 +248,7 @@ class MarketThemesService:
             try:
                 closes_by_symbol = self._fallback_fetcher(symbols) or {}
                 if closes_by_symbol:
-                    logger.info("[市场热点] %s 已切换到 Twelve Data 兜底", market)
+                    logger.info("[市场热点] %s 已切换到 API 行情源兜底", market)
             except Exception as exc:
                 logger.debug("[市场热点] %s 兜底失败: %s", market, exc)
 

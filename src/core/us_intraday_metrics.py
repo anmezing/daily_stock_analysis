@@ -338,6 +338,7 @@ def analyze_us_intraday_bars(
 
     # --- Pre-market block ---
     if not pre_df.empty:
+        pm_open = _safe_float(pre_df["Open"].iloc[0])
         pm_price = _safe_float(pre_df["Close"].iloc[-1])
         pm_high = _safe_float(pd.to_numeric(pre_df["High"], errors="coerce").max())
         pm_low = _safe_float(pd.to_numeric(pre_df["Low"], errors="coerce").min())
@@ -355,6 +356,7 @@ def analyze_us_intraday_bars(
             pm_gap_pct = round((pm_price - resolved_prev_close) / resolved_prev_close * 100.0, 2)
         payload.update(
             {
+                "premarket_open": _round_opt(pm_open, 2),
                 "premarket_price": _round_opt(pm_price, 2),
                 "premarket_high": _round_opt(pm_high, 2),
                 "premarket_low": _round_opt(pm_low, 2),

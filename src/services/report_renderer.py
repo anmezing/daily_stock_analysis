@@ -48,6 +48,51 @@ def _escape_md(text: str) -> str:
     return text.replace("*", "\\*").replace("_", "\\_")
 
 
+_SOURCE_DISPLAY_NAMES = {
+    "tencent": "腾讯财经",
+    "akshare_em": "东方财富",
+    "akshare_sina": "新浪财经",
+    "akshare_qq": "腾讯财经",
+    "efinance": "东方财富(efinance)",
+    "tushare": "Tushare Pro",
+    "sina": "新浪财经",
+    "alpaca": "Alpaca",
+    "finnhub": "Finnhub",
+    "twelvedata": "Twelve Data",
+    "alphavantage": "Alpha Vantage",
+    "yfinance": "Yahoo Finance",
+    "longbridge": "长桥 OpenAPI",
+    "ibkr": "IBKR",
+    "stooq": "Stooq",
+    "fallback": "降级兜底",
+}
+
+
+def _display_source_name(raw_source: Any) -> str:
+    key = str(raw_source or "N/A").strip()
+    return _SOURCE_DISPLAY_NAMES.get(key, key or "N/A")
+
+
+def _has_real_chip_data(chip_data: Any) -> bool:
+    if not isinstance(chip_data, dict) or not chip_data:
+        return False
+    empty_tokens = {None, "", "N/A", "n/a", "NA", "null", "None", "不适用", "-"}
+    pr = chip_data.get("profit_ratio")
+    ac = chip_data.get("avg_cost")
+    cc = chip_data.get("concentration")
+    ch = chip_data.get("chip_health")
+    if (
+        ac in (0, 0.0, "0", "0.0")
+        and cc in (0, 0.0, "0", "0.0")
+        and (ch is None or str(ch).strip() in empty_tokens)
+    ):
+        return False
+    return any(
+        (str(v).strip() if isinstance(v, str) else v) not in empty_tokens
+        for v in (pr, ac, cc, ch)
+    )
+
+
 def _clean_sniper_value(val: Any) -> str:
     """Format sniper point value for display (strip label prefixes)."""
     if val is None:
@@ -161,6 +206,8 @@ def render(
         "failed_count": failed_count,
         "escape_md": _escape_md,
         "clean_sniper": _clean_sniper_value,
+        "display_source": _display_source_name,
+        "has_real_chip": _has_real_chip_data,
         "failed_checks": failed_checks,
         "history_by_code": {},
     }

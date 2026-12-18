@@ -11,7 +11,7 @@
 
 | 当前价 | 量比 | 换手率 | 行情来源 |
 |-------|------|--------|----------|
-| {{ snapshot.get('price', 'N/A') }} | {{ snapshot.get('volume_ratio', 'N/A') }} | {{ snapshot.get('turnover_rate', 'N/A') }} | {{ snapshot.get('source', 'N/A') }} |
+| {{ snapshot.get('price', 'N/A') }} | {{ snapshot.get('volume_ratio', 'N/A') }} | {{ snapshot.get('turnover_rate', 'N/A') }} | {{ display_source(snapshot.get('source', 'N/A')) if display_source is defined else snapshot.get('source', 'N/A') }} |
 {% endif %}
 
 {% endif %}

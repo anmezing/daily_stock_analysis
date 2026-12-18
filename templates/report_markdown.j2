@@ -110,8 +110,8 @@
 {% endif %}
 
 {% set chip_data = data_persp.get('chip_structure', {}) %}
-{% if chip_data %}
-**筹码**: 获利比例 {{ chip_data.get('profit_ratio', 'N/A') }} | 平均成本 {{ chip_data.get('avg_cost', 'N/A') }} | 集中度 {{ chip_data.get('concentration', 'N/A') }} {{ chip_data.get('chip_health', 'N/A') }}
+{% if has_real_chip is defined and has_real_chip(chip_data) %}
+**筹码**: 获利比例 {{ chip_data.get('profit_ratio') if chip_data.get('profit_ratio') is not none else 'N/A' }} | 平均成本 {{ chip_data.get('avg_cost') if chip_data.get('avg_cost') is not none else 'N/A' }} | 集中度 {{ chip_data.get('concentration') if chip_data.get('concentration') is not none else 'N/A' }}{% if chip_data.get('chip_health') %} {{ chip_data.get('chip_health') }}{% endif %}
 {% endif %}
 {% endif %}
 

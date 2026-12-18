@@ -106,6 +106,7 @@ def _silence_existing_litellm_loggers() -> None:
 IGNORED_WARNING_MARKERS = (
     "inplace keyword",
     "PDEP-8",
+    "Ticker.fast_info",
     # LiteLLM Router 自己的 async 回调 bug，与我们无关，且会在每次冷却时重复刷屏
     "was never awaited",
 )

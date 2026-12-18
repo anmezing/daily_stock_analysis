@@ -16,6 +16,7 @@
 
 import logging
 import random
+import re
 import time
 from threading import BoundedSemaphore, RLock, Thread
 from abc import ABC, abstractmethod
@@ -216,6 +217,10 @@ def is_kc_cy_stock(code: str) -> bool:
     return c.startswith("688") or c.startswith("30")
 
 
+_EXCHANGE_PREFIX_RE = re.compile(r'^(?:NASDAQ|NYSE|AMEX|ARCA|BATS|OTC):', re.IGNORECASE)
+_US_CLASS_HYPHEN_RE = re.compile(r'^([A-Z]{1,5})-([A-Z])$')
+
+
 def canonical_stock_code(code: str) -> str:
     """
     Return the canonical (uppercase) form of a stock code.
@@ -225,12 +230,21 @@ def canonical_stock_code(code: str) -> str:
     consistent case across BOT, WEB UI, API, and CLI paths (Issue #355).
 
     Examples:
-        'aapl'    -> 'AAPL'
-        'AAPL'    -> 'AAPL'
-        '600519'  -> '600519'  (digits are unchanged)
-        'hk00700' -> 'HK00700'
+        'aapl'        -> 'AAPL'
+        'AAPL'        -> 'AAPL'
+        'NASDAQ:NVDA' -> 'NVDA'
+        'brk-b'       -> 'BRK.B'
+        '600519'      -> '600519'  (digits are unchanged)
+        'hk00700'     -> 'HK00700'
     """
-    return (code or "").strip().upper()
+    cleaned = (code or "").strip().upper()
+    if not cleaned:
+        return ""
+    cleaned = _EXCHANGE_PREFIX_RE.sub("", cleaned).strip()
+    m_class = _US_CLASS_HYPHEN_RE.match(cleaned)
+    if m_class:
+        return f"{m_class.group(1)}.{m_class.group(2)}"
+    return cleaned
 
 
 class DataFetchError(Exception):
@@ -1854,6 +1868,44 @@ class DataFetcherManager:
                 logger.warning(f"[{fetcher.name}] 获取宏观快照失败: {e}")
                 continue
         return {}
+
+    def get_us_extended_session(
+        self,
+        stock_code: str,
+        prev_close: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """获取美股盘前/盘中 5 分钟扩展行情快照（含盘前价、VWAP、同刻量比）。"""
+        try:
+            from src.core.us_intraday_metrics import fetch_us_extended_snapshot
+
+            return fetch_us_extended_snapshot(stock_code, prev_close=prev_close)
+        except Exception as exc:
+            logger.debug("[DataFetcherManager] get_us_extended_session failed for %s: %s", stock_code, exc)
+            return {}
+
+    def get_us_options_positioning(
+        self,
+        stock_code: str,
+        spot_price: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """获取美股近期期权多空比与 Call/Put 行权价墙（fail-open）。"""
+        try:
+            from src.core.us_intraday_metrics import fetch_us_options_positioning
+
+            return fetch_us_options_positioning(stock_code, spot_price=spot_price)
+        except Exception as exc:
+            logger.debug("[DataFetcherManager] get_us_options_positioning failed for %s: %s", stock_code, exc)
+            return {}
+
+    def get_us_macro_and_index_context(self) -> Dict[str, Any]:
+        """获取缓存的美股宏观快照（10Y美债/DXY/VIX）+ SPY/QQQ 盘前/盘中状态。"""
+        try:
+            from src.core.us_intraday_metrics import fetch_us_macro_and_index_context
+
+            return fetch_us_macro_and_index_context(fetcher_manager=self)
+        except Exception as exc:
+            logger.debug("[DataFetcherManager] get_us_macro_and_index_context failed: %s", exc)
+            return {}
 
     def get_northbound_flow(self) -> Dict[str, Any]:
         """获取北向资金净流入（亿元）。"""

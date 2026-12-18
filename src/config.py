@@ -599,6 +599,9 @@ class Config:
     agent_event_monitor_enabled: bool = False  # Enable periodic event-driven alert checks in schedule mode
     agent_event_monitor_interval_minutes: int = 5  # Polling interval for event monitor background checks
     agent_event_alert_rules_json: str = ""  # JSON array of serialized EventMonitor rules
+    intraday_sentinel_enabled: bool = False  # Enable US 5-min intraday watch & breaking-news AI sentinel
+    intraday_sentinel_interval_minutes: int = 5  # Polling interval in minutes for IntradaySentinel
+    intraday_anomaly_pct: float = 3.0  # 15-minute move (%) threshold to trigger intraday emergency AI diagnosis
 
     # === 通知配置（可同时配置多个，全部推送）===
 
@@ -878,6 +881,7 @@ class Config:
 
     # Telegram 机器人 - 已有 telegram_bot_token, telegram_chat_id
     telegram_webhook_secret: Optional[str] = None   # Webhook 密钥
+    telegram_bot_polling: str = "auto"              # auto | true | false (getUpdates interactive polling)
 
     # === 配置校验模式 ===
     # CONFIG_VALIDATE_MODE=warn (default): log all issues but always continue startup
@@ -1311,6 +1315,19 @@ class Config:
             agent_event_monitor_enabled=os.getenv('AGENT_EVENT_MONITOR_ENABLED', 'false').lower() == 'true',
             agent_event_monitor_interval_minutes=parse_env_int(os.getenv('AGENT_EVENT_MONITOR_INTERVAL_MINUTES'), 5, field_name='AGENT_EVENT_MONITOR_INTERVAL_MINUTES', minimum=1),
             agent_event_alert_rules_json=os.getenv('AGENT_EVENT_ALERT_RULES_JSON', ''),
+            intraday_sentinel_enabled=cls._resolve_intraday_sentinel_enabled(stock_list),
+            intraday_sentinel_interval_minutes=parse_env_int(
+                os.getenv('INTRADAY_SENTINEL_INTERVAL_MINUTES'),
+                5,
+                field_name='INTRADAY_SENTINEL_INTERVAL_MINUTES',
+                minimum=1,
+            ),
+            intraday_anomaly_pct=parse_env_float(
+                os.getenv('INTRADAY_ANOMALY_PCT'),
+                3.0,
+                field_name='INTRADAY_ANOMALY_PCT',
+                minimum=0.5,
+            ),
             wechat_webhook_url=os.getenv('WECHAT_WEBHOOK_URL'),
             feishu_webhook_url=os.getenv('FEISHU_WEBHOOK_URL'),
             feishu_webhook_secret=os.getenv('FEISHU_WEBHOOK_SECRET'),
@@ -1471,6 +1488,7 @@ class Config:
             wecom_agent_id=os.getenv('WECOM_AGENT_ID'),
             # Telegram
             telegram_webhook_secret=os.getenv('TELEGRAM_WEBHOOK_SECRET'),
+            telegram_bot_polling=(os.getenv('TELEGRAM_BOT_POLLING', 'auto') or 'auto').strip().lower(),
             # Discord 机器人扩展配置
             discord_bot_status=os.getenv('DISCORD_BOT_STATUS', '多市场智能分析 | /help'),
             # 流控配置
@@ -1919,6 +1937,21 @@ class Config:
             or self.searxng_base_urls
             or self.searxng_public_instances_enabled
         )
+
+    @staticmethod
+    def _resolve_intraday_sentinel_enabled(stock_list: List[str]) -> bool:
+        """Resolve INTRADAY_SENTINEL_ENABLED (auto-enabled when US tickers are configured)."""
+        raw = (os.getenv('INTRADAY_SENTINEL_ENABLED') or '').strip().lower()
+        if raw in ('true', '1', 'yes', 'on'):
+            return True
+        if raw in ('false', '0', 'no', 'off'):
+            return False
+        try:
+            from src.core.trading_calendar import get_market_for_stock
+
+            return any(get_market_for_stock(code) == "us" for code in (stock_list or []) if code)
+        except Exception:
+            return False
 
     def refresh_stock_list(self) -> None:
         """

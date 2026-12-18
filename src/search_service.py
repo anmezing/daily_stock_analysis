@@ -3627,7 +3627,8 @@ class SearchService:
         self,
         stock_code: str,
         stock_name: str,
-        max_searches: int = 9
+        max_searches: int = 9,
+        sector_hint: Optional[str] = None,
     ) -> Dict[str, SearchResponse]:
         """
         多维度情报搜索（同时使用多个引擎、多个维度）
@@ -3806,6 +3807,32 @@ class SearchService:
                     'strict_freshness': False,
                 },
             ]
+            if market == "us":
+                search_dimensions.append({
+                    'name': 'macro_policy',
+                    'query': (
+                        "US stock market Federal Reserve CPI jobs tariff export control "
+                        "policy premarket news"
+                    ),
+                    'desc': '当日宏观与政策',
+                    'tavily_topic': 'news',
+                    'strict_freshness': True,
+                    'shared_cache': True,
+                    'market_wide': True,
+                })
+                cleaned_sector = " ".join(str(sector_hint or "").split()).strip()
+                if cleaned_sector and not is_index_etf:
+                    search_dimensions.append({
+                        'name': 'sector_catalyst',
+                        'query': (
+                            f"US {cleaned_sector} stocks catalyst policy capex supply chain news"
+                        ),
+                        'desc': '板块与产业链催化',
+                        'tavily_topic': 'news',
+                        'strict_freshness': True,
+                        'shared_cache': True,
+                        'market_wide': True,
+                    })
         else:
             search_dimensions = [
                 {
@@ -3895,24 +3922,48 @@ class SearchService:
         for dim in search_dimensions:
             if search_count >= max_searches:
                 break
-            
-            # 选择搜索引擎（轮流使用）
+
+            if dim.get('shared_cache'):
+                shared_key = self._cache_key(
+                    f"intel:{dim['name']}:{dim['query']}",
+                    target_per_dimension,
+                    search_days,
+                )
+                cached_shared = self._get_cached(shared_key)
+                if cached_shared is not None:
+                    results[dim['name']] = cached_shared
+                    search_count += 1
+                    logger.info("[情报搜索] %s: 命中共享缓存 (%d 条)", dim['desc'], len(cached_shared.results))
+                    continue
+            else:
+                shared_key = None
+
+            # 选择搜索引擎（轮流使用；全市场/板块检索跳过仅按个股代码查新闻的源）
             available_providers = [p for p in self._providers if p.is_available]
-            if not available_providers:
-                break
-            
-            provider = available_providers[provider_index % len(available_providers)]
+            if dim.get('market_wide'):
+                general_providers = [
+                    p for p in available_providers
+                    if not getattr(p, 'supports_stock_lookup', False)
+                ]
+                if not general_providers:
+                    continue
+                provider = general_providers[provider_index % len(general_providers)]
+            else:
+                if not available_providers:
+                    break
+                provider = available_providers[provider_index % len(available_providers)]
             provider_index += 1
-            
+
             logger.info(f"[情报搜索] {dim['desc']}: 使用 {provider.name}")
 
+            lookup_code = None if dim.get('market_wide') else stock_code
             if isinstance(provider, TavilySearchProvider) and dim.get('tavily_topic'):
                 response = self._provider_search(
                     provider,
                     dim['query'],
                     max_results=provider_max_results,
                     days=search_days,
-                    stock_code=stock_code,
+                    stock_code=lookup_code,
                     topic=dim['tavily_topic'],
                 )
             else:
@@ -3921,7 +3972,7 @@ class SearchService:
                     dim['query'],
                     max_results=provider_max_results,
                     days=search_days,
-                    stock_code=stock_code,
+                    stock_code=lookup_code,
                 )
             if dim.get('strict_freshness'):
                 filtered_response = self._filter_news_response(
@@ -3935,6 +3986,8 @@ class SearchService:
                     response,
                     max_results=target_per_dimension,
                 )
+            if shared_key and filtered_response.success:
+                self._put_cache(shared_key, filtered_response)
             results[dim['name']] = filtered_response
             search_count += 1
             
@@ -4001,6 +4054,8 @@ class SearchService:
         
         # 维度展示顺序
         display_order = [
+            'macro_policy',
+            'sector_catalyst',
             'latest_news',
             'official_announcements',
             'official_filings',
@@ -4017,6 +4072,8 @@ class SearchService:
         ]
 
         _DIM_LABELS = {
+            'macro_policy': '🏛️ 当日宏观与政策',
+            'sector_catalyst': '🔗 板块与产业链催化',
             'latest_news': '📰 最新消息',
             'official_announcements': '📣 官方公告',
             'official_filings': '📄 官方披露',
@@ -4031,6 +4088,19 @@ class SearchService:
             'macro_flows': '🌐 宏观资金',
             'industry': '🏭 行业分析（背景资料）',
         }
+
+        _FRESHNESS_TAG_DIMS = {
+            'macro_policy',
+            'sector_catalyst',
+            'latest_news',
+            'official_announcements',
+            'official_filings',
+            'risk_check',
+            'risk_alerts',
+            'x_signal',
+            'social_sentiment',
+        }
+        today_local = datetime.now().date()
 
         # 只输出有实际结果的维度，跳过搜索失败/无结果的维度，
         # 避免将错误信息（如 "余额不足"、"HTTP 403"）浪费 LLM token。
@@ -4051,7 +4121,18 @@ class SearchService:
 
             lines.append(f"\n{dim_desc} (来源: {resp.provider}):")
             for i, r in enumerate(resp.results[:4], 1):
-                date_str = f" [{r.published_date}]" if r.published_date else ""
+                date_str = ""
+                if r.published_date:
+                    badge = ""
+                    if dim_name in _FRESHNESS_TAG_DIMS:
+                        pub_date = self._normalize_news_publish_date(r.published_date)
+                        if pub_date is not None:
+                            age_days = (today_local - pub_date).days
+                            if age_days <= 1:
+                                badge = " | 近24h新催化"
+                            elif age_days >= 2:
+                                badge = f" | {age_days}天前消息-需核查是否已定价"
+                    date_str = f" [{r.published_date}{badge}]"
                 lines.append(f"  {i}. {r.title}{date_str}")
                 snippet = r.snippet[:150] if len(r.snippet) > 20 else r.snippet
                 lines.append(f"     {snippet}...")

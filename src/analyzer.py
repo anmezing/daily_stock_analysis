@@ -986,22 +986,40 @@ def validate_result_numbers(result: AnalysisResult, context: Dict[str, Any]) -> 
     today = context.get("today") if isinstance(context.get("today"), dict) else {}
     trend = context.get("trend_analysis") if isinstance(context.get("trend_analysis"), dict) else {}
     realtime = context.get("realtime") if isinstance(context.get("realtime"), dict) else {}
+    extended = context.get("extended_session") if isinstance(context.get("extended_session"), dict) else {}
+
+    valid_prices = [
+        num
+        for candidate in (
+            today.get("close"),
+            realtime.get("price"),
+            extended.get("effective_price"),
+            extended.get("premarket_price"),
+            extended.get("regular_price"),
+        )
+        for num in (_to_number(candidate),)
+        if num is not None and num > 0
+    ]
 
     expected = {
-        "current_price": today.get("close") or realtime.get("price"),
+        "current_price": valid_prices[0] if valid_prices else None,
         "ma5": trend.get("ma5") or today.get("ma5"),
         "ma10": trend.get("ma10") or today.get("ma10"),
         "ma20": trend.get("ma20") or today.get("ma20"),
     }
 
     issues: List[str] = []
-    reference_price: Optional[float] = None
+    reference_price: Optional[float] = valid_prices[0] if valid_prices else None
     for key, expected_value in expected.items():
         expected_number = _to_number(expected_value)
-        if key == "current_price":
-            reference_price = expected_number
         reported = _to_number(position.get(key))
         if reported is None or expected_number is None or expected_number <= 0:
+            continue
+        if key == "current_price" and valid_prices:
+            if all(abs(reported - cand) / cand > 0.01 for cand in valid_prices):
+                issues.append("price_mismatch:current_price")
+            else:
+                reference_price = reported
             continue
         if abs(reported - expected_number) / expected_number > 0.01:
             issues.append(f"price_mismatch:{key}")
@@ -1193,11 +1211,20 @@ class GeminiAnalyzer:
                 "take_profit": "目标位"
             },
             "trade_plan": {
-                "buy_trigger": "买入触发条件：必须写清价格区间 + 确认信号（如：回踩 120–122 且缩量收阳）",
-                "wait_condition": "观望条件：什么情况下不买、继续等（如：现价高于 130 不追）",
-                "sell_trigger": "卖出条件：持仓者的止损价、趋势失效信号、分批止盈位",
+                "buy_trigger": "买入触发条件：必须写清具体价格与确认信号（如：开盘15分钟放量站稳盘前高点 140.20 右侧跟进，或回踩 136.50–137.20 支撑企稳分批买入）",
+                "wait_condition": "观望条件：什么情况下不买、继续等（如：无量虚拉高于 143.00 不追，或跌破 135.00 未收回）",
+                "sell_trigger": "卖出条件：持仓者的止损价、趋势失效信号、分批止盈位（若有用户成本价，必须直接锚定成本给出止损与锁利位）",
                 "invalidation": "买入逻辑失效条件：跌破哪个价位 / 出现什么事件就不再持有",
                 "time_stop": "时间止损：持有多少交易日仍不达预期则退出"
+            },
+            "intraday_watch": {
+                "playbook_mode": "gap_and_go/pullback_buy/wait_watch/trim_or_exit",
+                "breakout_buy": 右侧突破买入触发价数值或null,
+                "pullback_buy_low": 回踩低吸区间下沿数值或null,
+                "pullback_buy_high": 回踩低吸区间上沿数值或null,
+                "hard_stop": 硬止损或破位离场价数值或null,
+                "take_profit_1": 第一分批止盈价数值或null,
+                "min_rvol": 突破所需最低同刻量比数值（默认1.3）
             },
             "position_strategy": {
                 "suggested_position": "建议仓位：X成",
@@ -1298,13 +1325,23 @@ class GeminiAnalyzer:
 - 风险排查：profit warning、配股摊薄、融资安排、回购变化、监管调查。
 """,
         "us": """
-## 当前市场规则：美股（USD）
+## 当前市场规则：美股（USD）—— 盘前作战与盘中盯盘交易员规范
 
 - 交易制度：无涨跌停、T+0；注意财报窗口与盘前盘后跳空。
-- 乖离率（(现价 - MA5) / MA5 × 100%）：≤ 5% 安全区；5%~8% 可持有或轻仓并提示回踩更优；> 8% 不宜追高，但强趋势不因此自动看空。
+- 推理优先级（严禁把滞后均线置于隔夜实质催化之上）：
+  1. **催化时效与级别**：先区分标注“近24h新催化”（隔夜盘后至今日盘前未充分消化的政策、宏观数据、财报指引、产业链订单/CapEx）与“几天前已定价旧闻（Priced-in）”。禁止拿已被前日大涨兑现的旧闻追高；也禁止在出现重大新催化+盘前放量突破时，仅因昨日日K均线尚未完全多头排列而机械给观望导致踏空。
+  2. **买盘 vs 卖盘资金真伪**：结合提示中的**盘前/盘中同刻量比（RVOL）**、**现价相对盘前/日内 VWAP 位置**、**20日涨跌日量比与 CMF 资金流**、**期权 Put/Call 比及 Call/Put 行权价墙**综合判断。站稳 VWAP 且同刻量比 ≥ 1.3 代表主动买盘真抢筹；高开但跌破盘前 VWAP 或量比 < 0.7 代表虚拉/派发，开盘勿追。
+  3. **宏观水位与财报生命周期**：结合 10Y 美债收益率、VIX、SPY/QQQ 盘前方向与板块轮动；财报前 1-5 个交易日严控追高仓位（防赌财报），财报发布次日盘前若“业绩+指引双超预期+盘前放量站稳盘前 VWAP”，按财报跳空趋势起点（Earnings Gap & Go）积极制定右侧跟进方案。
+  4. **锚定用户真实持仓**：若提示提供了用户当前持仓与成本均价，`one_sentence` 与 `trade_plan` 必须直接针对该成本价回答“拿住/加仓/上移保本损/止盈/止损”；若为空仓，则聚焦“右侧突破买点 vs 回踩低吸买点 vs 全天放弃”。
+- 乖离率（(现价 - MA5) / MA5 × 100%）：≤ 5% 安全区；5%~8% 可持有或轻仓并提示回踩更优；> 8% 无新催化时不宜追高，但强趋势或近24h重大利好放量跳空（Gap & Go）不因此自动看空或机械死等 MA10 回踩。
 - 趋势：均线趋势重要，但必须结合财报、公司指引、估值与行业主线；不能仅因离均线较远就把强趋势股直接判成看空。
-- 买点：breakout retest、earnings gap hold、前高突破确认、VWAP / 关键均线回踩；不强制 MA5 / MA10 模板。
-- 优先信息源：SEC 披露、财报电话会、公司指引、诉讼与估值。
+- 四种作战剧本与开盘 If-Then 预案（不强制 MA5 / MA10 模板）：
+  - **催化突破跟进（gap_and_go）**：近24h强催化 + 盘前/盘中 RVOL ≥ 1.3 + 站稳盘前 VWAP → 买点用 earnings gap hold、开盘15分钟回踩盘前 VWAP 不破、或放量突破盘前高点/前高突破确认，无需死等日线均线回踩；
+  - **趋势缩量低吸（pullback_buy）**：中期多头与买盘吸筹完好（CMF>0 或涨跌量比>1）→ 买点用 breakout retest、VWAP / 关键均线（MA10/MA20/MA50）或期权 Put 墙支撑回踩企稳；
+  - **观望等待（wait_watch）**：无量虚拉、旧闻已透支、紧贴上方期权 Call 墙且盈亏比 < 1.8、或大盘系统性杀跌 → 明确不追并写出转买触发价；
+  - **减仓/离场（trim_or_exit）**：guidance 下修、实质政策利空、或放量跌破关键支撑且反抽不过 VWAP → 给出明确离场价。
+- 盘中盯盘联动：必须在 `battle_plan.intraday_watch` 中填好供服务器每 5 分钟盯盘使用的精确数值（`breakout_buy`、`pullback_buy_low/high`、`hard_stop`、`take_profit_1`、`min_rvol`）。
+- 优先信息源：SEC 披露、财报电话会、公司指引、宏观政策、诉讼与估值。
 - 风险排查：SEC 重大披露、guidance 下修、insider selling、诉讼/调查、关税与出口管制。
 - 中国政策：仅当 `China exposure` 明确时才提高权重。
 """,
@@ -2216,6 +2253,8 @@ class GeminiAnalyzer:
         regime_block = self._build_market_regime_block(context)
         market_themes_block = self._build_market_themes_block(context)
         relative_strength_block = self._build_relative_strength_block(context)
+        position_block = self._build_position_context_block(context)
+        us_session_flow_block = self._build_us_session_and_flow_block(context)
         
         # Determine currency label based on market
         market = self._resolve_market_context(context).get("market", "cn")
@@ -2247,6 +2286,10 @@ class GeminiAnalyzer:
 {market_themes_block}
 
 {relative_strength_block}
+
+{position_block}
+
+{us_session_flow_block}
 
 ---
 
@@ -2790,18 +2833,154 @@ class GeminiAnalyzer:
         )
         return "\n".join(lines)
 
+    def _build_position_context_block(self, context: Dict[str, Any]) -> str:
+        """Render user's live portfolio position & cost basis when present."""
+        pos = context.get("position_context")
+        if not isinstance(pos, dict) or not pos.get("status"):
+            return ""
+        currency = str(pos.get("currency") or "USD")
+        if pos.get("has_position") and pos.get("avg_cost"):
+            qty = pos.get("quantity")
+            avg_cost = float(pos["avg_cost"])
+            pnl_pct = pos.get("unrealized_pnl_pct")
+            pnl_str = f"{float(pnl_pct):+.2f}%" if pnl_pct is not None else "N/A"
+            return (
+                "## 用户当前真实持仓（决策必须以此为准）\n"
+                f"- 持仓状态：**已持仓** | 数量：{qty} 股 | 成本均价：**{avg_cost:.2f} {currency}** | 当前浮盈亏：**{pnl_str}**\n"
+                "- 决策要求：请直接站在该持仓成本上给出唯一行动指引（继续持有并上移保护损 / 趁强势加仓 / 分批止盈减仓 / 跌破防守位止损），"
+                "并在 `battle_plan.intraday_watch.hard_stop` 与 `take_profit_1` 中填好盘中自动盯盘触发价。"
+            )
+        return (
+            "## 用户当前真实持仓（决策必须以此为准）\n"
+            "- 持仓状态：**空仓待买**\n"
+            "- 决策要求：重点评估今日是否存在高胜率高赔率（盈亏比≥1.8）的开仓机会；"
+            "明确选择“右侧突破跟进”“回踩支撑低吸”或“全天观望不追”，并在 `battle_plan.intraday_watch` 中给出盘中自动盯盘触发价。"
+        )
+
+    def _build_us_session_and_flow_block(self, context: Dict[str, Any]) -> str:
+        """Render US pre-market/intraday extended metrics, money flow, options walls, and macro."""
+        ext = context.get("extended_session") if isinstance(context.get("extended_session"), dict) else {}
+        flow = context.get("money_flow") if isinstance(context.get("money_flow"), dict) else {}
+        opt = context.get("options_positioning") if isinstance(context.get("options_positioning"), dict) else {}
+        us_macro = context.get("us_macro_context") if isinstance(context.get("us_macro_context"), dict) else {}
+
+        sections: List[str] = []
+
+        # 1. US Macro & Index Pre-market / Intraday Environment
+        if us_macro.get("status") == "ok":
+            m_lines: List[str] = []
+            macro_items = us_macro.get("macro") if isinstance(us_macro.get("macro"), dict) else {}
+            for key, label in (("treasury_10y", "10年美债收益率"), ("dxy", "美元指数"), ("vix", "VIX恐慌指数")):
+                item = macro_items.get(key) if isinstance(macro_items.get(key), dict) else {}
+                val = item.get("value")
+                if val is not None:
+                    chg = item.get("change_pct")
+                    unit = item.get("unit") or ""
+                    chg_txt = f"（{float(chg):+.2f}%）" if isinstance(chg, (int, float)) else ""
+                    m_lines.append(f"{label} {val}{unit}{chg_txt}")
+            idx_items = us_macro.get("indices") if isinstance(us_macro.get("indices"), dict) else {}
+            for sym in ("SPY", "QQQ"):
+                info = idx_items.get(sym) if isinstance(idx_items.get(sym), dict) else {}
+                if info.get("price") is not None:
+                    tag = "盘前" if info.get("is_premarket") else "盘中/最新"
+                    chg = info.get("change_pct")
+                    chg_txt = f" {float(chg):+.2f}%" if isinstance(chg, (int, float)) else ""
+                    vwap_txt = ""
+                    if info.get("above_vwap") is True:
+                        vwap_txt = "（站上VWAP）"
+                    elif info.get("above_vwap") is False:
+                        vwap_txt = "（位于VWAP下方）"
+                    m_lines.append(f"{sym}[{tag}] {float(info['price']):.2f}{chg_txt}{vwap_txt}")
+            if m_lines:
+                selloff_note = "；当前大盘处于单边承压状态，严控逆势抄底" if us_macro.get("broad_market_selloff") else ""
+                sections.append("## 美股宏观与大盘即时水位\n- " + " | ".join(m_lines) + selloff_note)
+
+        # 2. Pre-market / Intraday 5m Session Block
+        if ext.get("status") == "ok" and (ext.get("has_premarket") or ext.get("has_regular")):
+            s_rows: List[str] = []
+            prev_c = ext.get("prev_regular_close")
+            if prev_c is not None:
+                s_rows.append(f"| 前一常规交易日收盘价 | {float(prev_c):.2f} 美元 |")
+            if ext.get("has_premarket") and ext.get("premarket_price") is not None:
+                gap = ext.get("premarket_gap_pct")
+                gap_str = f"{float(gap):+.2f}%" if gap is not None else "N/A"
+                pm_rvol = ext.get("premarket_rvol")
+                pm_rvol_str = f"{float(pm_rvol):.2f}x（对比近10日同刻盘前均量）" if pm_rvol is not None else "N/A"
+                pm_vwap = ext.get("premarket_vwap")
+                pm_vwap_pos = (
+                    "站稳盘前VWAP上方（买盘承接强）"
+                    if ext.get("above_premarket_vwap") is True
+                    else ("跌破盘前VWAP（抛压占优，谨防冲高回落）" if ext.get("above_premarket_vwap") is False else "")
+                )
+                s_rows.append(f"| 盘前最新价（美东 {ext.get('premarket_last_time_et') or '最新'}） | {float(ext['premarket_price']):.2f} 美元（跳空 {gap_str}） |")
+                if ext.get("premarket_high") is not None and ext.get("premarket_low") is not None:
+                    s_rows.append(f"| 盘前区间（高 / 低） | {float(ext['premarket_high']):.2f} / {float(ext['premarket_low']):.2f} 美元 |")
+                if pm_vwap is not None:
+                    s_rows.append(f"| 盘前 VWAP（均价线） | {float(pm_vwap):.2f} 美元 {pm_vwap_pos} |")
+                s_rows.append(f"| 盘前同刻量比（Pre-market RVOL） | {pm_rvol_str} |")
+            if ext.get("has_regular") and ext.get("regular_price") is not None:
+                reg_rvol = ext.get("intraday_rvol")
+                reg_rvol_str = f"{float(reg_rvol):.2f}x（对比历史同刻累计量）" if reg_rvol is not None else "N/A"
+                reg_vwap = ext.get("intraday_vwap")
+                reg_vwap_pos = (
+                    "位于日内VWAP上方（买方占优）"
+                    if ext.get("above_intraday_vwap") is True
+                    else ("受制于日内VWAP下方（卖方占优）" if ext.get("above_intraday_vwap") is False else "")
+                )
+                s_rows.append(f"| 盘中最新价 | {float(ext['regular_price']):.2f} 美元 |")
+                if reg_vwap is not None:
+                    s_rows.append(f"| 日内 VWAP（分时均价线） | {float(reg_vwap):.2f} 美元 {reg_vwap_pos} |")
+                if ext.get("orb_high") is not None and ext.get("orb_low") is not None:
+                    s_rows.append(f"| 开盘15分钟区间（ORB 高 / 低） | {float(ext['orb_high']):.2f} / {float(ext['orb_low']):.2f} 美元 |")
+                s_rows.append(f"| 盘中同刻量比（Intraday RVOL） | {reg_rvol_str} |")
+            if s_rows:
+                sections.append(
+                    "## 盘前与盘中分时量价快照（判断今日开盘方向与资金承接真伪）\n"
+                    "| 指标 | 数值 |\n|------|------|\n" + "\n".join(s_rows)
+                )
+
+        # 3. Buying vs Selling Money Flow & Options Positioning
+        flow_lines: List[str] = []
+        if flow.get("status") == "ok":
+            ud_ratio = flow.get("up_down_volume_ratio")
+            ud_str = f"{float(ud_ratio):.2f}x" if ud_ratio is not None else "N/A"
+            cmf = flow.get("cmf_20d")
+            cmf_str = f"{float(cmf):+.3f}" if cmf is not None else "N/A"
+            flow_lines.append(
+                f"- 近{flow.get('window_days', 20)}日买卖盘量能对比：上涨日均量/下跌日均量 = **{ud_str}** | "
+                f"CMF资金流 = **{cmf_str}** | 判定：**{flow.get('flow_label', '均衡')}**"
+            )
+        if opt.get("status") == "ok":
+            pc_vol = opt.get("put_call_volume_ratio")
+            pc_oi = opt.get("put_call_oi_ratio")
+            cw = opt.get("call_wall")
+            pw = opt.get("put_wall")
+            pc_vol_str = f"{float(pc_vol):.2f}" if pc_vol is not None else "N/A"
+            pc_oi_str = f"{float(pc_oi):.2f}" if pc_oi is not None else "N/A"
+            cw_str = f"{float(cw):.2f} 美元" if cw is not None else "N/A"
+            pw_str = f"{float(pw):.2f} 美元" if pw is not None else "N/A"
+            flow_lines.append(
+                f"- 近期期权多空定位：Put/Call 成交比 = **{pc_vol_str}**（持仓比 {pc_oi_str}） | "
+                f"上方 Call Wall 阻力位 = **{cw_str}** | 下方 Put Wall 支撑位 = **{pw_str}** | "
+                f"情绪：**{opt.get('sentiment_label', '均衡')}**"
+            )
+        if flow_lines:
+            sections.append("## 买盘 vs 卖盘资金流与期权多空墙\n" + "\n".join(flow_lines))
+
+        return "\n\n".join(sections)
+
     def _build_market_focus_questions(self, context: Dict[str, Any]) -> str:
         """Return market-aware checklist questions for the LLM."""
         market = self._resolve_market_context(context).get("market", "cn")
         if market == "us":
             return f"""### 重点关注（必须明确回答）：
-1. SEC/财报/公司指引是否出现超预期或下修？
-2. `China exposure` 是高/中/低？中国政策是否应该成为核心因子，还是只能低权重引用？
-3. 是否存在 insider selling、诉讼、监管调查、short interest 或 put/call 异动？
+1. SEC/财报/公司指引是否出现超预期或下修？当前检索到的消息究竟是“近24h未消化的隔夜新催化”，还是“已被前几日涨跌幅定价的旧闻（Priced-in）”？
+2. `China exposure` 是高/中/低？美国本土宏观（10Y美债/VIX/美联储/关税/出口管制）与所属板块共振方向如何？中国政策是否应该成为核心因子，还是只能低权重引用？
+3. 买盘还是卖盘占优？结合盘前/盘中同刻量比（RVOL）、现价相对盘前/日内 VWAP 位置、20日涨跌量比/CMF 资金流，以及 insider selling、诉讼、监管调查、short interest 或 put/call 异动（Call/Put 行权价墙）做出量化判断。
 4. 估值与业绩增速是否匹配？消息面会不会改变估值锚？
-5. 技术面是否支持趋势跟踪、breakout retest、earnings gap hold 或回踩再进？不要机械套用 A股 MA5/MA10 模式。
+5. 技术面与今日剧本选择：应该采用强催化跳空跟进（earnings gap hold / 突破盘前高点或站稳盘前 VWAP）、breakout retest，还是回踩关键支撑/Put墙再进？不要机械套用 A股 MA5/MA10 模式，也不要在强催化放量突破时无脑死等 MA10 回踩导致踏空。
 6. **财报窗口**：下次财报日是否在 {TIME_STOP_TRADING_DAYS} 个交易日内（交易计划的持仓期）？若是，是否应该等财报后再买 / 降低仓位？
-7. **现在到底该买、该等、还是该卖？** 写出触发价格/信号；如果结论是持有或观望，必须写清“什么条件下卖出、什么条件下加仓”。"""
+7. **开盘 If-Then 预案与现在到底该买、该等、还是该卖？** 结合用户当前真实持仓状态，写出强势突破、回踩承接、破位失效三种走法的精确触发价格/信号，并填好 `battle_plan.intraday_watch` 供盘中自动盯盘；如果结论是持有或观望，必须写清“什么条件下卖出、什么条件下加仓”。"""
         if market == "hk":
             return """### 重点关注（必须明确回答）：
 1. HKEX 公告里是否有业绩、profit warning、配股、回购或分红等关键事项？

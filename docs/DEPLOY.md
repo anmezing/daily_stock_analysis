@@ -769,20 +769,20 @@ docker compose -f docker/docker-compose.server.yml run --rm -T \
 
 `analyzer` 容器的 CMD 是 `python main.py --schedule`，`restart: unless-stopped`，只要容器在跑就会按 `SCHEDULE_TIME`（`TZ=America/New_York`）触发。
 
-启动后应当看到这两行：
+启动后应当看到盘前定时与盘中盯盘哨兵挂载日志：
 
 ```
-INFO | src/scheduler.py | 已设置每日定时任务，执行时间: 16:30
-INFO | src/scheduler.py | 调度器开始运行... 下次执行时间: 2026-10-30 16:30:00
+INFO | src/scheduler.py | 已设置每日定时任务，执行时间: 08:45
+INFO | src/scheduler.py | [Scheduler] 已注册后台任务: us_intraday_sentinel (间隔 300s)
+INFO | src/scheduler.py | 调度器开始运行... 下次执行时间: 2026-10-30 08:45:00
 ```
 
-三层保障：
+四层运行闭环：
 
-1. **正常运行**：到点自动执行，日志出现 `定时任务开始执行 - <时间>`，结束后写入 `analysis_history` 与 `reports/`。
-2. **重启补跑**：容器在 16:30 之后重启时，只要距计划时间不超过 6 小时且当天还没成功跑过，启动会立即补跑一次，日志为
-   `[Scheduler] 检测到今天 16:30 的计划任务尚未执行（上次成功: ...），立即补跑一次`。
-   执行状态记录在 `data/.schedule_state.json`。
-3. **失败告警**：整轮任务抛异常时会通过已配置的通知渠道推送一条 `⚠️ 定时分析执行失败`（含原因与排查命令）。
+1. **盘前深度作战分析（默认 `08:45 ET`）**：躲过 `08:30 ET` 美国重磅宏观数据（CPI/非农等）发布盲区，拉取盘前真实价格、跳空幅度、盘前 VWAP、盘前同刻量比（RVOL）、期权 Put/Call 阻力支撑墙、宏观（10Y美债/VIX）及近 24 小时新催化，结合你在数据库里的真实持仓成本生成开盘 If-Then 剧本，并自动挂载当日盘中盯盘点位（写入 `data/.intraday_watch_state.json`）。
+2. **盘中智能哨兵盯盘（`09:30–16:00 ET`）**：后台每 5 分钟执行一次 0-Token 量价真伪扫描（校验开盘 10 分钟乱战过滤、同刻量比、日内 VWAP 与 `QQQ/SPY` 大盘保护），并在 15 分钟异动达 `±3.0%` 或出现突发重要新闻时自动唤醒单次 AI 急诊推送。
+3. **Telegram 手机端双向记账联动**：复用 `.env` 中的 `TELEGRAM_BOT_TOKEN` 与 `TELEGRAM_CHAT_ID`（由 `analyzer` 容器唯一轮询），可直接在推送消息下方点击快捷按钮，或发送 `买 NVDA 140.6 50`、`卖 NVDA 146.5 20`、`清 NVDA`、`持仓`、`盯盘`、`加自选 AMD`、`分析 NVDA`，成交记录实时写入 PostgreSQL 并立即切换盘中止损/止盈护航线。
+4. **重启补跑与失败告警**：容器在计划时间后 6 小时内重启且当天未执行时自动补跑（状态记录在 `data/.schedule_state.json`）；整轮任务抛异常时会推送 `⚠️ 定时分析执行失败`。
 
 每天怎么核对有没有跑：
 
@@ -866,7 +866,7 @@ pg_dump -U dsa -d dsa -Fc > /backup/dsa-$(date +%F).dump
   如果系统已启用 ufw，则改用 `ufw allow 80,443/tcp`，不要两套规则混用。
 - **ARM 构建**：`node:20-slim` / `python:3.11-slim-bookworm` 都有 arm64 镜像；Dockerfile 已把 `wkhtmltopdf` 改为可选，ARM 上缺失时图片推送自动回退文本，不影响构建。
 - **PostgreSQL**：Ubuntu 24.04 是 16、22.04 是 14，配置路径 `/etc/postgresql/<版本>/main/`；`psycopg2-binary` 已有 arm64 wheel。
-- **时区/调度**：`analyzer` 容器固定 `TZ=America/New_York`，在 `.env` 设 `SCHEDULE_TIME=16:30` 即美股收盘后 30 分钟（用完整日线）；港股若也要开盘跑，用宿主机 cron 额外执行一次一次性任务。
+- **时区/调度**：`analyzer` 容器固定 `TZ=America/New_York`，在 `.env` 默认设 `SCHEDULE_TIME=08:45` 即美股盘前黄金窗口（`08:30 ET` 宏观数据公布后、开盘前 45 分钟），开盘后由 `INTRADAY_SENTINEL_ENABLED=true` 每 5 分钟自动盯盘；若仅需收盘复盘可改为 `16:30`。
 
 ### 9. 后续从 Supabase 迁移
 

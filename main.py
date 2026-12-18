@@ -610,6 +610,8 @@ def run_full_analysis(
                     f"{emoji} {r.name}({r.code}): {r.operation_advice} | "
                     f"评分 {r.sentiment_score} | {r.trend_prediction}"
                 )
+            if not args.no_notify and os.getenv("GITHUB_ACTIONS") != "true":
+                _maybe_send_telegram_quick_panel(config, pipeline.notifier, results)
 
         logger.info("\n任务执行完成")
 
@@ -740,6 +742,63 @@ def start_bot_stream_clients(config: Config) -> None:
                 logger.warning("[Main] Run: pip install lark-oapi")
         except Exception as exc:
             logger.error(f"[Main] Failed to start Feishu Stream client: {exc}")
+
+    # 启动 Telegram 双向交互轮询（带单实例租约锁；分容器部署下 server 可设 TELEGRAM_BOT_POLLING=false）
+    try:
+        from bot.platforms.telegram_poller import start_telegram_poller_if_enabled
+
+        start_telegram_poller_if_enabled(config)
+    except Exception as exc:
+        logger.warning(f"[Main] Telegram interactive poller skipped: {exc}")
+
+
+def _maybe_send_telegram_quick_panel(config: Config, notifier: Any, results: List[Any]) -> None:
+    """在服务器推送完盘前/日常报告后，附送一张 Telegram 快捷记账与盯盘状态面板。"""
+    try:
+        polling_mode = str(getattr(config, "telegram_bot_polling", "auto") or "auto").strip().lower()
+        if polling_mode in ("false", "0", "no", "off", "disabled"):
+            return
+        if not hasattr(notifier, "send_telegram_with_keyboard") or not notifier._is_telegram_configured():
+            return
+        from src.core.trading_calendar import get_market_for_stock
+        from src.notification_sender.telegram_sender import escape_telegram_markdown_v1
+        from src.services.position_tracker_service import get_position_tracker
+
+        us_results = [
+            r for r in (results or [])
+            if getattr(r, "success", False) and get_market_for_stock(getattr(r, "code", "")) == "us"
+        ]
+        if not us_results:
+            return
+
+        positions = get_position_tracker().list_positions()
+        keyboard: List[List[Dict[str, str]]] = [
+            [
+                {"text": "📊 查看当前持仓 & 防守线", "callback_data": "pos:list"},
+            ]
+        ]
+        lines = ["🎯 *今日美股盘中自动盯盘单已就绪*（点击按钮可随时同步你的成交记录）："]
+        for r in us_results[:6]:
+            sym = canonical_stock_code(r.code)
+            price_val = float(getattr(r, "current_price", 0) or 0)
+            pos = positions.get(sym)
+            safe_advice = escape_telegram_markdown_v1(getattr(r, "operation_advice", "") or "")
+            if pos and pos.get("avg_cost"):
+                lines.append(f"• *{sym}*（已持仓｜成本 ${float(pos['avg_cost']):.2f}）：{safe_advice}")
+                if price_val > 0:
+                    keyboard.append([
+                        {"text": f"🟠 {sym} 减半仓(${price_val:.2f})", "callback_data": f"pos:half:{sym}:{price_val:.2f}"},
+                        {"text": f"🔴 {sym} 已清仓", "callback_data": f"pos:clear:{sym}"},
+                    ])
+            else:
+                lines.append(f"• *{sym}*（空仓观察）：{safe_advice}")
+                keyboard.append([
+                    {"text": f"✏️ 记买入 {sym}", "callback_data": f"pos:askbuy:{sym}"},
+                    {"text": f"🔍 重分析 {sym}", "callback_data": f"pos:analyze:{sym}"},
+                ])
+        notifier.send_telegram_with_keyboard("\n".join(lines), keyboard)
+    except Exception as exc:
+        logger.debug("[Main] 发送 Telegram 快捷交互面板跳过: %s", exc)
 
 
 def _resolve_scheduled_stock_codes(stock_codes: Optional[List[str]]) -> Optional[List[str]]:
@@ -1283,6 +1342,35 @@ def main() -> int:
                     raise
 
             background_tasks = []
+            # 定时任务容器（stock-analyzer）默认也启动 Telegram 双向监听，接收买卖记账与即时诊股指令
+            try:
+                from bot.platforms.telegram_poller import start_telegram_poller_if_enabled
+
+                start_telegram_poller_if_enabled(config)
+            except Exception as exc:
+                logger.debug("[Main] Schedule mode Telegram poller skipped: %s", exc)
+
+            if getattr(config, 'intraday_sentinel_enabled', False):
+                from src.services.intraday_sentinel_service import get_intraday_sentinel
+
+                sentinel = get_intraday_sentinel()
+                sentinel_interval = max(1, int(getattr(config, 'intraday_sentinel_interval_minutes', 5) or 5))
+
+                def intraday_sentinel_task():
+                    live_cfg = get_config()
+                    if not getattr(live_cfg, 'intraday_sentinel_enabled', True):
+                        return
+                    events = sentinel.check_once()
+                    if events:
+                        logger.info("[IntradaySentinel] 本轮触发 %d 条盘中买卖/异动提醒", len(events))
+
+                background_tasks.append({
+                    "task": intraday_sentinel_task,
+                    "interval_seconds": sentinel_interval * 60,
+                    "run_immediately": False,
+                    "name": "us_intraday_sentinel",
+                })
+
             if getattr(config, 'agent_event_monitor_enabled', False):
                 from src.agent.events import build_event_monitor_from_config, run_event_monitor_once
 

@@ -7,7 +7,7 @@ Telegram 发送提醒服务
 2. 通过 Telegram Bot API 发送 图片消息
 """
 import logging
-from typing import Optional
+from typing import Any, Dict, List, Optional
 import requests
 import time
 import re
@@ -16,6 +16,14 @@ from src.config import Config
 
 
 logger = logging.getLogger(__name__)
+
+
+def escape_telegram_markdown_v1(value: Any) -> str:
+    """Escape Telegram Legacy Markdown v1 control chars (`_`, `*`, `` ` ``, `[`) in dynamic text."""
+    text = str(value if value is not None else "")
+    for ch in ("_", "*", "`", "["):
+        text = text.replace(ch, f"\\{ch}")
+    return text
 
 
 class TelegramSender:
@@ -82,13 +90,51 @@ class TelegramSender:
             import traceback
             logger.debug(traceback.format_exc())
             return False
+
+    def send_telegram_with_keyboard(
+        self,
+        content: str,
+        inline_keyboard: Optional[List[List[Dict[str, str]]]] = None,
+        target_chat_id: Optional[str] = None,
+    ) -> bool:
+        """推送带 Inline Keyboard 快捷按钮的消息到 Telegram。"""
+        bot_token = self._telegram_config.get('bot_token')
+        chat_id = target_chat_id or self._telegram_config.get('chat_id')
+        if not bot_token or not chat_id:
+            logger.warning("Telegram 配置不完整，跳过按钮消息推送")
+            return False
+
+        message_thread_id = self._telegram_config.get('message_thread_id')
+        reply_markup: Optional[Dict[str, Any]] = (
+            {"inline_keyboard": inline_keyboard} if inline_keyboard else None
+        )
+        try:
+            api_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+            max_length = 4096
+            if len(content) <= max_length:
+                return self._send_telegram_message(
+                    api_url, chat_id, content, message_thread_id, reply_markup=reply_markup
+                )
+            return self._send_telegram_chunked(
+                api_url, chat_id, content, max_length, message_thread_id, reply_markup=reply_markup
+            )
+        except Exception as e:
+            logger.error(f"发送 Telegram 按钮消息失败: {e}")
+            return False
     
-    def _send_telegram_message(self, api_url: str, chat_id: str, text: str, message_thread_id: Optional[str] = None) -> bool:
+    def _send_telegram_message(
+        self,
+        api_url: str,
+        chat_id: str,
+        text: str,
+        message_thread_id: Optional[str] = None,
+        reply_markup: Optional[Dict[str, Any]] = None,
+    ) -> bool:
         """Send a single Telegram message with exponential backoff retry (Fixes #287)"""
         # Convert Markdown to Telegram-compatible format
         telegram_text = self._convert_to_telegram_markdown(text)
         
-        payload = {
+        payload: Dict[str, Any] = {
             "chat_id": chat_id,
             "text": telegram_text,
             "parse_mode": "Markdown",
@@ -97,6 +143,8 @@ class TelegramSender:
 
         if message_thread_id:
             payload['message_thread_id'] = message_thread_id
+        if reply_markup:
+            payload['reply_markup'] = reply_markup
 
         max_retries = 3
         for attempt in range(1, max_retries + 1):
@@ -150,6 +198,39 @@ class TelegramSender:
                     logger.error(f"Telegram rate limited after {max_retries} attempts")
                     return False
             else:
+                low_body = (response.text or "").lower()
+                if response.status_code == 400 and (
+                    'parse' in low_body
+                    or 'entities' in low_body
+                    or 'markdown' in low_body
+                ):
+                    logger.info("Telegram Markdown 实体解析失败 (HTTP 400)，尝试纯文本格式重新发送...")
+                    plain_payload = dict(payload)
+                    plain_payload.pop('parse_mode', None)
+                    plain_payload['text'] = text
+                    try:
+                        plain_resp = requests.post(api_url, json=plain_payload, timeout=10)
+                        if plain_resp.status_code == 200 and plain_resp.json().get('ok'):
+                            logger.info("Telegram 消息发送成功（纯文本回退）")
+                            return True
+                    except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+                        logger.error(f"Telegram plain-text fallback failed: {e}")
+
+                if response.status_code == 400 and reply_markup and (
+                    'button_data_invalid' in low_body or 'reply_markup' in low_body
+                ):
+                    logger.warning("Telegram 按钮数据异常 (HTTP 400)，移除按钮降级发送正文...")
+                    no_btn_payload = dict(payload)
+                    no_btn_payload.pop('reply_markup', None)
+                    no_btn_payload.pop('parse_mode', None)
+                    no_btn_payload['text'] = text
+                    try:
+                        nb_resp = requests.post(api_url, json=no_btn_payload, timeout=10)
+                        if nb_resp.status_code == 200 and nb_resp.json().get('ok'):
+                            return True
+                    except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+                        pass
+
                 if attempt < max_retries and response.status_code >= 500:
                     delay = 2 ** attempt
                     logger.warning(f"Telegram server error HTTP {response.status_code} "
@@ -162,7 +243,15 @@ class TelegramSender:
 
         return False
     
-    def _send_telegram_chunked(self, api_url: str, chat_id: str, content: str, max_length: int, message_thread_id: Optional[str] = None) -> bool:
+    def _send_telegram_chunked(
+        self,
+        api_url: str,
+        chat_id: str,
+        content: str,
+        max_length: int,
+        message_thread_id: Optional[str] = None,
+        reply_markup: Optional[Dict[str, Any]] = None,
+    ) -> bool:
         """分段发送长 Telegram 消息"""
         # 按段落分割
         sections = content.split("\n---\n")
@@ -191,11 +280,13 @@ class TelegramSender:
                 current_chunk.append(section)
                 current_length += section_length
         
-        # 发送最后一块
+        # 发送最后一块（按钮附在最后一块底部）
         if current_chunk:
             chunk_content = "\n---\n".join(current_chunk)
             logger.info(f"发送 Telegram 消息块 {chunk_index}...")
-            if not self._send_telegram_message(api_url, chat_id, chunk_content, message_thread_id):
+            if not self._send_telegram_message(
+                api_url, chat_id, chunk_content, message_thread_id, reply_markup=reply_markup
+            ):
                 all_success = False
                 
         return all_success
@@ -225,38 +316,47 @@ class TelegramSender:
 
     def _convert_to_telegram_markdown(self, text: str) -> str:
         """
-        将标准 Markdown 转换为 Telegram 支持的格式
-        
-        Telegram Markdown 限制：
-        - 不支持 # 标题
-        - 使用 *bold* 而非 **bold**
-        - 使用 _italic_ 
+        将标准 Markdown 转换为 Telegram Legacy Markdown (v1) 支持的格式：
+        - 保护 ```代码块``` 与 `行内代码` 不被二次替换
+        - 移除 # 标题标记（Telegram 不支持）
+        - 转换 **bold** 为 *bold*
+        - 仅保留合法的 [text](http(s)://url) 链接，其余散落 `[` 转义为 `\\[`
+          （注意：Legacy Markdown v1 中 `(`, `)`, `]` 不可转义，加反斜杠会原样显示 `\\(`）
         """
-        result = text
-        
-        # 移除 # 标题标记（Telegram 不支持）
-        result = re.sub(r'^#{1,6}\s+', '', result, flags=re.MULTILINE)
-        
-        # 转换 **bold** 为 *bold*
-        result = re.sub(r'\*\*(.+?)\*\*', r'*\1*', result)
-        
-        # Escape special characters for Telegram Markdown, but preserve link syntax [text](url)
-        # Step 1: temporarily protect markdown links
         import uuid as _uuid
-        _link_placeholder = f"__LINK_{_uuid.uuid4().hex[:8]}__"
-        _links = []
-        def _save_link(m):
-            _links.append(m.group(0))
-            return f"{_link_placeholder}{len(_links) - 1}"
-        result = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', _save_link, result)
 
-        # Step 2: escape remaining special chars
-        for char in ['[', ']', '(', ')']:
-            result = result.replace(char, f'\\{char}')
+        token = _uuid.uuid4().hex[:8]
+        code_ph = f"@@TGCODE{token}@@"
+        link_ph = f"@@TGLINK{token}@@"
+        saved_codes: List[str] = []
+        saved_links: List[str] = []
 
-        # Step 3: restore links
-        for i, link in enumerate(_links):
-            result = result.replace(f"{_link_placeholder}{i}", link)
+        def _save_code(m: re.Match) -> str:
+            saved_codes.append(m.group(0))
+            return f"{code_ph}{len(saved_codes) - 1}@@"
+
+        def _save_link(m: re.Match) -> str:
+            saved_links.append(m.group(0))
+            return f"{link_ph}{len(saved_links) - 1}@@"
+
+        # Step 1: protect fenced code blocks and inline code spans first
+        result = re.sub(r'```[\s\S]*?```|`[^`\n]+`', _save_code, text)
+
+        # Step 2: strip markdown heading markers & convert **bold** -> *bold*
+        result = re.sub(r'^#{1,6}\s+', '', result, flags=re.MULTILINE)
+        result = re.sub(r'\*\*(.+?)\*\*', r'*\1*', result)
+
+        # Step 3: protect valid http(s) markdown links only
+        result = re.sub(r'\[([^\]]+)\]\((https?://[^)\s]+)\)', _save_link, result)
+
+        # Step 4: escape stray '[' outside valid links and code spans
+        result = result.replace('[', '\\[')
+
+        # Step 5: restore links then code blocks
+        for i, link in enumerate(saved_links):
+            result = result.replace(f"{link_ph}{i}@@", link)
+        for i, code_seg in enumerate(saved_codes):
+            result = result.replace(f"{code_ph}{i}@@", code_seg)
 
         return result
     

@@ -29,6 +29,8 @@ services:
       - TZ=Asia/Shanghai
       - WEBUI_HOST=0.0.0.0
       - WEBUI_ENABLED=true
+      # Telegram 双向轮询固定交给 analyzer 容器持有，避免多容器并发调用 getUpdates 产生 409 Conflict
+      - TELEGRAM_BOT_POLLING=false
     networks:
       - dsa-net
     # Also allows reaching a PostgreSQL running on the Docker host.
@@ -67,12 +69,13 @@ services:
       - ../.env
     environment:
       # US market schedule: SCHEDULE_TIME is interpreted in this timezone.
-      # Set SCHEDULE_TIME=16:30 in .env for 16:30 ET (after the close, full
-      # daily bar); DST handled by tzdata.
+      # Default SCHEDULE_TIME=08:45 in .env runs at 08:45 ET (pre-market after 08:30 macro releases),
+      # followed by 5-minute IntradaySentinel checks during 09:30–16:00 ET; DST handled by tzdata.
       - TZ=America/New_York
-      # analyzer 只跑分析，绝不能再起一份 Web 服务：.env 里 WEBUI_ENABLED=true
+      # analyzer 只跑分析与盘中盯盘，绝不能再起一份 Web 服务：.env 里 WEBUI_ENABLED=true
       # 是给 server 容器用的，这里显式关掉，避免裸跑 `main.py` 被隐式拉成 API 服务。
       - WEBUI_ENABLED=false
+      - TELEGRAM_BOT_POLLING=${TELEGRAM_BOT_POLLING:-auto}
     networks:
       - dsa-net
     extra_hosts:
@@ -98,9 +101,9 @@ services:
         reservations:
           memory: 256M
 
-  # Independent screener schedule (08:30 ET by default).  It shares the
+  # Independent screener schedule (08:15 ET by default).  It shares the
   # image and data volumes but writes its own schedule state, log prefix and
-  # report files, so it cannot disturb the 16:30 ET analysis run.
+  # report files, so it cannot disturb the 08:45 ET pre-market analysis run.
   screener:
     build:
       context: ..
@@ -113,8 +116,9 @@ services:
     environment:
       - TZ=America/New_York
       - WEBUI_ENABLED=false
+      - TELEGRAM_BOT_POLLING=false
       - SCHEDULE_STATE_PATH=data/.screener_schedule_state.json
-      - SCREENER_SCHEDULE_TIME=${SCREENER_SCHEDULE_TIME:-08:30}
+      - SCREENER_SCHEDULE_TIME=${SCREENER_SCHEDULE_TIME:-08:15}
       - SCREENER_RUN_IMMEDIATELY=${SCREENER_RUN_IMMEDIATELY:-false}
     networks:
       - dsa-net

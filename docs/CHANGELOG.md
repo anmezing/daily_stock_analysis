@@ -214,6 +214,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [改进] 服务器分容器部署的分析时间默认改为 16:30 ET（收盘后，使用完整日线），`docker/env.server.example`、compose 注释与 `docs/DEPLOY.md` 同步；GitHub Actions 定时不变
 - [新功能] 新增 `SCREENER_ANALYZE_PROMOTED`（默认 false）：定时选股后自动对当天新晋级的股池标的跑 LLM 深度分析（每次最多 5 只，仅个股不做大盘复盘）
 - [改进] 回测最小天龄改为按窗口分别计算（`BACKTEST_MIN_AGE_DAYS=auto`，默认）：N 交易日窗口只需 `N + 2×(N//5)` 个自然日（1→1、5→7、10→14、20→28），1 日窗口次日即可出结果，不再与 10 日窗口一起等 14 天；候选截断改按日期，且盘中不会用当天未收盘 K 线判定结果。显式填整数仍对所有窗口统一生效。
+- [新功能] 新增美股盘前与盘中分时多维量化模块（`src/core/us_intraday_metrics.py`）：支持抓取 5 分钟扩展时段盘前最新价、跳空幅度、盘前/日内 VWAP、历史同刻盘前/盘中量比（RVOL）、20 日涨跌量能比与 CMF 机构吸筹指标、近期期权 Put/Call 比及 Call/Put 未平仓阻力支撑墙，并联动缓存美股宏观快照（10Y 美债/美元指数/VIX 与 SPY/QQQ 即时方向）。
+- [改进] 美股情报搜索与分析师提示词防踏空升级：`SearchService` 新增每轮共享缓存的当日宏观政策与行业产业链催化检索，并对新闻标注近 24 小时新催化与非今日已定价旧闻；重构美股标准链与 Agent 链提示词及 `trade_plan.py`，支持强催化跳空跟进（Gap & Go）、趋势回踩低吸、观望与离场 4 种开盘 If-Then 剧本，消除机械要求等 MA10 回踩导致的踏空，并同步输出机器可读的 `intraday_watch` 盯盘阈值。
+- [新功能] 新增美股盘中智能盯盘哨兵（`src/services/intraday_sentinel_service.py`）与持仓跟踪桥接层（`src/services/position_tracker_service.py`）：`09:30–16:00 ET` 每 5 分钟执行零 Token 量价真伪过滤（开盘 10 分钟扫单过滤、同刻量比、日内 VWAP、放量破位飞刀拦截与大盘暴跌保护），支持持仓浮盈达标自动上移保本止损，并在 15 分钟异动达 `±3%` 或出现突发重要新闻时自动唤醒单次 AI 急诊推送。
+- [新功能] 新增 Telegram 双向持仓记账与盯盘交互机器人（`bot/platforms/telegram_poller.py`、`TelegramSender.send_telegram_with_keyboard`）：复用现有 `TELEGRAM_BOT_TOKEN` 与 `TELEGRAM_CHAT_ID`（带单实例租约锁与 HTTP 409 自动退避），支持通知底部快捷按钮一键确认买卖及自然语言指令（`买/卖/清/持仓/盯盘/加自选/删自选/分析`），成交记录实时写入 `PortfolioService` 数据库并即时切换盘中止损/止盈护航线；云服务器部署模板默认调度时间同步调整至美东盘前 `08:45`。
 
 ## [3.11.0] - 2026-03-27
 ## [3.12.0] - 2026-04-01

@@ -16,6 +16,7 @@ import time
 import uuid
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace as dataclass_replace
 from datetime import date, timedelta
 from threading import Lock
 from typing import List, Dict, Any, Optional, Tuple
@@ -23,9 +24,9 @@ from typing import List, Dict, Any, Optional, Tuple
 import pandas as pd
 
 from src.config import get_config, Config
-from src.storage import get_db
+from src.storage import DatabaseManager, get_db
 from data_provider import DataFetcherManager
-from data_provider.realtime_types import ChipDistribution
+from data_provider.realtime_types import ChipDistribution, RealtimeSource, UnifiedRealtimeQuote
 from src.analyzer import (
     GeminiAnalyzer,
     AnalysisResult,
@@ -42,6 +43,7 @@ from src.enums import ReportType
 from src.stock_analyzer import StockTrendAnalyzer, TrendAnalysisResult
 from src.core.relative_strength import compute_relative_strength
 from src.core.intraday_metrics import normalize_intraday_volume_ratio
+from src.core.us_intraday_metrics import compute_daily_money_flow
 from src.core.trade_plan import apply_trade_plan_fallback, build_trade_plan
 from src.core.trading_calendar import get_market_for_stock, get_market_now, get_market_today, is_market_open, get_market_session, get_session_label, get_elapsed_session_minutes
 from src.services.market_themes_service import get_market_themes_service
@@ -334,6 +336,33 @@ class StockAnalysisPipeline:
             if not stock_name:
                 stock_name = f'股票{code}'
 
+            # Step 1.5: 美股盘前/盘中扩展分时快照（盘前真实价格、Gap%、VWAP、同刻量比）
+            extended_session: Dict[str, Any] = {}
+            if market == "us" and getattr(self.config, "enable_realtime_quote", True):
+                try:
+                    if realtime_quote:
+                        if market_session in ("trading", "post_market"):
+                            prev_ref = getattr(realtime_quote, "pre_close", None)
+                        else:
+                            prev_ref = (
+                                getattr(realtime_quote, "price", None)
+                                or getattr(realtime_quote, "pre_close", None)
+                            )
+                    else:
+                        prev_ref = None
+                    raw_ext = self.fetcher_manager.get_us_extended_session(code, prev_close=prev_ref)
+                    if isinstance(raw_ext, dict) and raw_ext:
+                        extended_session = raw_ext
+                        realtime_quote = self._apply_us_extended_to_quote(
+                            code=code,
+                            stock_name=stock_name,
+                            market_session=market_session,
+                            realtime_quote=realtime_quote,
+                            extended_session=extended_session,
+                        )
+                except Exception as exc:
+                    logger.debug("[%s] 获取美股盘前/盘中扩展快照失败: %s", code, exc)
+
             # Step 2: 获取筹码分布 - 使用统一入口，带熔断保护
             chip_data = None
             try:
@@ -391,6 +420,26 @@ class StockAnalysisPipeline:
                 logger.debug(f"{stock_name}({code}) 市场热点获取失败: {e}")
                 market_themes = {"status": "not_supported", "market": market, "reason": str(e)}
 
+            # Step 2.7: 用户真实持仓状态 + 美股期权墙与宏观快照（fail-open）
+            spot_ref = getattr(realtime_quote, "price", None) if realtime_quote else None
+            position_context = self._resolve_position_context(code, current_price=spot_ref)
+            options_positioning: Dict[str, Any] = {}
+            us_macro_context: Dict[str, Any] = {}
+            if market == "us":
+                try:
+                    if not SearchService.is_index_or_etf(code, stock_name):
+                        raw_opt = self.fetcher_manager.get_us_options_positioning(code, spot_price=spot_ref)
+                        if isinstance(raw_opt, dict):
+                            options_positioning = raw_opt
+                except Exception as exc:
+                    logger.debug("[%s] 期权多空墙获取失败: %s", code, exc)
+                try:
+                    raw_macro = self.fetcher_manager.get_us_macro_and_index_context()
+                    if isinstance(raw_macro, dict):
+                        us_macro_context = raw_macro
+                except Exception as exc:
+                    logger.debug("[%s] 美股宏观快照获取失败: %s", code, exc)
+
             # 基准状态在 Agent / 标准链之前算一次，供两条路径与相对强弱共用
             analysis_date = get_market_today(market)
             market_regime: Dict[str, Any] = {}
@@ -417,8 +466,17 @@ class StockAnalysisPipeline:
                 historical_bars = self.db.get_data_range(code, start_date, end_date)
                 if historical_bars:
                     df = pd.DataFrame([bar.to_dict() for bar in historical_bars])
-                    # Issue #234: Augment with realtime for intraday MA calculation
-                    if self.config.enable_realtime_quote and realtime_quote:
+                    # Issue #234: Augment with realtime for intraday MA calculation.
+                    # Guard: in US pre_market without live premarket trades, do not duplicate yesterday's bar.
+                    allow_augment = bool(self.config.enable_realtime_quote and realtime_quote)
+                    if (
+                        allow_augment
+                        and market == "us"
+                        and market_session == "pre_market"
+                        and not extended_session.get("has_premarket")
+                    ):
+                        allow_augment = False
+                    if allow_augment:
                         df = self._augment_historical_with_realtime(df, realtime_quote, code)
                     intraday_bar = self._is_intraday_bar(df, code, market_session)
                     trend_result = self.trend_analyzer.analyze(
@@ -456,11 +514,27 @@ class StockAnalysisPipeline:
             if self.search_service and self.search_service.can_run_comprehensive_intel(code):
                 logger.info(f"{stock_name}({code}) 开始多维度情报搜索...")
                 try:
-                    intel_results = self.search_service.search_comprehensive_intel(
-                        stock_code=code,
-                        stock_name=stock_name,
-                        max_searches=9
-                    )
+                    sector_hint = self._extract_sector_hint(fundamental_context)
+                    if sector_hint:
+                        try:
+                            intel_results = self.search_service.search_comprehensive_intel(
+                                stock_code=code,
+                                stock_name=stock_name,
+                                max_searches=9,
+                                sector_hint=sector_hint,
+                            )
+                        except TypeError:
+                            intel_results = self.search_service.search_comprehensive_intel(
+                                stock_code=code,
+                                stock_name=stock_name,
+                                max_searches=9,
+                            )
+                    else:
+                        intel_results = self.search_service.search_comprehensive_intel(
+                            stock_code=code,
+                            stock_name=stock_name,
+                            max_searches=9,
+                        )
 
                     if isinstance(intel_results, dict) and intel_results:
                         market_intel_summary = self.search_service.build_market_intel_summary(
@@ -515,6 +589,10 @@ class StockAnalysisPipeline:
                     intel_results=intel_results,
                     market_regime=market_regime,
                     market_themes=market_themes,
+                    extended_session=extended_session,
+                    options_positioning=options_positioning,
+                    us_macro_context=us_macro_context,
+                    position_context=position_context,
                 )
 
             # Step 5: 获取分析上下文（技术面数据 + 历史K线）
@@ -549,6 +627,10 @@ class StockAnalysisPipeline:
                 market_context=market_intel_summary,
                 market_regime=market_regime,
                 market_themes=market_themes,
+                extended_session=extended_session,
+                options_positioning=options_positioning,
+                us_macro_context=us_macro_context,
+                position_context=position_context,
             )
             
             # Step 7: 调用 AI 分析（传入增强的上下文和新闻）
@@ -619,6 +701,7 @@ class StockAnalysisPipeline:
                         result.risk_warning = f"{result.risk_warning} {note}".strip()
                 except Exception as e:
                     logger.warning(f"{stock_name}({code}) 保存分析历史失败: {e}")
+                self._maybe_register_intraday_watch(code, stock_name, result, market)
 
             return result
 
@@ -638,6 +721,10 @@ class StockAnalysisPipeline:
         market_context: Optional[Dict[str, Any]] = None,
         market_regime: Optional[Dict[str, Any]] = None,
         market_themes: Optional[Dict[str, Any]] = None,
+        extended_session: Optional[Dict[str, Any]] = None,
+        options_positioning: Optional[Dict[str, Any]] = None,
+        us_macro_context: Optional[Dict[str, Any]] = None,
+        position_context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         增强分析上下文
@@ -840,6 +927,24 @@ class StockAnalysisPipeline:
         enhanced["relative_strength"] = self._compute_relative_strength(
             context, realtime_quote, market_regime
         )
+        enhanced["money_flow"] = compute_daily_money_flow(enhanced.get("history") or [])
+        enhanced["extended_session"] = extended_session if isinstance(extended_session, dict) else {}
+        enhanced["options_positioning"] = options_positioning if isinstance(options_positioning, dict) else {}
+        enhanced["us_macro_context"] = us_macro_context if isinstance(us_macro_context, dict) else {}
+        enhanced["position_context"] = position_context if isinstance(position_context, dict) else {}
+
+        # 美股盘前/盘中同刻量比（5分钟历史同刻口径，优于全天线性折算）
+        ext = enhanced["extended_session"]
+        ext_rvol = ext.get("intraday_rvol") if ext.get("has_regular") else ext.get("premarket_rvol")
+        if ext_rvol is not None:
+            enhanced["intraday_volume_ratio"] = ext_rvol
+            rt_block = enhanced.get("realtime")
+            if isinstance(rt_block, dict) and rt_block.get("volume_ratio") is None:
+                rt_block["volume_ratio"] = ext_rvol
+                rt_block["volume_ratio_desc"] = self._describe_volume_ratio(ext_rvol)
+            tr_block = enhanced.get("trend_analysis")
+            if isinstance(tr_block, dict):
+                tr_block["volume_ratio_5d"] = ext_rvol
 
         # 盘中量比兜底：实时行情可能没有 volume_ratio，但通常有累计成交量。
         # 用前 5 日均量 + 已开市分钟数折算，避免整段盘中都显示"量能未知"。
@@ -854,6 +959,8 @@ class StockAnalysisPipeline:
         market: str,
     ) -> None:
         if not enhanced.get("is_intraday"):
+            return
+        if enhanced.get("intraday_volume_ratio") is not None:
             return
         today = enhanced.get("today") if isinstance(enhanced.get("today"), dict) else {}
         volume = getattr(realtime_quote, "volume", None) if realtime_quote else None
@@ -987,6 +1094,10 @@ class StockAnalysisPipeline:
         intel_results: Optional[Dict[str, Any]] = None,
         market_regime: Optional[Dict[str, Any]] = None,
         market_themes: Optional[Dict[str, Any]] = None,
+        extended_session: Optional[Dict[str, Any]] = None,
+        options_positioning: Optional[Dict[str, Any]] = None,
+        us_macro_context: Optional[Dict[str, Any]] = None,
+        position_context: Optional[Dict[str, Any]] = None,
     ) -> Optional[AnalysisResult]:
         """
         使用 Agent 模式分析单只股票。
@@ -1009,6 +1120,20 @@ class StockAnalysisPipeline:
                 "fundamental_context": fundamental_context,
             }
             agent_analysis_context = self._load_agent_analysis_context(code)
+            if isinstance(extended_session, dict) and extended_session:
+                agent_analysis_context["extended_session"] = extended_session
+                initial_context["extended_session"] = extended_session
+            if isinstance(options_positioning, dict) and options_positioning:
+                agent_analysis_context["options_positioning"] = options_positioning
+                initial_context["options_positioning"] = options_positioning
+            if isinstance(us_macro_context, dict) and us_macro_context:
+                initial_context["us_macro_context"] = us_macro_context
+            if isinstance(position_context, dict) and position_context:
+                agent_analysis_context["position_context"] = position_context
+                initial_context["position_context"] = position_context
+            initial_context["money_flow"] = compute_daily_money_flow(
+                agent_analysis_context.get("history") or []
+            )
             trade_plan_reference = self._build_trade_plan_reference(
                 code, trend_result, realtime_quote, context=agent_analysis_context
             )
@@ -1146,6 +1271,12 @@ class StockAnalysisPipeline:
                     )
                 except Exception as e:
                     logger.warning(f"[{code}] 保存 Agent 分析历史失败: {e}")
+                self._maybe_register_intraday_watch(
+                    code,
+                    resolved_stock_name,
+                    result,
+                    get_market_for_stock(code) or "cn",
+                )
 
             return result
 
@@ -1286,13 +1417,92 @@ class StockAnalysisPipeline:
         else:
             return "震荡整理 ↔️"
 
+    @staticmethod
+    def _extract_sector_hint(fundamental_context: Optional[Dict[str, Any]]) -> str:
+        if not isinstance(fundamental_context, dict):
+            return ""
+        inst = fundamental_context.get("institution")
+        data = inst.get("data") if isinstance(inst, dict) else None
+        if not isinstance(data, dict):
+            return ""
+        parts = [str(data.get("industry") or "").strip(), str(data.get("sector") or "").strip()]
+        return " ".join(p for p in parts if p)[:80]
+
+    def _resolve_position_context(self, code: str, current_price: Optional[float] = None) -> Dict[str, Any]:
+        if not isinstance(self.db, DatabaseManager):
+            return {"symbol": code, "has_position": False, "status": "flat", "quantity": 0.0, "avg_cost": None}
+        try:
+            from src.repositories.portfolio_repo import PortfolioRepository
+            from src.services.portfolio_service import PortfolioService
+            from src.services.position_tracker_service import PositionTrackerService
+
+            tracker = PositionTrackerService(PortfolioService(PortfolioRepository(self.db)))
+            return tracker.get_position(code, current_price=current_price)
+        except Exception as exc:
+            logger.debug("[%s] 读取持仓状态失败，按空仓处理: %s", code, exc)
+            return {"symbol": code, "has_position": False, "status": "flat", "quantity": 0.0, "avg_cost": None}
+
+    @staticmethod
+    def _apply_us_extended_to_quote(
+        *,
+        code: str,
+        stock_name: str,
+        market_session: str,
+        realtime_quote: Any,
+        extended_session: Dict[str, Any],
+    ) -> Any:
+        if not isinstance(extended_session, dict) or extended_session.get("status") != "ok":
+            return realtime_quote
+        if market_session == "pre_market" and extended_session.get("has_premarket"):
+            pm_price = extended_session.get("premarket_price")
+            if pm_price and pm_price > 0:
+                prev_c = extended_session.get("prev_regular_close") or getattr(realtime_quote, "pre_close", None)
+                chg_amt = round(float(pm_price) - float(prev_c), 4) if (prev_c and prev_c > 0) else None
+                base_quote = (
+                    realtime_quote
+                    if isinstance(realtime_quote, UnifiedRealtimeQuote)
+                    else UnifiedRealtimeQuote(code=code, name=stock_name, source=RealtimeSource.FALLBACK)
+                )
+                return dataclass_replace(
+                    base_quote,
+                    price=float(pm_price),
+                    change_pct=extended_session.get("premarket_gap_pct"),
+                    change_amount=chg_amt,
+                    volume=extended_session.get("premarket_volume") or base_quote.volume,
+                    volume_ratio=extended_session.get("premarket_rvol") or base_quote.volume_ratio,
+                    high=extended_session.get("premarket_high") or float(pm_price),
+                    low=extended_session.get("premarket_low") or float(pm_price),
+                    pre_close=prev_c or base_quote.pre_close,
+                )
+        elif market_session == "trading" and extended_session.get("has_regular"):
+            reg_rvol = extended_session.get("intraday_rvol")
+            if isinstance(realtime_quote, UnifiedRealtimeQuote) and realtime_quote.volume_ratio is None and reg_rvol:
+                return dataclass_replace(realtime_quote, volume_ratio=reg_rvol)
+        return realtime_quote
+
+    def _maybe_register_intraday_watch(
+        self,
+        code: str,
+        stock_name: str,
+        result: Optional[AnalysisResult],
+        market: str,
+    ) -> None:
+        if market != "us" or result is None or not getattr(result, "success", False):
+            return
+        try:
+            from src.services.intraday_sentinel_service import get_intraday_sentinel
+
+            get_intraday_sentinel().register_analysis_watch(code=code, stock_name=stock_name, result=result)
+        except Exception as exc:
+            logger.debug("[%s] 注册盘中盯盘规则跳过: %s", code, exc)
+
     def _is_intraday_bar(self, df: pd.DataFrame, code: str, market_session: str) -> bool:
         """最后一根 K 线是否仍是"当日未收盘"的那根。
 
-        只在交易时段内成立：此时成交量只是盘中累计值，不能按全天量能解读。
+        在盘前与盘中时段均成立：此时成交量只是盘前/盘中累计值，不能按全天量能解读。
         收盘后（post_market/closed）拿到的是完整 K 线，可以正常判断。
         """
-        if market_session != "trading":
+        if market_session not in ("trading", "pre_market"):
             return False
         if df is None or df.empty or "date" not in df.columns:
             return False

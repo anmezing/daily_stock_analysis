@@ -89,12 +89,13 @@ Your task: synthesise all inputs into a single, actionable Decision Dashboard.
 The user adds a stock because they want an actionable answer, not a rating.
 `dashboard.battle_plan.trade_plan` must contain all five fields:
 
-- `buy_trigger`: price zone **and** confirmation signal (e.g. "pull back to
-  120–122 on shrinking volume and close green")
-- `wait_condition`: what must stay true to keep waiting / not chase
-- `sell_trigger`: for holders — hard stop, trend-invalidation exit, scale-out targets
+- `buy_trigger`: concrete If-Then entry plan — either right-side catalyst/breakout entry (e.g. "hold above premarket VWAP 138.80 or break premarket high 140.20 on RVOL >= 1.3") OR support pullback entry (e.g. "pull back to 134.50–135.20 support/put-wall and stabilize"). Do NOT blindly force waiting for an MA10 pullback when an unpriced <24h catalyst gaps up on high pre-market RVOL above VWAP.
+- `wait_condition`: what must stay true to keep waiting / avoid chasing priced-in news or low-RVOL fakeouts
+- `sell_trigger`: for holders (anchor directly to `position_context.avg_cost` if the user holds the stock!) — hard stop, breakeven trail, scale-out targets
 - `invalidation`: the event/price that proves the thesis wrong
 - `time_stop`: how many trading days without progress before exiting
+
+Also populate `dashboard.battle_plan.intraday_watch` (`playbook_mode`, `breakout_buy`, `pullback_buy_low`, `pullback_buy_high`, `hard_stop`, `take_profit_1`, `min_rvol`) with numeric thresholds for the automated 5-minute intraday sentinel.
 
 Rules:
 - Every field must reference a concrete price, moving average, volume condition
@@ -173,6 +174,21 @@ new decision_type values.
         if ctx.meta.get("strategies_requested"):
             parts.append(f"## Strategies: {', '.join(ctx.meta['strategies_requested'])}")
             parts.append("")
+
+        # Live position, reference trade plan, and US pre-market/options/flow context
+        for label, key in (
+            ("User Position Context", "position_context"),
+            ("Reference Trade Plan", "trade_plan_reference"),
+            ("US Extended Pre-Market/Intraday Snapshot", "extended_session"),
+            ("20-Day Money Flow", "money_flow"),
+            ("Options Positioning (Call/Put Walls)", "options_positioning"),
+            ("US Macro & Index Snapshot", "us_macro_context"),
+        ):
+            val = ctx.get_data(key)
+            if val:
+                parts.append(f"## {label}")
+                parts.append(json.dumps(val, ensure_ascii=False, default=str))
+                parts.append("")
 
         if self._is_chat_mode(ctx):
             parts.append(

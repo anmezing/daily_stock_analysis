@@ -16,7 +16,7 @@ Everything here is pure computation: no network, no LLM, no database.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
@@ -129,6 +129,11 @@ class TradePlan:
     invalidation: str = ""
     time_stop: str = ""
     basis: str = ""
+    playbook_mode: str = "pullback_or_breakout"
+    breakout_entry: Optional[float] = None
+    breakout_stop: Optional[float] = None
+    breakout_target: Optional[float] = None
+    intraday_watch_rules: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -146,6 +151,9 @@ def build_trade_plan(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     realtime = context.get("realtime") if isinstance(context.get("realtime"), dict) else {}
     trend = context.get("trend_analysis") if isinstance(context.get("trend_analysis"), dict) else {}
     history = context.get("history") if isinstance(context.get("history"), list) else []
+    extended = context.get("extended_session") if isinstance(context.get("extended_session"), dict) else {}
+    options_ctx = context.get("options_positioning") if isinstance(context.get("options_positioning"), dict) else {}
+    position_ctx = context.get("position_context") if isinstance(context.get("position_context"), dict) else {}
 
     code = str(context.get("code") or "")
     market = str(context.get("market") or "").strip().lower()
@@ -157,7 +165,11 @@ def build_trade_plan(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         except Exception:
             market = "cn"
 
-    close = _to_float(realtime.get("price")) or _to_float(today.get("close"))
+    close = (
+        _to_float(extended.get("effective_price"))
+        or _to_float(realtime.get("price"))
+        or _to_float(today.get("close"))
+    )
     if close is None or close <= 0:
         return TradePlan(
             basis="缺少最新价格，无法推算交易计划",
@@ -168,16 +180,31 @@ def build_trade_plan(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     ma20 = _to_float(today.get("ma20")) or _to_float(trend.get("ma20"))
     ma50 = _to_float(today.get("ma50")) or _to_float(trend.get("ma50"))
 
-    atr = compute_atr(history, 14)
-    if atr is None or atr <= 0:
-        atr = close * _fallback_atr_pct(market)
-    atr_pct = round(atr / close * 100.0, 2)
+    raw_atr = compute_atr(history, 14)
+    if raw_atr is None or raw_atr <= 0:
+        raw_atr = close * _fallback_atr_pct(market)
+    atr_pct = round(raw_atr / close * 100.0, 2)
+    # Cap effective planning ATR at 25% of spot so distressed small-caps with
+    # historical high ATR never produce zero or negative entry/stop prices.
+    atr = min(raw_atr, close * 0.25)
 
     swing_high, swing_low = _swing_levels(history, 20)
+    call_wall = _to_float(options_ctx.get("call_wall"))
+    put_wall = _to_float(options_ctx.get("put_wall"))
 
-    supports = [value for value in (ma10, ma20, ma50, swing_low) if value and value < close * 0.998]
+    pm_price = _to_float(extended.get("premarket_price"))
+    pm_high = _to_float(extended.get("premarket_high"))
+    pm_low = _to_float(extended.get("premarket_low"))
+    pm_vwap = _to_float(extended.get("premarket_vwap"))
+    pm_gap_pct = _to_float(extended.get("premarket_gap_pct"))
+    pm_rvol = _to_float(extended.get("premarket_rvol"))
+    above_pm_vwap = extended.get("above_premarket_vwap")
+
+    supports = [value for value in (ma10, ma20, ma50, swing_low, put_wall) if value and value < close * 0.998]
     support = max(supports) if supports else None
     resistance = swing_high if swing_high and swing_high > close * 1.002 else None
+    if resistance is None and call_wall and call_wall > close * 1.01:
+        resistance = call_wall
     if resistance is None and ma50 and ma50 > close * 1.02:
         resistance = ma50
 
@@ -189,8 +216,46 @@ def build_trade_plan(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if not trend_status and ma20 is None:
         bullish = False
 
+    # Pre-market momentum / Gap & Go detection: strong overnight gap holding above
+    # pre-market VWAP with active pre-market RVOL should NOT force waiting for MA10.
+    is_gap_and_go = bool(
+        market == "us"
+        and extended.get("has_premarket")
+        and pm_price is not None
+        and pm_gap_pct is not None
+        and pm_gap_pct >= 1.5
+        and above_pm_vwap is not False
+        and (pm_rvol is None or pm_rvol >= 1.25)
+        and (ma20 is None or close >= ma20 * 0.985)
+    )
+
+    playbook_mode = "pullback_or_breakout"
+    breakout_level: Optional[float] = None
+    breakout_stop: Optional[float] = None
+    breakout_target: Optional[float] = None
+
     # --- entry zone -----------------------------------------------------
-    if bullish and ma20 is not None:
+    if is_gap_and_go:
+        playbook_mode = "gap_and_go"
+        vwap_anchor = pm_vwap if (pm_vwap and pm_vwap > 0) else (close - 0.25 * atr)
+        entry_low = min(vwap_anchor - 0.15 * atr, close - 0.30 * atr)
+        entry_high = max(vwap_anchor + 0.10 * atr, min(close, vwap_anchor + 0.25 * atr))
+        if entry_high - entry_low < MIN_ENTRY_ZONE_ATR * atr:
+            entry_low = entry_high - MIN_ENTRY_ZONE_ATR * atr
+        breakout_level = max(pm_high or close, close * 1.002)
+        breakout_stop = min(pm_low or (entry_low - 0.5 * atr), breakout_level - 0.9 * atr)
+        breakout_target = breakout_level + 2.0 * atr
+        buy_trigger = (
+            f"【盘前强势跳空跟进】① 开盘 15 分钟回踩盘前 VWAP 区间 {entry_low:.2f}–{entry_high:.2f} 不破直接分批买；"
+            f"② 或开盘放量（同刻量比≥1.3）有效站稳盘前高点 {breakout_level:.2f} 右侧跟进"
+            f"（突破仓止损 {breakout_stop:.2f}，目标 {breakout_target:.2f}，无需死等 MA10 回踩）"
+        )
+        wait_condition = (
+            f"开盘冲高高于 {breakout_level + 0.8 * atr:.2f} 且量能跟不上时不追；"
+            f"若高开低走放量跌破盘前低点 {(pm_low or entry_low):.2f} 且收不回日内 VWAP → 判定假突破，全天观望"
+        )
+    elif bullish and ma20 is not None:
+        playbook_mode = "pullback_or_breakout"
         anchor = ma10 if (ma10 and ma10 < close) else ma20
         entry_low = max(anchor, close - 1.0 * atr)
         entry_high = min(close, anchor + 0.5 * atr)
@@ -202,6 +267,8 @@ def build_trade_plan(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             # collapses to a few cents.  Widen it downward toward support.
             entry_low = entry_high - MIN_ENTRY_ZONE_ATR * atr
         breakout_level = resistance if resistance else close + atr
+        if pm_high and pm_high > close * 1.003 and pm_high < breakout_level:
+            breakout_level = pm_high
         # The breakout path enters at breakout_level, so it needs its own
         # stop/target: the pullback target_1 below can sit under the trigger.
         breakout_stop = breakout_level - 1.0 * atr
@@ -218,8 +285,12 @@ def build_trade_plan(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             else f"现价高于 {entry_high + 0.8 * atr:.2f} 时不追，等回踩到买入区间"
         )
     elif ma20 is not None:
+        playbook_mode = "wait_below_ma20"
         entry_low = ma20 - 0.3 * atr
         entry_high = ma20 + 0.3 * atr
+        breakout_level = ma20 + 0.3 * atr
+        breakout_stop = ma20 - 0.8 * atr
+        breakout_target = breakout_level + 1.8 * atr
         buy_trigger = (
             f"先不买；等收盘重新站上 MA20（{ma20:.2f}）并维持 2 个交易日，"
             f"回踩 {entry_low:.2f}–{entry_high:.2f} 不破再买"
@@ -229,8 +300,13 @@ def build_trade_plan(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             f"不接下跌；只有站回 MA20 且量能不放大才重新评估"
         )
     else:
+        playbook_mode = "insufficient_ma_wait"
         entry_low = close - 0.8 * atr
         entry_high = close - 0.1 * atr
+        if swing_high:
+            breakout_level = swing_high
+            breakout_stop = swing_high - 1.0 * atr
+            breakout_target = swing_high + 2.0 * atr
         buy_trigger = (
             f"均线数据不足；等回踩 {entry_low:.2f}–{entry_high:.2f} 且出现止跌信号后再买，"
             f"或放量突破 {swing_high:.2f} 后回踩确认"
@@ -239,10 +315,14 @@ def build_trade_plan(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         )
         wait_condition = "趋势结构不清晰，先观望，等价格与均线关系明确"
 
+    entry_low = max(0.01, entry_low)
+    entry_high = max(entry_low, entry_high)
+    if breakout_stop is not None:
+        breakout_stop = max(0.01, breakout_stop)
     entry_mid = (entry_low + entry_high) / 2.0
 
     # --- stop / targets -------------------------------------------------
-    stop_from_support = (support - 0.3 * atr) if support else None
+    stop_from_support = max(0.01, support - 0.3 * atr) if support else None
     stop = min(entry_low - 0.8 * atr, stop_from_support) if stop_from_support else entry_low - 0.8 * atr
     if stop >= entry_low:
         stop = entry_low - 0.5 * atr
@@ -250,6 +330,7 @@ def build_trade_plan(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     # problem, not a trading signal.
     if entry_mid > 0 and (entry_mid - stop) / entry_mid > 0.12:
         stop = entry_mid * 0.88
+    stop = max(0.01, min(stop, max(0.01, entry_low * 0.995)))
 
     risk = max(entry_mid - stop, atr * 0.5)
     target_1 = entry_mid + 2.0 * risk
@@ -259,11 +340,32 @@ def build_trade_plan(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     risk_reward = round((target_1 - entry_mid) / risk, 2) if risk > 0 else None
 
     ma_reference = ma20 if ma20 is not None else (ma10 or close)
-    sell_trigger = (
-        f"持仓者：收盘跌破 {stop:.2f} 无条件止损；"
-        f"收盘跌破 MA20（{ma_reference:.2f}）且 3 个交易日未收回 → 减仓/离场；"
-        f"触及 {target_1:.2f} 减半，{target_2:.2f} 再减"
-    )
+    has_pos = bool(position_ctx.get("has_position"))
+    avg_cost = _to_float(position_ctx.get("avg_cost"))
+    effective_stop = stop
+    if has_pos and avg_cost and avg_cost > 0:
+        pnl_pct = (close - avg_cost) / avg_cost * 100.0
+        if pnl_pct >= 4.0:
+            # Lock in breakeven / trailing profit once up >= 4%
+            effective_stop = max(stop, min(close - 0.8 * atr, avg_cost * 1.003))
+        elif pnl_pct < 0:
+            # Cap single-position downside from cost at ~8% unless structural stop is tighter
+            effective_stop = max(stop, avg_cost * 0.92)
+        if effective_stop >= close:
+            effective_stop = close - 0.5 * atr
+        effective_stop = max(0.01, min(effective_stop, max(0.01, close * 0.995)))
+        sell_trigger = (
+            f"【已持仓｜成本 {avg_cost:.2f}，浮盈亏 {pnl_pct:+.2f}%】"
+            f"盘中跌破 {effective_stop:.2f}（且处于日内 VWAP 下方）无条件防守离场；"
+            f"收盘跌破 MA20（{ma_reference:.2f}）减仓；"
+            f"上冲 {target_1:.2f} 止盈减半，{target_2:.2f} 再减"
+        )
+    else:
+        sell_trigger = (
+            f"持仓者：收盘跌破 {stop:.2f} 无条件止损；"
+            f"收盘跌破 MA20（{ma_reference:.2f}）且 3 个交易日未收回 → 减仓/离场；"
+            f"触及 {target_1:.2f} 减半，{target_2:.2f} 再减"
+        )
     invalidation = (
         f"论点失效：放量跌破 {support:.2f}（近期支撑）；财报不及预期或 guidance 下修；"
         f"出现监管调查、做空报告等重大利空"
@@ -283,12 +385,42 @@ def build_trade_plan(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         basis += f" | 支撑≈{support:.2f}"
     if resistance:
         basis += f" | 压力≈{resistance:.2f}"
+    if pm_vwap:
+        basis += f" | 盘前VWAP={pm_vwap:.2f}"
+    if call_wall:
+        basis += f" | Call墙={call_wall:.2f}"
+    if put_wall:
+        basis += f" | Put墙={put_wall:.2f}"
+
+    tp1_watch = target_1
+    min_call_tp = max(close + 0.8 * atr, entry_mid + 1.0 * risk)
+    if call_wall and min_call_tp <= call_wall < target_1:
+        if not (has_pos and avg_cost and avg_cost > 0) or call_wall >= avg_cost * 1.015:
+            tp1_watch = call_wall
+    if has_pos and avg_cost and avg_cost > 0:
+        # An active holder's take-profit alert must never sit below cost basis.
+        tp1_watch = max(tp1_watch, avg_cost * 1.015, close + 1.0 * atr)
+
+    watch_rules: Dict[str, Any] = {
+        "playbook_mode": playbook_mode,
+        "has_position": has_pos,
+        "avg_cost": _round_price(avg_cost),
+        "breakout_buy": _round_price(breakout_level) if playbook_mode != "wait_below_ma20" else None,
+        "breakout_stop": _round_price(breakout_stop),
+        "breakout_target": _round_price(breakout_target),
+        "pullback_buy_low": _round_price(entry_low) if playbook_mode != "wait_below_ma20" else None,
+        "pullback_buy_high": _round_price(entry_high) if playbook_mode != "wait_below_ma20" else None,
+        "hard_stop": _round_price(effective_stop),
+        "take_profit_1": _round_price(tp1_watch),
+        "take_profit_2": _round_price(max(target_2, tp1_watch * 1.02)),
+        "min_rvol": 1.3,
+    }
 
     return TradePlan(
         ready=True,
         entry_low=_round_price(entry_low),
         entry_high=_round_price(entry_high),
-        stop_loss=_round_price(stop),
+        stop_loss=_round_price(effective_stop),
         target_1=_round_price(target_1),
         target_2=_round_price(target_2),
         risk_reward=risk_reward,
@@ -300,6 +432,11 @@ def build_trade_plan(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         invalidation=invalidation,
         time_stop=time_stop,
         basis=basis,
+        playbook_mode=playbook_mode,
+        breakout_entry=_round_price(breakout_level),
+        breakout_stop=_round_price(breakout_stop),
+        breakout_target=_round_price(breakout_target),
+        intraday_watch_rules=watch_rules,
     ).to_dict()
 
 
@@ -354,6 +491,38 @@ def apply_trade_plan_fallback(
             sniper["secondary_buy"] = f"{secondary:.2f}"
 
     battle["sniper_points"] = sniper
+
+    # Merge machine-readable intraday_watch thresholds (model output + rule fallback)
+    ref_watch = plan.get("intraday_watch_rules")
+    if isinstance(ref_watch, dict) and ref_watch:
+        model_watch = battle.get("intraday_watch")
+        if not isinstance(model_watch, dict):
+            model_watch = {}
+        merged_watch = dict(ref_watch)
+        for w_key, w_val in model_watch.items():
+            if w_key in ("playbook_mode",):
+                if not _empty_text(w_val):
+                    merged_watch[w_key] = str(w_val).strip()
+            elif w_key in ("has_position",):
+                if isinstance(w_val, bool):
+                    merged_watch[w_key] = w_val
+            else:
+                num = _to_float(w_val)
+                if num is not None and num > 0:
+                    merged_watch[w_key] = _round_price(num)
+        # Never allow an LLM structural stop to downgrade an active holding's breakeven/max-loss guard
+        if ref_watch.get("has_position"):
+            ref_stop = _to_float(ref_watch.get("hard_stop"))
+            cur_stop = _to_float(merged_watch.get("hard_stop"))
+            if ref_stop and (cur_stop is None or cur_stop < ref_stop):
+                merged_watch["hard_stop"] = _round_price(ref_stop)
+            ref_tp = _to_float(ref_watch.get("take_profit_1"))
+            ref_cost = _to_float(ref_watch.get("avg_cost"))
+            cur_tp = _to_float(merged_watch.get("take_profit_1"))
+            if ref_cost and ref_cost > 0 and ref_tp and (cur_tp is None or cur_tp < ref_cost * 1.01):
+                merged_watch["take_profit_1"] = _round_price(ref_tp)
+        battle["intraday_watch"] = merged_watch
+
     dashboard["battle_plan"] = battle
     result.dashboard = dashboard
     return result

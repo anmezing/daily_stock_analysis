@@ -116,11 +116,20 @@ AGENT_SYSTEM_PROMPT = """你是一位专注于趋势交易的{market_role}投资
         "battle_plan": {{
             "sniper_points": {{"ideal_buy": "", "secondary_buy": "", "stop_loss": "", "take_profit": ""}},
             "trade_plan": {{
-                "buy_trigger": "<price zone + confirmation signal>",
-                "wait_condition": "<what keeps you waiting / no-chase rule>",
-                "sell_trigger": "<hard stop + trend-invalidation exit + scale-out targets>",
+                "buy_trigger": "<If-Then entry trigger: e.g. hold above premarket VWAP / break above premarket high with RVOL>=1.3, OR pullback to support zone>",
+                "wait_condition": "<what keeps you waiting / no-chase or priced-in rule>",
+                "sell_trigger": "<anchored to user's avg_cost if holding: hard stop + trend-invalidation exit + scale-out targets>",
                 "invalidation": "<event/price that proves the thesis wrong>",
                 "time_stop": "<exit if no progress after N trading days>"
+            }},
+            "intraday_watch": {{
+                "playbook_mode": "<gap_and_go|pullback_buy|wait_watch|trim_or_exit>",
+                "breakout_buy": null,
+                "pullback_buy_low": null,
+                "pullback_buy_high": null,
+                "hard_stop": null,
+                "take_profit_1": null,
+                "min_rvol": 1.3
             }},
             "position_strategy": {{"suggested_position": "", "entry_plan": "", "risk_control": ""}},
             "action_checklist": []
@@ -473,6 +482,31 @@ class AgentExecutor:
                 parts.append(
                     f"\n[系统按规则推算的参考交易计划（可采纳或说明调整理由）]\n"
                     f"{json.dumps(context['trade_plan_reference'], ensure_ascii=False, default=str)}"
+                )
+            if context.get("position_context"):
+                parts.append(
+                    f"\n[用户当前真实持仓状态（空仓则聚焦买点，持仓则围绕 avg_cost 制定止盈止损）]\n"
+                    f"{json.dumps(context['position_context'], ensure_ascii=False, default=str)}"
+                )
+            if context.get("extended_session"):
+                parts.append(
+                    f"\n[美股盘前/盘中分时量价快照（含盘前价、Gap%、VWAP、同刻量比）]\n"
+                    f"{json.dumps(context['extended_session'], ensure_ascii=False, default=str)}"
+                )
+            if context.get("money_flow"):
+                parts.append(
+                    f"\n[近20日主力买卖资金流（上涨日/下跌日量能比与CMF）]\n"
+                    f"{json.dumps(context['money_flow'], ensure_ascii=False, default=str)}"
+                )
+            if context.get("options_positioning"):
+                parts.append(
+                    f"\n[近期期权多空持仓与Call/Put期权墙]\n"
+                    f"{json.dumps(context['options_positioning'], ensure_ascii=False, default=str)}"
+                )
+            if context.get("us_macro_context"):
+                parts.append(
+                    f"\n[美股宏观利率/VIX与大盘指数快照]\n"
+                    f"{json.dumps(context['us_macro_context'], ensure_ascii=False, default=str)}"
                 )
             if context.get("market_themes"):
                 parts.append(

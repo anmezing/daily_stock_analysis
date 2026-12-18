@@ -446,9 +446,7 @@ def fetch_alpaca_5m_bars(
     api_secret: Optional[str] = None,
     lookback_days: int = 14,
 ) -> Optional[pd.DataFrame]:
-    """Fetch extended-hours 5-minute OHLCV bars from Alpaca Data API v2 (IEX free feed)."""
-    global _ALPACA_5M_COOLDOWN_UNTIL
-
+    """Fetch extended-hours 5-minute OHLCV bars from Alpaca Data API v2 (SIP consolidated + live IEX tail)."""
     sym = canonical_stock_code(stock_code)
     if not sym or not is_us_stock_code(sym):
         return None
@@ -476,19 +474,28 @@ def fetch_alpaca_5m_bars(
         "APCA-API-SECRET-KEY": secret,
         "Accept": "application/json",
     }
-    base_params: Dict[str, Any] = {
-        "timeframe": "5Min",
-        "start": start_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "end": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "limit": 10000,
-        "adjustment": "raw",
-        "feed": "iex",
-    }
-    try:
-        bars: List[Dict[str, Any]] = []
+
+    def _query_bars(
+        feed_name: str,
+        window_start: datetime,
+        window_end: datetime,
+        *,
+        allow_403_422: bool = False,
+    ) -> Optional[List[Dict[str, Any]]]:
+        global _ALPACA_5M_COOLDOWN_UNTIL
+        if window_end <= window_start:
+            return []
+        collected: List[Dict[str, Any]] = []
         page_token: Optional[str] = None
         for _ in range(2):
-            params = dict(base_params)
+            params: Dict[str, Any] = {
+                "timeframe": "5Min",
+                "start": window_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "end": window_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "limit": 10000,
+                "adjustment": "raw",
+                "feed": feed_name,
+            }
             if page_token:
                 params["page_token"] = page_token
             resp = requests.get(
@@ -507,38 +514,95 @@ def fetch_alpaca_5m_bars(
                     _ALPACA_5M_COOLDOWN_UNTIL = time.time() + 1800.0
                 logger.warning("[Alpaca] API 凭证认证失败 (401)，冷却 30m 并切换备用源")
                 return None
+            if allow_403_422 and resp.status_code in (403, 422):
+                logger.debug("[Alpaca] %s 5m SIP 受限 (%s)，回退 IEX", sym, resp.status_code)
+                return []
             if resp.status_code != 200:
-                logger.debug("[Alpaca] %s 5m bars HTTP %s", sym, resp.status_code)
-                return None
+                logger.debug("[Alpaca] %s 5m bars (%s) HTTP %s", sym, feed_name, resp.status_code)
+                return [] if allow_403_422 else None
             payload = resp.json() or {}
             chunk = payload.get("bars") or []
             if isinstance(chunk, list):
-                bars.extend(b for b in chunk if isinstance(b, dict))
+                collected.extend(b for b in chunk if isinstance(b, dict))
             page_token = payload.get("next_page_token")
             if not page_token:
                 break
+        return collected
 
-        if not bars:
+    try:
+        def _extract_valid_bars(raw_list: Optional[List[Dict[str, Any]]]) -> Tuple[pd.DatetimeIndex, List[Dict[str, Any]]]:
+            valid_items = [b for b in (raw_list or []) if isinstance(b, dict) and b.get("t")]
+            if not valid_items:
+                return pd.DatetimeIndex([], tz=_NY_TZ), []
+            raw_ts = [b["t"] for b in valid_items]
+            try:
+                parsed_utc = pd.to_datetime(raw_ts, utc=True, format="ISO8601")
+            except TypeError:
+                parsed_utc = pd.to_datetime(raw_ts, utc=True)
+            ts_idx = parsed_utc.floor("us").tz_convert(_NY_TZ)
+            return ts_idx, valid_items
+
+        # 1) SIP consolidated feed up to now-16m (free tier allowed): captures full Nasdaq/NYSE/Arca
+        #    04:00–08:00 ET pre-market volume & historical 10d RVOL baseline that IEX misses.
+        sip_cutoff_utc = now_utc - timedelta(minutes=16)
+        sip_bars = _query_bars("sip", start_utc, sip_cutoff_utc, allow_403_422=True)
+        if sip_bars is None:
             return None
-        rows = []
-        timestamps = []
-        for bar in bars:
-            if not isinstance(bar, dict) or not bar.get("t"):
-                continue
-            timestamps.append(bar["t"])
-            rows.append(
-                {
+        sip_idx, valid_sip = _extract_valid_bars(sip_bars)
+
+        # 2) Live IEX tail: match downstream _compute_session_rvol predicate symmetrically —
+        #    fetch 14d IEX (single HTTP call < limit=10000) whenever today's active session has
+        #    0 pre-market SIP bars (08:00–09:30 ET) or <3 regular-session SIP bars (09:30–16:00 ET,
+        #    including early open, delayed opening auctions, or LULD halts), or SIP returned empty.
+        now_et = now_utc.astimezone(_NY_TZ)
+        today_ny = now_et.date()
+        now_mod_et = now_et.hour * 60 + now_et.minute
+        today_sip_mods = [ts.hour * 60 + ts.minute for ts in sip_idx if ts.date() == today_ny]
+        today_pre_sip = sum(1 for m in today_sip_mods if 240 <= m < 570)
+        today_reg_sip = sum(1 for m in today_sip_mods if 570 <= m < 960)
+        need_full_iex_history = (
+            (not valid_sip)
+            or (480 <= now_mod_et < 570 and today_pre_sip == 0)
+            or (570 <= now_mod_et < 960 and today_reg_sip < 3)
+        )
+        iex_start_utc = start_utc if need_full_iex_history else max(start_utc, now_utc - timedelta(minutes=25))
+        iex_bars = _query_bars("iex", iex_start_utc, now_utc, allow_403_422=False)
+        if iex_bars is None and not valid_sip:
+            return None
+        iex_idx, valid_iex = _extract_valid_bars(iex_bars)
+
+        by_ts: Dict[pd.Timestamp, Dict[str, Any]] = {}
+        for ts, bar in zip(sip_idx, valid_sip):
+            by_ts[ts] = {
+                "Open": bar.get("o"),
+                "High": bar.get("h"),
+                "Low": bar.get("l"),
+                "Close": bar.get("c"),
+                "Volume": bar.get("v", 0),
+                "_is_sip": True,
+                "_iex_vol": 0.0,
+            }
+        for ts, bar in zip(iex_idx, valid_iex):
+            iex_v = float(bar.get("v", 0) or 0.0)
+            if ts in by_ts:
+                # Keep SIP consolidated OHLCV, attach IEX venue volume for early-open apples-to-apples RVOL
+                by_ts[ts]["_iex_vol"] = iex_v
+            else:
+                by_ts[ts] = {
                     "Open": bar.get("o"),
                     "High": bar.get("h"),
                     "Low": bar.get("l"),
                     "Close": bar.get("c"),
                     "Volume": bar.get("v", 0),
+                    "_is_sip": False,
+                    "_iex_vol": iex_v,
                 }
-            )
-        if not rows:
+
+        if not by_ts:
             return None
-        idx = pd.to_datetime(timestamps, utc=True).tz_convert(_NY_TZ)
-        return pd.DataFrame(rows, index=idx)
+        sorted_ts = sorted(by_ts.keys())
+        frame = pd.DataFrame([by_ts[ts] for ts in sorted_ts], index=pd.DatetimeIndex(sorted_ts))
+        return frame
     except Exception as exc:
         logger.debug("[Alpaca] %s 5m bars fetch failed: %s", sym, exc)
         return None

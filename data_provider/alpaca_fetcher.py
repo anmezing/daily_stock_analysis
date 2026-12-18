@@ -266,7 +266,10 @@ class AlpacaFetcher(BaseFetcher):
         req_start = str(work["_requested_start"].iloc[0]) if "_requested_start" in work.columns else None
         req_end = str(work["_requested_end"].iloc[0]) if "_requested_end" in work.columns else None
 
-        ts_ny = pd.to_datetime(work["t"], utc=True, errors="coerce").dt.tz_convert(_NY_TZ)
+        try:
+            ts_ny = pd.to_datetime(work["t"], utc=True, errors="coerce", format="ISO8601").dt.tz_convert(_NY_TZ)
+        except TypeError:
+            ts_ny = pd.to_datetime(work["t"], utc=True, errors="coerce").dt.tz_convert(_NY_TZ)
         work["date"] = ts_ny.dt.date
         work = work[work["date"].notna()].copy()
         if work.empty:
@@ -313,7 +316,7 @@ class AlpacaFetcher(BaseFetcher):
             dt = pd.to_datetime(ts_raw, utc=True)
             if pd.isna(dt):
                 return None
-            return dt.tz_convert(_NY_TZ).to_pydatetime()
+            return dt.floor("us").tz_convert(_NY_TZ).to_pydatetime()
         except Exception:
             return None
 

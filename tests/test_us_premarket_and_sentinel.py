@@ -1395,6 +1395,194 @@ class TestPositionTrackerSentinelAndTelegramClosedLoop(unittest.TestCase):
         self.assertAlmostEqual(enh_overnight["yesterday"]["close"], 147.21)
         self.assertNotIn("realtime", enh_overnight)
 
+        # 10) Alpaca SIP+IEX 5m stitching, total_mv pre-market turnover, nanosecond 0-warning parse, and macro 0-result cache guard
+        import warnings
+        from data_provider.alpaca_fetcher import AlpacaFetcher
+        from src.core.us_market_intelligence import fetch_alpaca_5m_bars
+
+        with warnings.catch_warnings(record=True) as caught_ns:
+            warnings.simplefilter("always")
+            parsed_ns = AlpacaFetcher._parse_ny_datetime("2026-12-18T12:41:44.123456789Z")
+        self.assertIsNotNone(parsed_ns)
+        self.assertEqual(len([w for w in caught_ns if "nanoseconds" in str(w.message)]), 0)
+
+        sip_resp = MagicMock(status_code=200)
+        sip_resp.json.return_value = {
+            "bars": [
+                {"t": "2026-12-18T12:20:00Z", "o": 137.0, "h": 137.4, "l": 136.8, "c": 137.1, "v": 850000},
+                {"t": "2026-12-18T12:25:00Z", "o": 137.1, "h": 137.2, "l": 136.6, "c": 136.8, "v": 920000},
+            ]
+        }
+        iex_resp = MagicMock(status_code=200)
+        iex_resp.json.return_value = {
+            "bars": [
+                {"t": "2026-12-18T12:25:00.000000Z", "o": 137.1, "h": 137.1, "l": 136.7, "c": 136.8, "v": 12000},
+                {"t": "2026-12-18T12:40:00Z", "o": 136.8, "h": 136.9, "l": 136.5, "c": 136.67, "v": 45000},
+            ]
+        }
+        with patch("src.core.us_market_intelligence.requests.get", side_effect=[sip_resp, iex_resp]):
+            stitched_5m = fetch_alpaca_5m_bars("NVDA", api_key="PK1", api_secret="SK1")
+        self.assertIsNotNone(stitched_5m)
+        self.assertEqual(len(stitched_5m), 3)
+        # Overlap bar at 12:25Z keeps SIP consolidated volume (920,000), not thin IEX volume (12,000)
+        self.assertEqual(int(stitched_5m["Volume"].iloc[1]), 920000)
+        self.assertAlmostEqual(float(stitched_5m["Close"].iloc[-1]), 136.67)
+
+        # Alpaca pre-08:00 ET quote holds yesterday's IEX volume (1.2M) + Yahoo supplemented consolidated turnover (1.6737%) & total_mv:
+        # MUST derive real ~0.0102% pre-market turnover from pm_amt / total_mv instead of 340x IEX/SIP mixed ratio (3.49%)!
+        alp_pm_base = UnifiedRealtimeQuote(
+            code="NVDA",
+            name="英伟达",
+            source=RealtimeSource.ALPACA,
+            price=137.78,
+            pre_close=137.97,
+            volume=1_200_000,
+            turnover_rate=1.6737,
+            total_mv=3_350_000_000_000.0,
+        )
+        nvda_pm_quote = StockAnalysisPipeline._apply_us_extended_to_quote(
+            code="NVDA",
+            stock_name="英伟达",
+            market_session="pre_market",
+            realtime_quote=alp_pm_base,
+            extended_session={
+                "status": "ok",
+                "source": "alpaca_iex",
+                "prev_regular_close": 137.97,
+                "has_premarket": True,
+                "premarket_open": 137.20,
+                "premarket_price": 136.67,
+                "premarket_high": 137.50,
+                "premarket_low": 136.40,
+                "premarket_volume": 2_500_000,
+                "premarket_vwap": 136.90,
+                "premarket_gap_pct": -0.94,
+                "premarket_rvol": 1.35,
+            },
+        )
+        self.assertIsNotNone(nvda_pm_quote.turnover_rate)
+        self.assertGreater(nvda_pm_quote.turnover_rate, 0.0)
+        self.assertLess(nvda_pm_quote.turnover_rate, 0.05)
+        self.assertAlmostEqual(nvda_pm_quote.volume_ratio, 1.35)
+
+        # 11) Early regular-open (09:40 ET) SIP+IEX stitched RVOL stays apples-to-apples (~2.0x IEX-vs-IEX, not 0.05x)
+        from src.core.us_intraday_metrics import analyze_us_intraday_bars
+
+        early_idx = pd.DatetimeIndex(
+            [
+                datetime(2026, 12, 16, 9, 30, tzinfo=_NY_TZ),
+                datetime(2026, 12, 16, 9, 35, tzinfo=_NY_TZ),
+                datetime(2026, 12, 17, 9, 30, tzinfo=_NY_TZ),
+                datetime(2026, 12, 17, 9, 35, tzinfo=_NY_TZ),
+                datetime(2026, 12, 18, 9, 30, tzinfo=_NY_TZ),
+                datetime(2026, 12, 18, 9, 35, tzinfo=_NY_TZ),
+            ]
+        )
+        early_open_df = pd.DataFrame(
+            {
+                "Open": [135.0, 135.5, 137.0, 137.5, 138.0, 139.0],
+                "High": [135.6, 136.0, 137.6, 138.0, 139.2, 140.5],
+                "Low": [134.8, 135.2, 136.8, 137.2, 137.9, 138.8],
+                "Close": [135.5, 135.8, 137.5, 137.9, 139.0, 140.2],
+                # Prior days have 100% SIP consolidated volume (~1M/bar); today 09:30-09:35 only has IEX (~50k/bar)
+                "Volume": [1_000_000, 1_000_000, 1_000_000, 1_000_000, 50_000, 50_000],
+                "_is_sip": [True, True, True, True, False, False],
+                "_iex_vol": [25_000.0, 25_000.0, 25_000.0, 25_000.0, 50_000.0, 50_000.0],
+            },
+            index=early_idx,
+        )
+        early_parsed = analyze_us_intraday_bars(
+            early_open_df,
+            prev_regular_close=137.97,
+            now_et=datetime(2026, 12, 18, 9, 40, tzinfo=_NY_TZ),
+        )
+        self.assertEqual(early_parsed["status"], "ok")
+        self.assertAlmostEqual(early_parsed["intraday_rvol"], 2.0, places=2)
+
+        # 12) macro_policy skips SerpAPI/GoogleNewsRSS in primary pool, rescues 0-result with Brave, and never poisons shared_cache with 0 results
+        from src.search_service import SearchResponse, SearchResult, SearchService
+
+        today_iso = datetime.now().date().isoformat()
+        old_iso = "2024-01-01"
+        svc_rescue = SearchService(
+            tavily_keys=["tv1"],
+            brave_keys=["br1"],
+            serpapi_keys=["sp1"],
+            finnhub_keys=["fh1"],
+            rss_news_enabled=True,
+            searxng_public_instances_enabled=False,
+        )
+        by_name = {p.name: p for p in svc_rescue._providers}
+        # First stock: Tavily returns only stale item (filtered to 0) -> Brave rescues with fresh macro news!
+        by_name["Tavily"].search = MagicMock(
+            return_value=SearchResponse(
+                query="q",
+                results=[SearchResult(title="Stale", snippet="s", url="https://a.com/1", source="a.com", published_date=old_iso)],
+                provider="Tavily",
+                success=True,
+            )
+        )
+        by_name["Brave"].search = MagicMock(
+            return_value=SearchResponse(
+                query="q",
+                results=[SearchResult(title="Fresh Fed macro", snippet="s", url="https://b.com/1", source="b.com", published_date=today_iso)],
+                provider="Brave",
+                success=True,
+            )
+        )
+        by_name["SerpAPI"].search = MagicMock(
+            return_value=SearchResponse(query="q", results=[], provider="SerpAPI", success=True)
+        )
+        by_name["FinnhubNews"].search = MagicMock(
+            return_value=SearchResponse(
+                query="q",
+                results=[SearchResult(title="FH news", snippet="s", url="https://c.com/1", source="c.com", published_date=today_iso)],
+                provider="FinnhubNews",
+                success=True,
+            )
+        )
+        by_name["GoogleNewsRSS"].search = MagicMock(
+            return_value=SearchResponse(query="q", results=[], provider="GoogleNewsRSS", success=True)
+        )
+        with patch.object(svc_rescue, "_direct_sec_filings", return_value=SearchResponse(query="sec", results=[], provider="SEC", success=True)), \
+             patch.object(svc_rescue, "_direct_us_china_exposure", return_value=SearchResponse(query="cn", results=[], provider="SEC", success=True)), \
+             patch("src.search_service.time.sleep"):
+            intel_res = svc_rescue.search_comprehensive_intel("NVDA", "英伟达")
+        self.assertIn("macro_policy", intel_res)
+        self.assertEqual(len(intel_res["macro_policy"].results), 1)
+        self.assertEqual(intel_res["macro_policy"].results[0].title, "Fresh Fed macro")
+        # Neither GoogleNewsRSS nor SerpAPI was selected in primary rotation when Tavily/Brave/FinnhubNews succeeded
+        by_name["GoogleNewsRSS"].search.assert_not_called()
+        # _provider_search forwards stock_code to SerpAPISearchProvider (accepts_stock_code=True)
+        svc_rescue._provider_search(
+            by_name["SerpAPI"],
+            "site:sec.gov 英伟达 NVDA",
+            max_results=3,
+            days=3,
+            stock_code="NVDA",
+        )
+        self.assertEqual(by_name["SerpAPI"].search.call_args.kwargs.get("stock_code"), "NVDA")
+
+        # Verify empty filtered macro_policy is NOT cached in shared_cache
+        svc_empty_cache = SearchService(
+            tavily_keys=["tv1"],
+            rss_news_enabled=False,
+            searxng_public_instances_enabled=False,
+        )
+        svc_empty_cache._providers[0].search = MagicMock(
+            return_value=SearchResponse(
+                query="q",
+                results=[SearchResult(title="Stale", snippet="s", url="https://a.com/1", source="a.com", published_date=old_iso)],
+                provider="Tavily",
+                success=True,
+            )
+        )
+        with patch.object(svc_empty_cache, "_direct_sec_filings", return_value=SearchResponse(query="sec", results=[], provider="SEC", success=True)), \
+             patch.object(svc_empty_cache, "_direct_us_china_exposure", return_value=SearchResponse(query="cn", results=[], provider="SEC", success=True)), \
+             patch("src.search_service.time.sleep"):
+            svc_empty_cache.search_comprehensive_intel("NVDA", "英伟达")
+        self.assertEqual(len(svc_empty_cache._cache), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

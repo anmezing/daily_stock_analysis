@@ -221,16 +221,19 @@ def _same_time_rvol(
     start_min: int,
     cutoff_min: int,
     min_prior_days: int = 2,
+    value_col: str = "Volume",
 ) -> Optional[float]:
     if today_cum_vol <= 0 or cutoff_min < start_min:
         return None
     prior_samples: List[float] = []
     for _, day_df in sorted(prior_days_map.items()):
+        if day_df.empty or value_col not in day_df.columns:
+            continue
         mask = (day_df["_mod"] >= start_min) & (day_df["_mod"] <= cutoff_min)
         sub = day_df.loc[mask]
         if sub.empty:
             continue
-        vol = float(pd.to_numeric(sub["Volume"], errors="coerce").fillna(0.0).sum())
+        vol = float(pd.to_numeric(sub[value_col], errors="coerce").fillna(0.0).sum())
         if vol > 0:
             prior_samples.append(vol)
     if len(prior_samples) < min_prior_days:
@@ -336,6 +339,65 @@ def analyze_us_intraday_bars(
         "has_postmarket": not post_df.empty,
     }
 
+    has_feed_tags = "_is_sip" in work.columns
+    prior_sip_map: Optional[Dict[date, pd.DataFrame]] = (
+        {d: df[df["_is_sip"].astype(bool)] for d, df in prior_days_map.items()}
+        if has_feed_tags
+        else None
+    )
+
+    def _compute_session_rvol(session_df: pd.DataFrame, total_vol: float, start_min: int) -> Optional[float]:
+        if session_df.empty:
+            return None
+        cutoff_min = int(session_df["_mod"].iloc[-1])
+        if not has_feed_tags:
+            return _same_time_rvol(
+                prior_days_map=prior_days_map,
+                today_cum_vol=total_vol,
+                start_min=start_min,
+                cutoff_min=cutoff_min,
+            )
+        # Keep RVOL strictly apples-to-apples (SIP-vs-SIP or IEX-vs-IEX) so stitching a 2.5%-share
+        # live IEX tail onto 100%-share consolidated SIP history never understates early-open RVOL.
+        sip_sub = session_df[session_df["_is_sip"].astype(bool)]
+        use_sip = (not sip_sub.empty) and (
+            start_min != _REG_OPEN_MIN or len(sip_sub) >= 3 or "_iex_vol" not in session_df.columns
+        )
+        if use_sip and prior_sip_map is not None:
+            sip_vol = float(pd.to_numeric(sip_sub["Volume"], errors="coerce").fillna(0.0).sum())
+            sip_cutoff = int(sip_sub["_mod"].iloc[-1])
+            sip_rvol = _same_time_rvol(
+                prior_days_map=prior_sip_map,
+                today_cum_vol=sip_vol,
+                start_min=start_min,
+                cutoff_min=sip_cutoff,
+                value_col="Volume",
+            )
+            if sip_rvol is not None:
+                return sip_rvol
+        if "_iex_vol" in session_df.columns:
+            iex_vol = float(pd.to_numeric(session_df["_iex_vol"], errors="coerce").fillna(0.0).sum())
+            iex_rvol = _same_time_rvol(
+                prior_days_map=prior_days_map,
+                today_cum_vol=iex_vol,
+                start_min=start_min,
+                cutoff_min=cutoff_min,
+                value_col="_iex_vol",
+            )
+            if iex_rvol is not None:
+                return iex_rvol
+        if not sip_sub.empty and prior_sip_map is not None:
+            sip_vol = float(pd.to_numeric(sip_sub["Volume"], errors="coerce").fillna(0.0).sum())
+            sip_cutoff = int(sip_sub["_mod"].iloc[-1])
+            return _same_time_rvol(
+                prior_days_map=prior_sip_map,
+                today_cum_vol=sip_vol,
+                start_min=start_min,
+                cutoff_min=sip_cutoff,
+                value_col="Volume",
+            )
+        return None
+
     # --- Pre-market block ---
     if not pre_df.empty:
         pm_open = _safe_float(pre_df["Open"].iloc[0])
@@ -344,13 +406,7 @@ def analyze_us_intraday_bars(
         pm_low = _safe_float(pd.to_numeric(pre_df["Low"], errors="coerce").min())
         pm_vol = float(pd.to_numeric(pre_df["Volume"], errors="coerce").fillna(0.0).sum())
         pm_vwap = _compute_vwap(pre_df)
-        pm_cutoff = int(pre_df["_mod"].iloc[-1])
-        pm_rvol = _same_time_rvol(
-            prior_days_map=prior_days_map,
-            today_cum_vol=pm_vol,
-            start_min=_PRE_START_MIN,
-            cutoff_min=pm_cutoff,
-        )
+        pm_rvol = _compute_session_rvol(pre_df, pm_vol, _PRE_START_MIN)
         pm_gap_pct = None
         if pm_price and resolved_prev_close and resolved_prev_close > 0:
             pm_gap_pct = round((pm_price - resolved_prev_close) / resolved_prev_close * 100.0, 2)
@@ -382,12 +438,7 @@ def analyze_us_intraday_bars(
         reg_vol = float(pd.to_numeric(reg_df["Volume"], errors="coerce").fillna(0.0).sum())
         reg_vwap = _compute_vwap(reg_df)
         reg_cutoff = int(reg_df["_mod"].iloc[-1])
-        reg_rvol = _same_time_rvol(
-            prior_days_map=prior_days_map,
-            today_cum_vol=reg_vol,
-            start_min=_REG_OPEN_MIN,
-            cutoff_min=reg_cutoff,
-        )
+        reg_rvol = _compute_session_rvol(reg_df, reg_vol, _REG_OPEN_MIN)
         reg_change_pct = None
         if reg_price and resolved_prev_close and resolved_prev_close > 0:
             reg_change_pct = round((reg_price - resolved_prev_close) / resolved_prev_close * 100.0, 2)
@@ -585,8 +636,39 @@ def fetch_us_extended_snapshot(
             if parsed.get("status") == "ok":
                 parsed["symbol"] = yf_symbol
                 parsed["source"] = "yfinance"
-                if alpaca_candidate is None or _snapshot_freshness_rank(parsed) > _snapshot_freshness_rank(alpaca_candidate):
+                if alpaca_candidate is None:
                     result = parsed
+                elif _snapshot_freshness_rank(parsed) > _snapshot_freshness_rank(alpaca_candidate):
+                    # Preserve Alpaca SIP consolidated pre-market volume / VWAP / RVOL when Yahoo's
+                    # fresher 5m bar has 0 pre-market volume (e.g. last 16m before 08:00 ET IEX open).
+                    if (
+                        parsed.get("has_premarket")
+                        and not parsed.get("premarket_volume")
+                        and alpaca_candidate.get("has_premarket")
+                        and alpaca_candidate.get("premarket_volume")
+                    ):
+                        merged_pm = dict(parsed)
+                        merged_pm["premarket_volume"] = alpaca_candidate["premarket_volume"]
+                        if alpaca_candidate.get("premarket_rvol") is not None:
+                            merged_pm["premarket_rvol"] = alpaca_candidate["premarket_rvol"]
+                        alp_vwap = alpaca_candidate.get("premarket_vwap")
+                        yf_pm_p = merged_pm.get("premarket_price")
+                        if alp_vwap is not None:
+                            merged_pm["premarket_vwap"] = alp_vwap
+                            if yf_pm_p is not None:
+                                merged_pm["above_premarket_vwap"] = bool(yf_pm_p >= alp_vwap)
+                        alp_hi = alpaca_candidate.get("premarket_high")
+                        alp_lo = alpaca_candidate.get("premarket_low")
+                        if alp_hi is not None and merged_pm.get("premarket_high") is not None:
+                            merged_pm["premarket_high"] = max(alp_hi, merged_pm["premarket_high"])
+                        if alp_lo is not None and merged_pm.get("premarket_low") is not None:
+                            merged_pm["premarket_low"] = min(alp_lo, merged_pm["premarket_low"])
+                        if alpaca_candidate.get("premarket_open") is not None:
+                            merged_pm["premarket_open"] = alpaca_candidate["premarket_open"]
+                        merged_pm["source"] = "alpaca_sip+yfinance"
+                        result = merged_pm
+                    else:
+                        result = parsed
         except Exception as exc:
             if _is_yf_rate_limited_error(exc):
                 _YF_COOLDOWN_UNTIL = time.time() + 180.0

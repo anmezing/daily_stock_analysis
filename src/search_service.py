@@ -251,7 +251,7 @@ class BaseSearchProvider(ABC):
         
         start_time = time.time()
         try:
-            if self.supports_stock_lookup:
+            if self.supports_stock_lookup or getattr(self, "accepts_stock_code", False):
                 response = self._do_search(
                     query, api_key, max_results, days=days, stock_code=stock_code
                 )
@@ -478,7 +478,7 @@ class SerpAPISearchProvider(BaseSearchProvider):
     文档：https://serpapi.com/baidu-search-api?utm_source=github_daily_stock_analysis
     """
 
-    supports_stock_lookup = True
+    accepts_stock_code = True
     
     def __init__(self, api_keys: List[str]):
         super().__init__(api_keys, "SerpAPI")
@@ -532,6 +532,12 @@ class SerpAPISearchProvider(BaseSearchProvider):
             }
             
             search = GoogleSearch(params)
+            # 防止上游代理偶发卡顿拖慢单股 20s+（默认 60s 降为 10s）
+            if hasattr(search, "timeout") or not isinstance(search, type):
+                try:
+                    search.timeout = 10
+                except Exception:
+                    pass
             response = search.get_dict()
             
             # 记录原始响应到日志
@@ -2941,10 +2947,10 @@ class SearchService:
         """统一调用 provider.search。
 
         部分引擎（如 Tavily）自己重写了 search()，签名里没有 stock_code，
-        所以只有声明 supports_stock_lookup 的引擎才传入该参数。
+        所以只有声明 supports_stock_lookup 或 accepts_stock_code 的引擎才传入该参数。
         """
         kwargs: Dict[str, Any] = {"max_results": max_results, "days": days, **extra_kwargs}
-        if getattr(provider, "supports_stock_lookup", False):
+        if getattr(provider, "supports_stock_lookup", False) or getattr(provider, "accepts_stock_code", False):
             kwargs["stock_code"] = stock_code
         return provider.search(query, **kwargs)
 
@@ -4016,6 +4022,21 @@ class SearchService:
 
             # 选择搜索引擎（轮流使用；全市场/板块检索跳过仅按个股代码查新闻的源）
             available_providers = [p for p in self._providers if p.is_available]
+            fast_web_names = ("Tavily", "Brave", "Bocha", "Anspire", "MiniMax", "SearXNG")
+            has_fast_web_engine = any(
+                p.name in fast_web_names
+                for p in available_providers
+            )
+
+            def _rescue_rank(cand) -> int:
+                if cand.name in fast_web_names:
+                    return 0
+                if cand.name == "SerpAPI":
+                    return 1
+                if cand.name != "GoogleNewsRSS":
+                    return 2
+                return 3
+
             if dim.get('market_wide'):
                 general_providers = [
                     p for p in available_providers
@@ -4023,46 +4044,92 @@ class SearchService:
                 ]
                 if not general_providers:
                     continue
-                provider = general_providers[provider_index % len(general_providers)]
+                # 全市场宏观/板块维度优先走语义搜索引擎（Tavily/Brave 等），避免 GoogleNewsRSS 多词 AND 过滤后 0 条，
+                # 同时将低配额高延迟的 SerpAPI 留作失败/0条时的兜底救援源
+                primary_pool = [
+                    p for p in general_providers
+                    if p.name not in ("GoogleNewsRSS", "SerpAPI")
+                ] or [
+                    p for p in general_providers
+                    if p.name != "GoogleNewsRSS"
+                ] or general_providers
+                provider = primary_pool[provider_index % len(primary_pool)]
+                rescue_candidates = sorted(
+                    [p for p in general_providers if p is not provider],
+                    key=_rescue_rank,
+                )
             else:
                 if not available_providers:
                     break
-                provider = available_providers[provider_index % len(available_providers)]
+                # 日常个股轮询优先使用高配额极速源（Tavily/Brave/Bocha/FinnhubNews 等），
+                # 将每月仅 100 次/Key 且偶发 20s+ 的 SerpAPI 与无正文摘要的 GoogleNewsRSS 保留作救援源
+                primary_pool = (
+                    [p for p in available_providers if p.name not in ("SerpAPI", "GoogleNewsRSS")]
+                    if has_fast_web_engine
+                    else available_providers
+                ) or available_providers
+                provider = primary_pool[provider_index % len(primary_pool)]
+                rescue_candidates = sorted(
+                    [p for p in available_providers if p is not provider],
+                    key=_rescue_rank,
+                )
             provider_index += 1
 
-            logger.info(f"[情报搜索] {dim['desc']}: 使用 {provider.name}")
+            def _execute_dim_with_provider(chosen_provider):
+                logger.info(f"[情报搜索] {dim['desc']}: 使用 {chosen_provider.name}")
+                lookup_code = None if dim.get('market_wide') else stock_code
+                if isinstance(chosen_provider, TavilySearchProvider) and dim.get('tavily_topic'):
+                    raw_resp = self._provider_search(
+                        chosen_provider,
+                        dim['query'],
+                        max_results=provider_max_results,
+                        days=search_days,
+                        stock_code=lookup_code,
+                        topic=dim['tavily_topic'],
+                    )
+                else:
+                    raw_resp = self._provider_search(
+                        chosen_provider,
+                        dim['query'],
+                        max_results=provider_max_results,
+                        days=search_days,
+                        stock_code=lookup_code,
+                    )
+                if dim.get('strict_freshness'):
+                    filt_resp = self._filter_news_response(
+                        raw_resp,
+                        search_days=search_days,
+                        max_results=target_per_dimension,
+                        log_scope=f"{stock_code}:{chosen_provider.name}:{dim['name']}",
+                    )
+                else:
+                    filt_resp = self._normalize_and_limit_response(
+                        raw_resp,
+                        max_results=target_per_dimension,
+                    )
+                return raw_resp, filt_resp
 
-            lookup_code = None if dim.get('market_wide') else stock_code
-            if isinstance(provider, TavilySearchProvider) and dim.get('tavily_topic'):
-                response = self._provider_search(
-                    provider,
-                    dim['query'],
-                    max_results=provider_max_results,
-                    days=search_days,
-                    stock_code=lookup_code,
-                    topic=dim['tavily_topic'],
-                )
-            else:
-                response = self._provider_search(
-                    provider,
-                    dim['query'],
-                    max_results=provider_max_results,
-                    days=search_days,
-                    stock_code=lookup_code,
-                )
-            if dim.get('strict_freshness'):
-                filtered_response = self._filter_news_response(
-                    response,
-                    search_days=search_days,
-                    max_results=target_per_dimension,
-                    log_scope=f"{stock_code}:{provider.name}:{dim['name']}",
-                )
-            else:
-                filtered_response = self._normalize_and_limit_response(
-                    response,
-                    max_results=target_per_dimension,
-                )
-            if shared_key and filtered_response.success:
+            response, filtered_response = _execute_dim_with_provider(provider)
+            if not filtered_response.success or not filtered_response.results:
+                # GoogleNewsRSS 仅在主搜索引擎接口报错/不可用时参与兜底，避免主引擎正常返回 0 条近期新闻后做冗余 RSS 请求
+                usable_rescues = [
+                    p for p in rescue_candidates
+                    if (not response.success) or p.name != "GoogleNewsRSS"
+                ]
+                if usable_rescues:
+                    rescue_provider = usable_rescues[0]
+                    logger.info(
+                        "[情报搜索] %s: %s 未命中有效近期结果，自动切换 %s 兜底重试",
+                        dim['desc'],
+                        provider.name,
+                        rescue_provider.name,
+                    )
+                    rescue_raw, rescue_filtered = _execute_dim_with_provider(rescue_provider)
+                    if rescue_filtered.success and rescue_filtered.results:
+                        response, filtered_response = rescue_raw, rescue_filtered
+
+            # 仅在过滤后确实有非空结果时写入跨股共享缓存，杜绝 0 条结果污染整轮 14 只股票
+            if shared_key and filtered_response.success and filtered_response.results:
                 self._put_cache(shared_key, filtered_response)
             results[dim['name']] = filtered_response
             search_count += 1

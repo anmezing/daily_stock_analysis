@@ -377,7 +377,7 @@ class StockAnalysisPipeline:
                                 extended_session.get("premarket_gap_pct"),
                                 extended_session.get("premarket_vwap"),
                                 extended_session.get("premarket_rvol"),
-                                extended_session.get("data_source", "5m"),
+                                extended_session.get("source") or extended_session.get("data_source") or "5m",
                             )
                         elif market_session == "trading" and extended_session.get("has_regular"):
                             logger.info(
@@ -387,7 +387,7 @@ class StockAnalysisPipeline:
                                 extended_session.get("regular_price"),
                                 extended_session.get("intraday_vwap"),
                                 extended_session.get("intraday_rvol"),
-                                extended_session.get("data_source", "5m"),
+                                extended_session.get("source") or extended_session.get("data_source") or "5m",
                             )
                 except Exception as exc:
                     logger.debug("[%s] 获取美股盘前/盘中扩展快照失败: %s", code, exc)
@@ -1880,7 +1880,17 @@ class StockAnalysisPipeline:
                 )
                 pm_turnover = None
                 if (
-                    pm_vol is not None
+                    pm_amt is not None
+                    and float(pm_amt) > 0
+                    and base_quote.total_mv
+                    and float(base_quote.total_mv) > 0
+                ):
+                    # Derive pre-market turnover directly from pre-market dollar volume / market cap (raw USD),
+                    # avoiding 40x IEX-vs-SIP venue volume mismatch when Alpaca's pre-08:00 ET quote holds yesterday's IEX volume.
+                    pm_turnover = round(float(pm_amt) / float(base_quote.total_mv) * 100.0, 4)
+                elif (
+                    base_quote.source != RealtimeSource.ALPACA
+                    and pm_vol is not None
                     and float(pm_vol) > 0
                     and base_quote.volume
                     and float(base_quote.volume) > 0
@@ -1896,7 +1906,9 @@ class StockAnalysisPipeline:
                     if (prev_c and float(prev_c) > 0)
                     else None
                 )
-                ext_src_tag = str(extended_session.get("data_source") or "").lower()
+                ext_src_tag = str(
+                    extended_session.get("source") or extended_session.get("data_source") or ""
+                ).lower()
                 resolved_source = base_quote.source
                 if "alpaca" in ext_src_tag:
                     resolved_source = RealtimeSource.ALPACA

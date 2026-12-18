@@ -1551,7 +1551,19 @@ class StockAnalysisPipeline:
             agent_result = executor.run(message, context=initial_context)
 
             # 转换为 AnalysisResult
-            result = self._agent_result_to_analysis_result(agent_result, code, stock_name, report_type, query_id)
+            known_has_pos = (
+                bool(position_context.get("has_position"))
+                if isinstance(position_context, dict) and position_context.get("status") in ("flat", "long") and "has_position" in position_context
+                else None
+            )
+            result = self._agent_result_to_analysis_result(
+                agent_result,
+                code,
+                stock_name,
+                report_type,
+                query_id,
+                has_position=known_has_pos,
+            )
             if result:
                 result.query_id = query_id
                 result.market_themes = market_themes if isinstance(market_themes, dict) else None
@@ -1650,7 +1662,14 @@ class StockAnalysisPipeline:
             return None
 
     def _agent_result_to_analysis_result(
-        self, agent_result, code: str, stock_name: str, report_type: ReportType, query_id: str
+        self,
+        agent_result,
+        code: str,
+        stock_name: str,
+        report_type: ReportType,
+        query_id: str,
+        *,
+        has_position: Optional[bool] = None,
     ) -> AnalysisResult:
         """
         将 AgentResult 转换为 AnalysisResult。
@@ -1700,7 +1719,7 @@ class StockAnalysisPipeline:
             # methods (get_sniper_points, get_core_conclusion, etc.) expect that inner
             # structure, so we unwrap it here.
             result.dashboard = dash.get("dashboard") or dash
-            result = normalize_analysis_result_signals(result)
+            result = normalize_analysis_result_signals(result, has_position=has_position)
         else:
             result.sentiment_score = 50
             result.operation_advice = "观望"
@@ -1798,15 +1817,15 @@ class StockAnalysisPipeline:
         current_price: Optional[float] = None,
         sector_hint: Optional[str] = None,
     ) -> Dict[str, Any]:
-        base_flat: Dict[str, Any] = {
+        base_untracked: Dict[str, Any] = {
             "symbol": code,
             "has_position": False,
-            "status": "flat",
+            "status": "untracked",
             "quantity": 0.0,
             "avg_cost": None,
         }
         if not isinstance(self.db, DatabaseManager):
-            return base_flat
+            return base_untracked
         try:
             from src.core.us_market_intelligence import summarize_sector_concentration
             from src.repositories.portfolio_repo import PortfolioRepository
@@ -1815,9 +1834,14 @@ class StockAnalysisPipeline:
 
             if hasattr(self.config, "refresh_runtime_settings") and type(self.config).__name__ == "Config":
                 self.config.refresh_runtime_settings()
+            market_tag = get_market_for_stock(code) or "cn"
             tracker = PositionTrackerService(PortfolioService(PortfolioRepository(self.db)))
             pos = tracker.get_position(code, current_price=current_price)
-            if get_market_for_stock(code) == "us":
+            if market_tag != "us":
+                # 非美股市场仅在用户确实录入过该市场持仓时才启用实盘仓位约束，避免未建账的 A股/港股默认全被当成空仓覆盖“持有”
+                if not pos.get("has_position") and not tracker.list_positions(market_filter=market_tag):
+                    return base_untracked
+            else:
                 us_held = tracker.list_positions(market_filter="us")
                 pos["sector_concentration"] = summarize_sector_concentration(
                     code,
@@ -1838,8 +1862,8 @@ class StockAnalysisPipeline:
             pos["account_capital_usd"] = float(getattr(self.config, "account_capital_usd", 0.0) or 0.0)
             return pos
         except Exception as exc:
-            logger.debug("[%s] 读取持仓状态失败，按空仓处理: %s", code, exc)
-            return base_flat
+            logger.debug("[%s] 读取持仓状态失败，跳过仓位强约束: %s", code, exc)
+            return base_untracked
 
     @staticmethod
     def _apply_us_extended_to_quote(

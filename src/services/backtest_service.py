@@ -610,9 +610,12 @@ class BacktestService:
             # 已应用的校准，实际结论就是校准建议
             return str(final_advice or "")
 
+        explicit_suggested = str(calibration.get("suggested_advice") or "").strip()
         suggested = str(calibration.get("suggested_signal") or "").strip().lower()
         current = str(calibration.get("current_signal") or "").strip().lower()
         if suggested in {"buy", "hold", "sell"} and suggested != current:
+            if explicit_suggested:
+                return explicit_suggested
             return {
                 "buy": "买入",
                 "sell": "减仓/卖出",

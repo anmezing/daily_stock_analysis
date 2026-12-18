@@ -795,8 +795,52 @@ class StockTrendAnalyzer:
         near_ma_band = float(market_profile.get("near_ma_band", 2.0))
         pullback_near_band = float(market_profile.get("pullback_near_band", 3.0))
         pullback_mid_band = float(market_profile.get("pullback_mid_band", 5.0))
-        if bias < 0:
-            # Price below MA5 (pullback)
+        is_bearish_alignment = result.trend_status in (TrendStatus.BEAR, TrendStatus.STRONG_BEAR)
+        if is_bearish_alignment:
+            # 空头排列（MA5 < MA10 < MA20）下，价格位于 MA5 下方或贴近 MA5 属于均线反压/阴跌延续，
+            # 不能当成多头趋势回踩买点加高分，否则会把空头弱势股误抬成“持有/观望”
+            if bias < 0:
+                if bias > -pullback_mid_band:
+                    score += 4
+                    risks.append(f"⚠️ 空头排列下受制于MA5({bias:.1f}%)，尚未止跌企稳")
+                else:
+                    score += 2
+                    risks.append(f"⚠️ 空头趋势加速下探({bias:.1f}%)，切勿盲目左侧接刀")
+            elif bias < near_ma_band:
+                score += 8
+                risks.append(f"⚡ 空头排列中短线反抽MA5({bias:+.1f}%)，上方MA10/MA20仍有压制")
+            elif bias < base_threshold:
+                score += 6
+                risks.append(f"⚡ 空头趋势中短线反弹偏离MA5({bias:+.1f}%)，需确认能否扭转均线压制")
+            else:
+                score += 2
+                risks.append(
+                    f"❌ 空头趋势中短线乖离偏大({bias:+.1f}%>{base_threshold:.1f}%)，警惕超跌反抽遇阻回落"
+                )
+        elif result.trend_status == TrendStatus.WEAK_BEAR:
+            if bias < 0:
+                if bias > -pullback_near_band:
+                    score += 12
+                    reasons.append(f"⚡ 弱势调整中贴近MA5({bias:.1f}%)，需观察下方支撑确认")
+                elif bias > -pullback_mid_band:
+                    score += 10
+                    reasons.append(f"⚡ 价格低于MA5({bias:.1f}%)，{market_profile['pullback_mid_reason']}")
+                else:
+                    score += 4
+                    risks.append(f"⚠️ 乖离率过大({bias:.1f}%)，{market_profile['deep_pullback_risk']}")
+            elif bias < near_ma_band:
+                score += 12
+                reasons.append(f"⚡ 价格重回MA5上方({bias:+.1f}%)，观察MA10压制能否化解")
+            elif bias < base_threshold:
+                score += 10
+                reasons.append(f"⚡ 价格略高于MA5({bias:.1f}%)，{market_profile['slightly_high_reason']}")
+            else:
+                score += 4
+                risks.append(
+                    f"❌ 乖离率过高({bias:.1f}%>{base_threshold:.1f}%)，{market_profile['high_bias_risk']}"
+                )
+        elif bias < 0:
+            # Price below MA5 (pullback in non-bearish structure)
             if bias > -pullback_near_band:
                 score += 20
                 reasons.append(f"✅ 价格略低于MA5({bias:.1f}%)，{market_profile['pullback_near_reason']}")
@@ -845,13 +889,14 @@ class StockTrendAnalyzer:
         elif result.volume_status == VolumeStatus.HEAVY_VOLUME_DOWN:
             risks.append("⚠️ 放量下跌，注意风险")
 
-        # === 支撑评分（按市场区别解释）===
-        if result.support_ma5:
-            score += int(market_profile["support_ma5_score"])
-            reasons.append(f"✅ {market_profile['support_ma5_reason']}")
-        if result.support_ma10:
-            score += int(market_profile["support_ma10_score"])
-            reasons.append(f"✅ {market_profile['support_ma10_reason']}")
+        # === 支撑评分（按市场区别解释；空头排列下不把均线反抽当成回踩支撑买点）===
+        if not is_bearish_alignment:
+            if result.support_ma5:
+                score += int(market_profile["support_ma5_score"])
+                reasons.append(f"✅ {market_profile['support_ma5_reason']}")
+            if result.support_ma10:
+                score += int(market_profile["support_ma10_score"])
+                reasons.append(f"✅ {market_profile['support_ma10_reason']}")
 
         # === MACD 评分（15分）===
         macd_scores = {
@@ -896,16 +941,16 @@ class StockTrendAnalyzer:
         result.signal_reasons = reasons
         result.risk_factors = risks
 
-        # 生成买入信号（调整阈值以适应新的100分制）
+        # 生成买入信号（空头排列下禁止给出“持有”，避免把下跌趋势反抽误标为持有）
         if score >= 75 and result.trend_status in [TrendStatus.STRONG_BULL, TrendStatus.BULL]:
             result.buy_signal = BuySignal.STRONG_BUY
         elif score >= 60 and result.trend_status in [TrendStatus.STRONG_BULL, TrendStatus.BULL, TrendStatus.WEAK_BULL]:
             result.buy_signal = BuySignal.BUY
-        elif score >= 45:
+        elif score >= 45 and not is_bearish_alignment:
             result.buy_signal = BuySignal.HOLD
-        elif score >= 30:
+        elif score >= 32:
             result.buy_signal = BuySignal.WAIT
-        elif result.trend_status in [TrendStatus.BEAR, TrendStatus.STRONG_BEAR]:
+        elif result.trend_status in [TrendStatus.BEAR, TrendStatus.STRONG_BEAR] and score < 25:
             result.buy_signal = BuySignal.STRONG_SELL
         else:
             result.buy_signal = BuySignal.SELL

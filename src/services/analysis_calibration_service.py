@@ -426,22 +426,18 @@ class AnalysisCalibrationService:
         profile.original_trend = str(getattr(result, "trend_prediction", "") or "").strip()
         profile.original_advice = str(getattr(result, "operation_advice", "") or "").strip()
 
-        if not helping:
-            profile.paused = True
-            profile.applied = False
-            profile.reason = (
-                f"{profile.reason} 校准整体未跑赢原始判断，已暂停（仅记录影子建议）。"
-            ).strip()
-            result.calibration_info = profile.to_dict()
-            return result
+        from src.analyzer import (
+            _canonical_operation_advice_with_bias,
+            _canonical_trend_prediction_with_bias,
+            _extract_known_has_position,
+            _is_exposure_trim_advice,
+            normalize_analysis_result_signals,
+        )
 
-        result.calibration_info = profile.to_dict()
-
-        if not profile.applied or not profile.suggested_signal:
-            return result
-
-        suggested_signal = profile.suggested_signal
+        known_has_pos = _extract_known_has_position(context_snapshot)
+        existing_advice = str(getattr(result, "operation_advice", "") or "").strip()
         original_signal = decision_type
+        suggested_signal = profile.suggested_signal or original_signal
         hold_bias = "neutral"
         if suggested_signal == "hold":
             preferred_hold_signal = original_signal
@@ -453,12 +449,61 @@ class AnalysisCalibrationService:
                 hold_bias = "bullish"
             elif preferred_hold_signal == "sell":
                 hold_bias = "bearish"
+
+        preserve_neutral_trim = (
+            suggested_signal == "sell"
+            and original_signal == "sell"
+            and _is_exposure_trim_advice(existing_advice)
+            and (known_has_pos is not False)
+        )
+        if suggested_signal == "buy":
+            target_advice = "买入"
+        elif suggested_signal == "sell":
+            target_advice = (
+                existing_advice
+                if preserve_neutral_trim
+                else _canonical_operation_advice_with_bias("sell", has_position=known_has_pos)
+            )
+        else:
+            if (
+                known_has_pos is None
+                and original_signal == "hold"
+                and existing_advice in {"观望", "持有", "等待"}
+            ):
+                target_advice = existing_advice
+            else:
+                target_advice = _canonical_operation_advice_with_bias(
+                    "hold",
+                    hold_bias,
+                    has_position=known_has_pos,
+                )
+
+        if not helping:
+            profile.paused = True
+            profile.applied = False
+            profile.reason = (
+                f"{profile.reason} 校准整体未跑赢原始判断，已暂停（仅记录影子建议）。"
+            ).strip()
+            cal_payload = profile.to_dict()
+            cal_payload["suggested_advice"] = target_advice
+            result.calibration_info = cal_payload
+            return result
+
+        cal_payload = profile.to_dict()
+        cal_payload["suggested_advice"] = target_advice
+        result.calibration_info = cal_payload
+
+        if not profile.applied or not profile.suggested_signal:
+            return result
+
         updated_score = int(getattr(result, "sentiment_score", 50) or 50) + int(profile.score_adjustment or 0)
         updated_score = max(0, min(100, updated_score))
         if suggested_signal == "buy" and updated_score < 60:
             updated_score = 60
-        elif suggested_signal == "sell" and updated_score > 39:
-            updated_score = 39
+        elif suggested_signal == "sell":
+            score_cap = 59 if preserve_neutral_trim else 39
+            if updated_score > score_cap:
+                updated_score = score_cap
         elif suggested_signal == "hold" and not 40 <= updated_score <= 59:
             updated_score = {
                 "bullish": 56,
@@ -466,19 +511,13 @@ class AnalysisCalibrationService:
                 "bearish": 44,
             }.get(hold_bias, 50)
 
+        result.operation_advice = target_advice
         if suggested_signal == "buy":
-            result.operation_advice = "买入"
             result.trend_prediction = "看多"
         elif suggested_signal == "sell":
-            result.operation_advice = "减仓/卖出"
-            result.trend_prediction = "看空"
+            if not preserve_neutral_trim:
+                result.trend_prediction = "看空"
         else:
-            from src.analyzer import (
-                _canonical_operation_advice_with_bias,
-                _canonical_trend_prediction_with_bias,
-            )
-
-            result.operation_advice = _canonical_operation_advice_with_bias("hold", hold_bias)
             result.trend_prediction = _canonical_trend_prediction_with_bias("hold", hold_bias)
 
         result.decision_type = suggested_signal
@@ -508,9 +547,7 @@ class AnalysisCalibrationService:
         if isinstance(dashboard, dict):
             dashboard["learning_calibration"] = profile.to_dict()
 
-        from src.analyzer import normalize_analysis_result_signals
-
-        return normalize_analysis_result_signals(result)
+        return normalize_analysis_result_signals(result, has_position=known_has_pos)
 
     def _build_profile(
         self,

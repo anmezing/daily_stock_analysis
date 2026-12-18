@@ -52,6 +52,67 @@ from src.core.trading_calendar import get_market_for_stock
 logger = logging.getLogger(__name__)
 
 _BACKGROUND_SOURCE_EXCLUSIONS = "-site:wikipedia.org -site:wikiwand.com -site:wikidata.org"
+_HTML_BLOCK_BREAK_TAG_RE = re.compile(
+    r"</?(?:br|hr|p|div|li|ul|ol|tr|td|th|h[1-6]|blockquote|section|article)\b[^<>]*/?>",
+    re.IGNORECASE,
+)
+_HTML_ANY_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9:-]*(?:\s[^<>]*|/)?>")
+_GENERIC_QUOTE_PORTAL_RE = re.compile(
+    r"^https?://(?:[a-z0-9-]+\.)?(?:"
+    r"finance\.yahoo\.com/(?:quote/[^/?#]+/?)?$|"
+    r"google\.com/finance/quote/|"
+    r"cnn\.com/markets/?$|"
+    r"nyse\.com/index/?$|"
+    r"reuters\.com/markets/us/?$"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _clean_news_text(value: Any) -> str:
+    text = html.unescape(str(value or "")).replace("\xa0", " ")
+    text = _HTML_BLOCK_BREAK_TAG_RE.sub(" ", text)
+    text = _HTML_ANY_TAG_RE.sub("", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _is_generic_quote_portal_url(url: Any) -> bool:
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    base = raw.split("?", 1)[0].split("#", 1)[0]
+    return bool(_GENERIC_QUOTE_PORTAL_RE.match(base))
+
+
+def _resolve_market_tz_and_today(market: Optional[str]) -> Tuple[Any, date]:
+    if market in ("us", "hk", "cn"):
+        try:
+            from zoneinfo import ZoneInfo
+            from src.core.trading_calendar import MARKET_TIMEZONE, get_market_today
+
+            tz_name = MARKET_TIMEZONE.get(market)
+            tz_obj = ZoneInfo(tz_name) if tz_name else (datetime.now().astimezone().tzinfo or timezone.utc)
+            return tz_obj, get_market_today(market)
+        except Exception:
+            pass
+    local_now = datetime.now().astimezone()
+    return (local_now.tzinfo or timezone.utc), local_now.date()
+
+
+def _previous_us_trading_session(us_today: date) -> date:
+    """Return the most recent US trading session date strictly before ``us_today``."""
+    try:
+        from src.core.trading_calendar import is_market_open
+    except Exception:
+        is_market_open = None  # type: ignore[assignment]
+
+    for offset in range(1, 8):
+        candidate = us_today - timedelta(days=offset)
+        if candidate.weekday() >= 5:
+            continue
+        if is_market_open is None or is_market_open("us", candidate):
+            return candidate
+    return us_today - timedelta(days=1)
 
 # Transient network errors (retryable)
 _SEARCH_TRANSIENT_EXCEPTIONS = (
@@ -3139,11 +3200,30 @@ class SearchService:
         filings = self._us_sec_adapter.get_recent_filings(
             stock_code,
             forms=["10-K", "10-K/A", "10-Q", "10-Q/A", "8-K", "20-F", "20-F/A", "6-K", "4", "13D", "13D/A", "13G", "13G/A"],
-            limit=limit,
+            limit=max(20, int(limit) * 5),
         )
         if filings.get("status") != "ok":
             error = ";".join(filings.get("errors", [])) or "未找到 SEC 披露"
             return self._build_failed_response(query, "SEC", error)
+
+        us_tz, today = _resolve_market_tz_and_today("us")
+        periodic_forms = {"10-K", "10-K/A", "10-Q", "10-Q/A", "20-F", "20-F/A"}
+        event_max_days = max(7, self._effective_news_window_days() * 2)
+        periodic_max_days = 45
+        fresh_items: List[Dict[str, Any]] = []
+        for item in filings.get("items", []):
+            if not isinstance(item, dict):
+                continue
+            filed_date = self._normalize_news_publish_date(item.get("filed"), target_tz=us_tz)
+            form_code = str(item.get("form") or "").strip().upper()
+            if filed_date is not None:
+                age_days = (today - filed_date).days
+                max_allowed = periodic_max_days if form_code in periodic_forms else event_max_days
+                if age_days > max_allowed:
+                    continue
+            fresh_items.append(item)
+            if len(fresh_items) >= limit:
+                break
 
         results = [
             SearchResult(
@@ -3153,14 +3233,14 @@ class SearchService:
                 source="sec.gov",
                 published_date=item.get("filed"),
             )
-            for item in filings.get("items", [])[:limit]
+            for item in fresh_items
         ]
         return SearchResponse(
             query=query,
             results=results,
             provider="SEC",
             success=True,
-            metadata={"official_source": "sec", "filings": filings.get("items", [])[:limit]},
+            metadata={"official_source": "sec", "filings": fresh_items},
         )
 
     def _direct_us_china_exposure(
@@ -3265,6 +3345,30 @@ class SearchService:
             news_strategy_profile=self.news_strategy_profile,
         )
 
+    def _resolve_market_news_window_days(self, market: Optional[str] = None) -> int:
+        """Align US pre-market strict window to the exact unpriced span since the previous US trading session.
+
+        - Tue–Fri pre-market: 2 calendar days (yesterday post-market + today pre-market, dropping 2-day-old T-2 news).
+        - Mon / post-holiday pre-market: 4–5 calendar days (preserving Friday post-market earnings & weekend catalysts).
+        """
+        base_days = self._effective_news_window_days()
+        if market == "us":
+            try:
+                from src.core.trading_calendar import get_market_session
+
+                us_session = get_market_session("us")
+            except Exception:
+                us_session = ""
+            if us_session == "pre_market":
+                _, us_today = _resolve_market_tz_and_today("us")
+                prev_session = _previous_us_trading_session(us_today)
+                unpriced_span_days = max(2, (us_today - prev_session).days + 1)
+                if self.news_strategy_profile == "short":
+                    return unpriced_span_days
+                if self.news_strategy_profile == "ultra_short" and self.news_max_age_days >= 2:
+                    return unpriced_span_days
+        return base_days
+
     @classmethod
     def _provider_request_size(cls, max_results: int) -> int:
         """Apply light overfetch before time filtering to avoid sparse outputs."""
@@ -3326,14 +3430,14 @@ class SearchService:
         return None
 
     @classmethod
-    def _normalize_news_publish_date(cls, value: Any) -> Optional[date]:
-        """Normalize provider date value into a date object."""
+    def _normalize_news_publish_date(cls, value: Any, *, target_tz: Any = None) -> Optional[date]:
+        """Normalize provider date value into a date object (aligned to target market tz when provided)."""
         if value is None:
             return None
+        eff_tz = target_tz or datetime.now().astimezone().tzinfo or timezone.utc
         if isinstance(value, datetime):
             if value.tzinfo is not None:
-                local_tz = datetime.now().astimezone().tzinfo or timezone.utc
-                return value.astimezone(local_tz).date()
+                return value.astimezone(eff_tz).date()
             return value.date()
         if isinstance(value, date):
             return value
@@ -3341,8 +3445,8 @@ class SearchService:
         text = str(value).strip()
         if not text:
             return None
-        now = datetime.now()
-        local_tz = now.astimezone().tzinfo or timezone.utc
+        now = datetime.now(eff_tz) if target_tz is not None else datetime.now()
+        local_tz = eff_tz
 
         relative_date = cls._parse_relative_news_date(text, now)
         if relative_date:
@@ -3419,12 +3523,13 @@ class SearchService:
         search_days: int,
         max_results: int,
         log_scope: str,
+        market: Optional[str] = None,
     ) -> SearchResponse:
         """Hard-filter results by published_date recency and normalize date strings."""
         if not response.success or not response.results:
             return response
 
-        today = datetime.now().date()
+        target_tz, today = _resolve_market_tz_and_today(market)
         earliest = today - timedelta(days=max(0, int(search_days) - 1))
         latest = today + timedelta(days=self.FUTURE_TOLERANCE_DAYS)
 
@@ -3434,11 +3539,16 @@ class SearchService:
         dropped_future = 0
 
         for item in response.results:
-            clean_title = html.unescape(str(item.title or "")).replace("\xa0", " ").strip()
+            if _is_generic_quote_portal_url(item.url):
+                continue
+            clean_title = _clean_news_text(item.title)
             if not clean_title or "META_TITLE_QUOTE" in clean_title.upper():
                 continue
-            clean_snippet = html.unescape(str(item.snippet or "")).replace("\xa0", " ").strip()
-            published = self._normalize_news_publish_date(item.published_date)
+            clean_snippet = _clean_news_text(item.snippet)
+            published = self._normalize_news_publish_date(
+                item.published_date,
+                target_tz=target_tz if market else None,
+            )
             if published is None:
                 dropped_unknown += 1
                 continue
@@ -3489,18 +3599,38 @@ class SearchService:
         response: SearchResponse,
         *,
         max_results: int,
+        max_age_days: Optional[int] = None,
+        market: Optional[str] = None,
     ) -> SearchResponse:
-        """Normalize parseable dates without enforcing freshness filtering."""
+        """Normalize parseable dates, keep undated evergreen entries, and optionally drop stale dated entries."""
         if not response.success or not response.results:
             return response
 
+        target_tz, today = _resolve_market_tz_and_today(market)
+        earliest = (
+            today - timedelta(days=max(0, int(max_age_days) - 1))
+            if max_age_days is not None and int(max_age_days) >= 1
+            else None
+        )
+        latest = today + timedelta(days=self.FUTURE_TOLERANCE_DAYS)
+
         normalized_results: List[SearchResult] = []
         for item in response.results:
-            clean_title = html.unescape(str(item.title or "")).replace("\xa0", " ").strip()
+            if _is_generic_quote_portal_url(item.url):
+                continue
+            clean_title = _clean_news_text(item.title)
             if not clean_title or "META_TITLE_QUOTE" in clean_title.upper():
                 continue
-            clean_snippet = html.unescape(str(item.snippet or "")).replace("\xa0", " ").strip()
-            normalized_date = self._normalize_news_publish_date(item.published_date)
+            clean_snippet = _clean_news_text(item.snippet)
+            normalized_date = self._normalize_news_publish_date(
+                item.published_date,
+                target_tz=target_tz if market else None,
+            )
+            if normalized_date is not None:
+                if normalized_date > latest:
+                    continue
+                if earliest is not None and normalized_date < earliest:
+                    continue
             normalized_results.append(
                 SearchResult(
                     title=clean_title,
@@ -3545,7 +3675,8 @@ class SearchService:
         """
         # 策略窗口优先：ultra_short/short/medium/long = 1/3/7/30 天，
         # 并统一受 NEWS_MAX_AGE_DAYS 上限约束。
-        search_days = self._effective_news_window_days()
+        inferred_market = get_market_for_stock(stock_code) or ("us" if stock_name == "US market" else None)
+        search_days = self._resolve_market_news_window_days(inferred_market)
         provider_max_results = self._provider_request_size(max_results)
 
         # 构建搜索查询（优化搜索效果）
@@ -3601,6 +3732,7 @@ class SearchService:
                 search_days=search_days,
                 max_results=max_results,
                 log_scope=f"{stock_code}:{provider.name}:stock_news",
+                market=inferred_market,
             )
             had_provider_success = had_provider_success or bool(response.success)
 
@@ -3983,7 +4115,7 @@ class SearchService:
                     'strict_freshness': True,
                 })
         
-        search_days = self._effective_news_window_days()
+        search_days = self._resolve_market_news_window_days(market)
         target_per_dimension = 3
         provider_max_results = self._provider_request_size(target_per_dimension)
 
@@ -4101,11 +4233,19 @@ class SearchService:
                         search_days=search_days,
                         max_results=target_per_dimension,
                         log_scope=f"{stock_code}:{chosen_provider.name}:{dim['name']}",
+                        market=market,
                     )
                 else:
+                    non_strict_max_age = (
+                        max(search_days, 7)
+                        if dim.get('name') == 'industry'
+                        else search_days
+                    )
                     filt_resp = self._normalize_and_limit_response(
                         raw_resp,
                         max_results=target_per_dimension,
+                        max_age_days=non_strict_max_age,
+                        market=market,
                     )
                 return raw_resp, filt_resp
 
@@ -4154,10 +4294,15 @@ class SearchService:
             query = dim.get('query', '')
             logger.info(f"[情报搜索] {dim['desc']}: 搜索引擎回退")
             response, provider_index = self._run_provider_search(
-                query, provider_index, max_results=3, stock_code=stock_code
+                query, provider_index, max_results=provider_max_results, stock_code=stock_code
             )
             if response is not None:
-                results[dim['name']] = response
+                results[dim['name']] = self._normalize_and_limit_response(
+                    response,
+                    max_results=target_per_dimension,
+                    max_age_days=max(search_days, 7),
+                    market=market,
+                )
             time.sleep(0.5)
         
         return results
@@ -4240,10 +4385,19 @@ class SearchService:
             'official_filings',
             'risk_check',
             'risk_alerts',
+            'earnings',
+            'market_analysis',
+            'industry',
             'x_signal',
             'social_sentiment',
         }
-        today_local = datetime.now().date()
+        inferred_report_market = (
+            "us"
+            if ("official_filings" in intel_results or "macro_policy" in intel_results or "china_exposure" in intel_results)
+            else None
+        )
+        report_tz, today_local = _resolve_market_tz_and_today(inferred_report_market)
+        prev_us_session = _previous_us_trading_session(today_local) if inferred_report_market == "us" else None
 
         # 只输出有实际结果的维度，跳过搜索失败/无结果的维度，
         # 避免将错误信息（如 "余额不足"、"HTTP 403"）浪费 LLM token。
@@ -4268,11 +4422,16 @@ class SearchService:
                 if r.published_date:
                     badge = ""
                     if dim_name in _FRESHNESS_TAG_DIMS:
-                        pub_date = self._normalize_news_publish_date(r.published_date)
+                        pub_date = self._normalize_news_publish_date(
+                            r.published_date,
+                            target_tz=report_tz if inferred_report_market else None,
+                        )
                         if pub_date is not None:
                             age_days = (today_local - pub_date).days
                             if age_days <= 1:
                                 badge = " | 近24h新催化"
+                            elif prev_us_session is not None and pub_date >= prev_us_session:
+                                badge = " | 周末/休市未开盘新催化"
                             elif age_days >= 2:
                                 badge = f" | {age_days}天前消息-需核查是否已定价"
                     date_str = f" [{r.published_date}{badge}]"

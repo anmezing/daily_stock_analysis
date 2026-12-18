@@ -161,6 +161,34 @@ _CONFIDENCE_ALIASES = {
     "normal": "中",
     "low": "低",
 }
+_EXPOSURE_TRIM_TOKENS = {"减仓", "止盈", "reduce"}
+_ADD_POSITION_TOKENS = {"加仓", "增持", "add"}
+_CLOSE_HOLDING_ONLY_TOKENS = {"减仓", "止盈", "止损", "清仓", "reduce"}
+
+
+def _is_exposure_trim_advice(value: Any) -> bool:
+    tokens = _split_operation_advice_tokens(value)
+    if not tokens:
+        return False
+    return all(token.strip().lower() in _EXPOSURE_TRIM_TOKENS for token in tokens)
+
+
+def _extract_known_has_position(context: Any) -> Optional[bool]:
+    """Return True/False only when live position status ('long'/'flat') was explicitly resolved."""
+    if not isinstance(context, dict):
+        return None
+    pos = context.get("position_context")
+    if not isinstance(pos, dict):
+        inner = context.get("enhanced_context")
+        pos = inner.get("position_context") if isinstance(inner, dict) else None
+    if not isinstance(pos, dict):
+        return None
+    status = str(pos.get("status") or "").strip().lower()
+    if status == "long":
+        return True
+    if status == "flat":
+        return False
+    return None
 
 
 def _normalize_confidence_level(value: Any, *, has_conflict: bool = False) -> str:
@@ -198,14 +226,23 @@ def _canonical_operation_advice(signal: str) -> str:
     return _canonical_operation_advice_with_bias(signal, "neutral")
 
 
-def _canonical_operation_advice_with_bias(signal: str, hold_bias: str = "neutral") -> str:
+def _canonical_operation_advice_with_bias(
+    signal: str,
+    hold_bias: str = "neutral",
+    *,
+    has_position: Optional[bool] = None,
+) -> str:
     if signal == "hold":
+        if has_position is False:
+            return "观望"
+        if has_position is True:
+            return "持有"
         return "观望" if hold_bias == "bearish" else "持有"
-    mapping = {
-        "buy": "买入",
-        "sell": "减仓/卖出",
-    }
-    return mapping.get(signal, "观望")
+    if signal == "buy":
+        return "买入"
+    if signal == "sell":
+        return "卖出" if has_position is False else "减仓/卖出"
+    return "观望"
 
 
 def _canonical_trend_prediction(signal: str) -> str:
@@ -231,8 +268,20 @@ def _canonical_signal_type(signal: str) -> str:
     return _canonical_signal_type_with_bias(signal, "neutral")
 
 
-def _canonical_signal_type_with_bias(signal: str, hold_bias: str = "neutral") -> str:
+def _canonical_signal_type_with_bias(
+    signal: str,
+    hold_bias: str = "neutral",
+    *,
+    has_position: Optional[bool] = None,
+) -> str:
     if signal == "hold":
+        if has_position is False:
+            flat_mapping = {
+                "bullish": "持有观望",
+                "neutral": "持有观望",
+                "bearish": "谨慎观望",
+            }
+            return flat_mapping.get(hold_bias, "持有观望")
         hold_mapping = {
             "bullish": "持有待机",
             "neutral": "持有观望",
@@ -398,12 +447,15 @@ def _resolve_signal_state(
     trend_signal: str,
     score_signal: str,
     raw_trend_prediction: str = "",
+    is_exposure_trim: bool = False,
 ) -> Tuple[str, bool, str]:
     """Resolve the stable buy/hold/sell state from top-level signal fields.
 
     Directional actions still need support from trend or score. When the model
     emits a weak directional action such as ``buy + 50分 + 震荡``, we downgrade
-    to hold instead of mechanically trusting the action field.
+    to hold instead of mechanically trusting the action field. Exposure-trimming
+    advices (``减仓`` / ``止盈``) are position management rather than outright
+    bearish calls and remain valid in neutral 40-59 consolidation regimes.
     """
     action_signal = decision_signal or operation_signal
     opposite_pairs = {("buy", "sell"), ("sell", "buy")}
@@ -419,7 +471,10 @@ def _resolve_signal_state(
     soft_conflict = False
     if not hard_conflict and action_signal in {"buy", "sell"}:
         support_signals = [signal for signal in (trend_signal, score_signal) if signal]
-        directional_support = any(signal == action_signal for signal in support_signals)
+        if is_exposure_trim and action_signal == "sell":
+            directional_support = all(signal in {"sell", "hold"} for signal in support_signals)
+        else:
+            directional_support = any(signal == action_signal for signal in support_signals)
         if support_signals and not directional_support:
             soft_conflict = True
 
@@ -455,22 +510,39 @@ def _normalize_dashboard_signal_fields(
     *,
     has_conflict: bool,
     hold_bias: str = "neutral",
+    has_position: Optional[bool] = None,
+    operation_advice: str = "",
 ) -> Any:
     if not isinstance(dashboard, dict):
         return dashboard
 
-    dashboard["decision_type"] = signal
-    core = dashboard.get("core_conclusion")
-    if not isinstance(core, dict):
-        core = {}
-        dashboard["core_conclusion"] = core
+    updated = dict(dashboard)
+    updated["decision_type"] = signal
+    raw_core = updated.get("core_conclusion")
+    core = dict(raw_core) if isinstance(raw_core, dict) else {}
+    updated["core_conclusion"] = core
 
-    core["signal_type"] = _canonical_signal_type_with_bias(signal, hold_bias)
+    # Preserve idempotent signal_type across DB reloads (when has_position is None but operation_advice is "观望")
+    effective_sig_has_pos = has_position
+    if effective_sig_has_pos is None and signal == "hold" and not has_conflict:
+        if str(operation_advice or "").strip().lower() in {"观望", "等待", "wait", "watch"}:
+            effective_sig_has_pos = False
+
+    core["signal_type"] = _canonical_signal_type_with_bias(
+        signal,
+        hold_bias,
+        has_position=effective_sig_has_pos,
+    )
     if has_conflict or not isinstance(core.get("position_advice"), dict):
         core["position_advice"] = _default_position_advice_for_signal_with_bias(signal, hold_bias)
     if has_conflict:
+        bullish_hold_text = (
+            "多空有分歧，当前先观望等待更优买点"
+            if has_position is False
+            else "多空有分歧，当前先持有等待更优买点"
+        )
         hold_summary = {
-            "bullish": ("多空有分歧，当前先持有等待更优买点", "本周内"),
+            "bullish": (bullish_hold_text, "本周内"),
             "neutral": ("信号存在分歧，当前以观望为主", "不急"),
             "bearish": ("上行动能不足，当前先观望或偏防守", "今日内"),
         }
@@ -482,7 +554,7 @@ def _normalize_dashboard_signal_fields(
         core["one_sentence"] = summary
         core["time_sensitivity"] = time_sensitivity
 
-    return dashboard
+    return updated
 
 
 def check_content_integrity(result: "AnalysisResult") -> Tuple[bool, List[str]]:
@@ -1046,7 +1118,100 @@ def validate_result_numbers(result: AnalysisResult, context: Dict[str, Any]) -> 
     return issues
 
 
-def normalize_analysis_result_signals(result: AnalysisResult) -> AnalysisResult:
+def _reconcile_signal_bundle(
+    *,
+    raw_score: int,
+    raw_trend_prediction: Any,
+    raw_operation_advice: Any,
+    raw_decision_type: Any,
+    has_position: Optional[bool] = None,
+) -> Tuple[int, str, str, str, bool, str]:
+    decision_signal = _canonical_decision_signal(raw_decision_type)
+    operation_signal = _signal_from_operation_advice(raw_operation_advice)
+    trend_signal = _signal_from_trend_prediction(raw_trend_prediction)
+    score_signal = _signal_from_sentiment_score(raw_score)
+
+    is_exposure_trim = _is_exposure_trim_advice(raw_operation_advice) and (has_position is not False)
+    action_signal = decision_signal or operation_signal
+    final_signal, has_conflict, hold_bias = _resolve_signal_state(
+        decision_signal=decision_signal,
+        operation_signal=operation_signal,
+        trend_signal=trend_signal,
+        score_signal=score_signal,
+        raw_trend_prediction=str(raw_trend_prediction or ""),
+        is_exposure_trim=is_exposure_trim,
+    )
+
+    keep_neutral_trim = (
+        is_exposure_trim
+        and final_signal == "sell"
+        and not has_conflict
+    )
+
+    normalized_score = raw_score
+    if keep_neutral_trim:
+        normalized_score = max(0, min(59, raw_score))
+    elif raw_score < 0 or raw_score > 100 or has_conflict or score_signal not in ("", final_signal):
+        normalized_score = _clamp_sentiment_score_to_signal_with_bias(
+            max(0, min(100, raw_score)),
+            final_signal,
+            hold_bias,
+        )
+
+    normalized_trend_prediction = str(raw_trend_prediction or "震荡")
+    canonical_trend = _canonical_trend_prediction_with_bias(final_signal, hold_bias)
+    if keep_neutral_trim:
+        if trend_signal not in ("sell", "hold"):
+            normalized_trend_prediction = "震荡"
+    elif (
+        has_conflict
+        or trend_signal not in ("", final_signal)
+        or (final_signal == "hold" and hold_bias != "neutral" and normalized_trend_prediction.strip() != canonical_trend)
+    ):
+        normalized_trend_prediction = canonical_trend
+
+    raw_advice_clean = str(raw_operation_advice or "").strip()
+    canonical_advice = _canonical_operation_advice_with_bias(
+        final_signal,
+        hold_bias,
+        has_position=has_position,
+    )
+    normalized_operation_advice = raw_advice_clean or canonical_advice
+    if not action_signal or has_conflict or operation_signal not in ("", final_signal):
+        normalized_operation_advice = canonical_advice
+    elif final_signal == "hold":
+        if has_position is False:
+            normalized_operation_advice = "观望"
+        elif has_position is True:
+            normalized_operation_advice = "持有"
+        # When has_position is None and there is no conflict, preserve explicit "观望" / "持有"
+    elif final_signal == "buy" and has_position is False:
+        advice_tokens_lower = [t.strip().lower() for t in _split_operation_advice_tokens(raw_advice_clean)]
+        if any(t in _ADD_POSITION_TOKENS or "加仓" in t or "增持" in t for t in advice_tokens_lower):
+            normalized_operation_advice = "买入"
+    elif final_signal == "sell" and has_position is False:
+        advice_tokens_lower = [t.strip().lower() for t in _split_operation_advice_tokens(raw_advice_clean)]
+        if any(
+            t in _CLOSE_HOLDING_ONLY_TOKENS or any(kw in t for kw in ("减仓", "止盈", "止损", "清仓"))
+            for t in advice_tokens_lower
+        ):
+            normalized_operation_advice = "卖出"
+
+    return (
+        normalized_score,
+        normalized_trend_prediction,
+        normalized_operation_advice,
+        final_signal,
+        has_conflict,
+        hold_bias,
+    )
+
+
+def normalize_analysis_result_signals(
+    result: AnalysisResult,
+    *,
+    has_position: Optional[bool] = None,
+) -> AnalysisResult:
     """Normalize an existing AnalysisResult into a self-consistent signal state.
 
     Used by non-JSON downgrade paths and by agent-mode conversion so every
@@ -1057,46 +1222,20 @@ def normalize_analysis_result_signals(result: AnalysisResult) -> AnalysisResult:
     raw_operation_advice = getattr(result, "operation_advice", "持有")
     raw_decision_type = getattr(result, "decision_type", "")
 
-    decision_signal = _canonical_decision_signal(raw_decision_type)
-    operation_signal = _signal_from_operation_advice(raw_operation_advice)
-    trend_signal = _signal_from_trend_prediction(raw_trend_prediction)
-    score_signal = _signal_from_sentiment_score(raw_score)
-
-    action_signal = decision_signal or operation_signal
-    final_signal, has_conflict, hold_bias = _resolve_signal_state(
-        decision_signal=decision_signal,
-        operation_signal=operation_signal,
-        trend_signal=trend_signal,
-        score_signal=score_signal,
+    (
+        normalized_score,
+        normalized_trend_prediction,
+        normalized_operation_advice,
+        final_signal,
+        has_conflict,
+        hold_bias,
+    ) = _reconcile_signal_bundle(
+        raw_score=raw_score,
         raw_trend_prediction=raw_trend_prediction,
+        raw_operation_advice=raw_operation_advice,
+        raw_decision_type=raw_decision_type,
+        has_position=has_position,
     )
-
-    normalized_score = raw_score
-    if raw_score < 0 or raw_score > 100 or has_conflict or score_signal not in ("", final_signal):
-        normalized_score = _clamp_sentiment_score_to_signal_with_bias(
-            max(0, min(100, raw_score)),
-            final_signal,
-            hold_bias,
-        )
-
-    normalized_trend_prediction = raw_trend_prediction
-    canonical_trend = _canonical_trend_prediction_with_bias(final_signal, hold_bias)
-    if (
-        has_conflict
-        or trend_signal not in ("", final_signal)
-        or (final_signal == "hold" and hold_bias != "neutral" and str(raw_trend_prediction).strip() != canonical_trend)
-    ):
-        normalized_trend_prediction = canonical_trend
-
-    normalized_operation_advice = raw_operation_advice
-    canonical_advice = _canonical_operation_advice_with_bias(final_signal, hold_bias)
-    if (
-        not action_signal
-        or has_conflict
-        or operation_signal not in ("", final_signal)
-        or (final_signal == "hold" and hold_bias != "neutral" and str(raw_operation_advice).strip() != canonical_advice)
-    ):
-        normalized_operation_advice = canonical_advice
 
     result.sentiment_score = normalized_score
     result.trend_prediction = normalized_trend_prediction
@@ -1107,6 +1246,8 @@ def normalize_analysis_result_signals(result: AnalysisResult) -> AnalysisResult:
         final_signal,
         has_conflict=has_conflict,
         hold_bias=hold_bias,
+        has_position=has_position,
+        operation_advice=normalized_operation_advice,
     )
     return result
 
@@ -1276,8 +1417,8 @@ class GeminiAnalyzer:
 |---|---|---|
 | 80-100 | 买入 / 加仓（强烈） | 趋势确认（见市场规则）＋ 入场位处于安全区 ＋ 量能配合 ＋ 有明确催化 ＋ 无重大风险 |
 | 60-79 | 买入 / 加仓 | 趋势成立但催化一般，或入场位略偏离安全区；允许一项次要条件不满足 |
-| 40-59 | 持有 / 观望 | 趋势不明、乖离率进入警戒区、量能不足，或存在待消化的风险事件 |
-| 0-39 | 减仓 / 卖出 / 清仓 | 空头排列、关键趋势位被破坏、放量下跌，或重大利空 |
+| 40-59 | 持有 / 观望（持仓遇阻可给 减仓 / 止盈） | 趋势不明、乖离率进入警戒区、量能不足，或存在待消化的风险事件；持仓锁利减仓配 `decision_type="sell"` |
+| 0-39 | 卖出 / 清仓 / 减仓 | 空头排列、关键趋势位被破坏、放量下跌，或重大利空 |
 
 `持有` 与 `观望` 的区别（必须分清）：
 
@@ -1987,8 +2128,14 @@ class GeminiAnalyzer:
                     f"=== {model_used} 完整响应 ({len(response_text)}字符) ===\n{response_text}\n=== End Response ==="
                 )
 
-                # 解析响应
-                result = self._parse_response(response_text, code, name)
+                # 解析响应（透传已知实盘持仓状态，防止空仓股的“观望”被误改为“持有”）
+                known_has_pos = _extract_known_has_position(context)
+                result = self._parse_response(
+                    response_text,
+                    code,
+                    name,
+                    has_position=known_has_pos,
+                )
                 result.raw_response = response_text
                 result.search_performed = bool(news_context)
                 result.market_snapshot = self._build_market_snapshot(context)
@@ -2298,7 +2445,7 @@ class GeminiAnalyzer:
 ### 今日行情
 | 指标 | 数值 |
 |------|------|
-| **数据日期** | **{self._display_optional(today.get('date'), '未知')}**（若落后于分析日期，说明数据源未更新，技术指标可能不代表当前市场） |
+| **数据日期** | **{self._display_optional(today.get('date'), context.get('date', '未知'))}**（若落后于分析日期，说明数据源未更新，技术指标可能不代表当前市场） |
 | {price_label} | {self._format_price(today.get('close'))} {currency} |
 | 开盘价 | {self._format_price(today.get('open'))} {currency} |
 | 最高价 | {self._format_price(today.get('high'))} {currency} |
@@ -2836,7 +2983,7 @@ class GeminiAnalyzer:
     def _build_position_context_block(self, context: Dict[str, Any]) -> str:
         """Render user's live portfolio position, sector concentration, & risk sizing."""
         pos = context.get("position_context")
-        if not isinstance(pos, dict) or not pos.get("status"):
+        if not isinstance(pos, dict) or str(pos.get("status") or "").strip().lower() not in ("flat", "long"):
             return ""
         currency = str(pos.get("currency") or "USD")
         sec = pos.get("sector_concentration") if isinstance(pos.get("sector_concentration"), dict) else {}
@@ -2844,7 +2991,7 @@ class GeminiAnalyzer:
         risk_usd = float(pos.get("max_risk_per_trade_usd") or 0.0)
         cap_usd = float(pos.get("account_capital_usd") or 0.0)
         risk_note = ""
-        if risk_usd > 0 or cap_usd > 0:
+        if currency.upper() == "USD" and (risk_usd > 0 or cap_usd > 0):
             eff_risk = risk_usd if risk_usd > 0 else round(cap_usd * 0.015, 2)
             risk_note = f"\n- 仓位纪律：用户单笔最大可承受止损风险为 **{eff_risk:g} USD**，若给出买入建议请按 `单笔风险 ÷ (买入价 - 止损价)` 控制股数。"
 
@@ -3161,10 +3308,12 @@ class GeminiAnalyzer:
         apply_placeholder_fill(result, missing_fields)
 
     def _parse_response(
-        self, 
-        response_text: str, 
-        code: str, 
-        name: str
+        self,
+        response_text: str,
+        code: str,
+        name: str,
+        *,
+        has_position: Optional[bool] = None,
     ) -> AnalysisResult:
         """
         解析 Gemini 响应（决策仪表盘版）
@@ -3215,52 +3364,28 @@ class GeminiAnalyzer:
                 raw_operation_advice = data.get('operation_advice', '持有')
                 raw_decision_type = data.get('decision_type', '')
 
-                decision_signal = _canonical_decision_signal(raw_decision_type)
-                operation_signal = _signal_from_operation_advice(raw_operation_advice)
-                trend_signal = _signal_from_trend_prediction(raw_trend_prediction)
-                score_signal = _signal_from_sentiment_score(raw_score)
-
-                action_signal = decision_signal or operation_signal
-                final_signal, has_conflict, hold_bias = _resolve_signal_state(
-                    decision_signal=decision_signal,
-                    operation_signal=operation_signal,
-                    trend_signal=trend_signal,
-                    score_signal=score_signal,
+                (
+                    normalized_score,
+                    normalized_trend_prediction,
+                    normalized_operation_advice,
+                    final_signal,
+                    has_conflict,
+                    hold_bias,
+                ) = _reconcile_signal_bundle(
+                    raw_score=raw_score,
                     raw_trend_prediction=raw_trend_prediction,
+                    raw_operation_advice=raw_operation_advice,
+                    raw_decision_type=raw_decision_type,
+                    has_position=has_position,
                 )
-
-                normalized_score = raw_score
-                if raw_score < 0 or raw_score > 100 or has_conflict or score_signal not in ("", final_signal):
-                    normalized_score = _clamp_sentiment_score_to_signal_with_bias(
-                        max(0, min(100, raw_score)),
-                        final_signal,
-                        hold_bias,
-                    )
-
-                normalized_trend_prediction = raw_trend_prediction
-                canonical_trend = _canonical_trend_prediction_with_bias(final_signal, hold_bias)
-                if (
-                    has_conflict
-                    or trend_signal not in ("", final_signal)
-                    or (final_signal == "hold" and hold_bias != "neutral" and str(raw_trend_prediction).strip() != canonical_trend)
-                ):
-                    normalized_trend_prediction = canonical_trend
-
-                normalized_operation_advice = raw_operation_advice
-                canonical_advice = _canonical_operation_advice_with_bias(final_signal, hold_bias)
-                if (
-                    not action_signal
-                    or has_conflict
-                    or operation_signal not in ("", final_signal)
-                    or (final_signal == "hold" and hold_bias != "neutral" and str(raw_operation_advice).strip() != canonical_advice)
-                ):
-                    normalized_operation_advice = canonical_advice
 
                 dashboard = _normalize_dashboard_signal_fields(
                     dashboard,
                     final_signal,
                     has_conflict=has_conflict,
                     hold_bias=hold_bias,
+                    has_position=has_position,
+                    operation_advice=normalized_operation_advice,
                 )
                 
                 return AnalysisResult(
@@ -3306,11 +3431,11 @@ class GeminiAnalyzer:
             else:
                 # 没有找到 JSON，尝试从纯文本中提取信息
                 logger.warning(f"无法从响应中提取 JSON，使用原始文本分析")
-                return self._parse_text_response(response_text, code, name)
+                return self._parse_text_response(response_text, code, name, has_position=has_position)
                 
         except json.JSONDecodeError as e:
             logger.warning(f"JSON 解析失败: {e}，尝试从文本提取")
-            return self._parse_text_response(response_text, code, name)
+            return self._parse_text_response(response_text, code, name, has_position=has_position)
     
     def _fix_json_string(self, json_str: str) -> str:
         """修复常见的 JSON 格式问题"""
@@ -3339,10 +3464,12 @@ class GeminiAnalyzer:
         return json_str
     
     def _parse_text_response(
-        self, 
-        response_text: str, 
-        code: str, 
-        name: str
+        self,
+        response_text: str,
+        code: str,
+        name: str,
+        *,
+        has_position: Optional[bool] = None,
     ) -> AnalysisResult:
         """从纯文本响应中尽可能提取分析信息"""
         text = response_text or ""
@@ -3401,7 +3528,11 @@ class GeminiAnalyzer:
             )
 
         trend = _canonical_trend_prediction_with_bias(final_signal, hold_bias)
-        advice = _canonical_operation_advice_with_bias(final_signal, hold_bias)
+        advice = _canonical_operation_advice_with_bias(
+            final_signal,
+            hold_bias,
+            has_position=has_position,
+        )
         decision_type = final_signal
         
         # 截取前500字符作为摘要

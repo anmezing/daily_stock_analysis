@@ -252,13 +252,25 @@ class IntradaySentinelService:
         trade_plan = battle.get("trade_plan") if isinstance(battle.get("trade_plan"), dict) else {}
         core = dashboard.get("core_conclusion") if isinstance(dashboard.get("core_conclusion"), dict) else {}
 
+        raw_mode = str(watch.get("playbook_mode") or "pullback_or_breakout")
+        decision_lower = str(getattr(result, "decision_type", "hold") or "hold").lower()
+        trend_text = str(getattr(result, "trend_prediction", "") or "")
+        score_val = _safe_float(getattr(result, "sentiment_score", None))
+        if (
+            decision_lower == "hold"
+            and raw_mode not in ("trim_or_exit", "wait_below_ma20")
+            and ("偏空" in trend_text or "看空" in trend_text or (score_val is not None and score_val <= 49))
+        ):
+            raw_mode = "wait_watch"
+
         entry: Dict[str, Any] = {
             "symbol": sym,
             "name": stock_name or getattr(result, "name", sym) or sym,
-            "decision_type": str(getattr(result, "decision_type", "hold") or "hold").lower(),
+            "decision_type": decision_lower,
             "operation_advice": str(getattr(result, "operation_advice", "") or ""),
             "one_sentence": str(core.get("one_sentence") or getattr(result, "analysis_summary", "") or ""),
-            "playbook_mode": str(watch.get("playbook_mode") or "pullback_or_breakout"),
+            "playbook_mode": raw_mode,
+            "flat_playbook_mode": raw_mode,
             "breakout_buy": _safe_float(watch.get("breakout_buy")),
             "breakout_stop": _safe_float(watch.get("breakout_stop")),
             "breakout_target": _safe_float(watch.get("breakout_target")),
@@ -452,12 +464,16 @@ class IntradaySentinelService:
                 ):
                     state["alerts_sent"].pop(f"{sym}:{suffix}", None)
             else:
-                # Position cleared -> reset back to entry watch & purge trailing state
+                # Position cleared -> reset back to conservative wait_watch (or morning flat mode) & purge trailing state
                 state["position_trails"].pop(sym, None)
                 prev_name = watch.get("name")
+                prev_flat_mode = str(watch.get("flat_playbook_mode") or "").strip()
                 refreshed = self._bootstrap_watch_entry(sym, position=position)
                 watch.clear()
                 watch.update(refreshed)
+                restored_mode = prev_flat_mode if prev_flat_mode and prev_flat_mode != "position_guard" else "wait_watch"
+                watch["playbook_mode"] = restored_mode
+                watch["flat_playbook_mode"] = restored_mode
                 if prev_name and str(prev_name).strip():
                     watch["name"] = str(prev_name).strip()
                 for suffix in ("breakout_buy", "pullback_buy", "knife_intercept", "trail_tier3_ts"):
@@ -861,10 +877,17 @@ class IntradaySentinelService:
         else:
             trails.pop(sym, None)
             if watch.get("playbook_mode") == "position_guard":
-                watch["playbook_mode"] = "pullback_or_breakout"
+                restored_flat = str(watch.get("flat_playbook_mode") or "").strip()
+                watch["playbook_mode"] = (
+                    restored_flat
+                    if restored_flat and restored_flat != "position_guard"
+                    else "wait_watch"
+                )
             decision_type = str(watch.get("decision_type") or "hold")
             mode = str(watch.get("playbook_mode") or "")
             allow_entry = decision_type != "sell" and mode not in ("trim_or_exit", "wait_below_ma20")
+            # wait_watch（观望等待）仅允许放量站上日内 VWAP 的右侧突破转多确认，屏蔽左侧回踩低吸以防弱势股继续杀跌时接飞刀
+            allow_pullback_entry = allow_entry and mode != "wait_watch"
             min_rvol = float(watch.get("min_rvol") or 1.3)
             if macro_high_risk_banner:
                 # Tighten volume confirmation threshold on FOMC / CPI / NFP macro bomb days
@@ -932,7 +955,7 @@ class IntradaySentinelService:
                     events.append(self._build_event(sym, "breakout_buy", price, msg, buttons_mode="entry_buy"))
 
                 # B2. Support Pullback Stabilization Entry (vs Falling-Knife Intercept)
-                elif pb_low and pb_high and not watch.get("pullback_invalidated"):
+                elif allow_pullback_entry and pb_low and pb_high and not watch.get("pullback_invalidated"):
                     if (
                         pb_low <= price <= pb_high
                         and (green_bar or wick_ratio >= 0.35)

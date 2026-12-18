@@ -360,8 +360,20 @@ class MarketAnalyzer:
         
         all_news = []
 
-        # 按 region 使用不同的新闻搜索词
-        search_queries = self.profile.news_queries
+        # 按 region（及美股盘前时段）使用高时效新闻搜索词，避免匹配到门户行情导航首页或数日前旧综述
+        search_queries = list(self.profile.news_queries)
+        if self.region == "us":
+            try:
+                from src.core.trading_calendar import get_market_session
+
+                if get_market_session("us") == "pre_market":
+                    search_queries = [
+                        "US stock market premarket futures today news",
+                        "Wall Street S&P 500 Nasdaq overnight earnings macro news",
+                        "美股 盘前 期指 华尔街 最新消息",
+                    ]
+            except Exception:
+                pass
         
         try:
             logger.info("[大盘] 开始搜索市场新闻...")

@@ -1583,6 +1583,317 @@ class TestPositionTrackerSentinelAndTelegramClosedLoop(unittest.TestCase):
             svc_empty_cache.search_comprehensive_intel("NVDA", "英伟达")
         self.assertEqual(len(svc_empty_cache._cache), 0)
 
+    def test_premarket_0845_live_audit_fixes(self) -> None:
+        import json as _json
+        from src.analyzer import GeminiAnalyzer, normalize_analysis_result_signals
+        from src.search_service import SearchResponse, SearchResult, SearchService
+        from src.stock_analyzer import (
+            BuySignal,
+            MACDStatus,
+            RSIStatus,
+            StockTrendAnalyzer,
+            TrendAnalysisResult,
+            TrendStatus,
+            VolumeStatus,
+        )
+
+        analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+
+        # 1) Flat position ("观望" + "震荡偏多" + "hold") MUST NOT be rewritten to "持有", and DB reload keeps "观望"
+        spcx_raw = _json.dumps(
+            {
+                "stock_name": "SPCX",
+                "sentiment_score": 75,
+                "trend_prediction": "震荡偏多",
+                "operation_advice": "观望",
+                "decision_type": "hold",
+                "dashboard": {
+                    "core_conclusion": {
+                        "one_sentence": "空仓者耐心等待回踩企稳",
+                        "signal_type": "持有观望",
+                    }
+                },
+            }
+        )
+        spcx_flat = analyzer._parse_response(spcx_raw, "SPCX", "SPCX", has_position=False)
+        self.assertEqual(spcx_flat.decision_type, "hold")
+        self.assertEqual(spcx_flat.operation_advice, "观望")
+        self.assertEqual(spcx_flat.sentiment_score, 59)
+        self.assertEqual(spcx_flat.dashboard["core_conclusion"]["signal_type"], "持有观望")
+        reloaded_flat = normalize_analysis_result_signals(spcx_flat)
+        self.assertEqual(reloaded_flat.operation_advice, "观望")
+        self.assertEqual(reloaded_flat.dashboard["core_conclusion"]["signal_type"], "持有观望")
+
+        # Untracked portfolio ("status": "untracked") never forces flat position or leaks USD risk sizing
+        from src.analyzer import _extract_known_has_position
+        untracked_ctx = {"position_context": {"status": "untracked", "has_position": False, "currency": "CNY", "max_risk_per_trade_usd": 200}}
+        self.assertIsNone(_extract_known_has_position(untracked_ctx))
+        self.assertEqual(analyzer._build_position_context_block(untracked_ctx), "")
+
+        # Compound add/close advice on flat account & plain-text fallback respect has_position=False
+        flat_compound_buy = analyzer._parse_response(
+            _json.dumps({"sentiment_score": 78, "trend_prediction": "看多", "operation_advice": "加仓/买入", "decision_type": "buy"}),
+            "NVDA", "NVDA", has_position=False,
+        )
+        self.assertEqual(flat_compound_buy.operation_advice, "买入")
+        flat_stop_sell = analyzer._parse_response(
+            _json.dumps({"sentiment_score": 25, "trend_prediction": "看空", "operation_advice": "止损", "decision_type": "sell"}),
+            "NVDA", "NVDA", has_position=False,
+        )
+        self.assertEqual(flat_stop_sell.operation_advice, "卖出")
+        flat_text_fallback = analyzer._parse_text_response("趋势震荡偏多，建议等待确认。", "NVDA", "NVDA", has_position=False)
+        self.assertEqual(flat_text_fallback.operation_advice, "观望")
+
+        # Active holding with "观望" under hold becomes "持有"; active holding "减仓" at 52分+震荡 stays "减仓"
+        held_hold = analyzer._parse_response(spcx_raw, "SPCX", "SPCX", has_position=True)
+        self.assertEqual(held_hold.operation_advice, "持有")
+
+        trim_raw = _json.dumps(
+            {
+                "stock_name": "META",
+                "sentiment_score": 52,
+                "trend_prediction": "震荡",
+                "operation_advice": "减仓",
+                "decision_type": "sell",
+            }
+        )
+        held_trim = analyzer._parse_response(trim_raw, "META", "META", has_position=True)
+        self.assertEqual(held_trim.decision_type, "sell")
+        self.assertEqual(held_trim.operation_advice, "减仓")
+        self.assertEqual(held_trim.sentiment_score, 52)
+        reloaded_trim = normalize_analysis_result_signals(held_trim)
+        self.assertEqual(reloaded_trim.operation_advice, "减仓")
+        self.assertEqual(reloaded_trim.decision_type, "sell")
+
+        flat_trim = analyzer._parse_response(trim_raw, "META", "META", has_position=False)
+        self.assertEqual(flat_trim.decision_type, "hold")
+        self.assertEqual(flat_trim.operation_advice, "观望")
+
+        # 2) StockTrendAnalyzer: 空头排列 near/below MA5 must NOT emit BuySignal.HOLD ("持有")
+        trend_engine = StockTrendAnalyzer()
+        amzn_bear = TrendAnalysisResult(
+            code="AMZN",
+            trend_status=TrendStatus.BEAR,
+            trend_strength=25.0,
+            ma5=254.0,
+            ma10=260.0,
+            ma20=268.0,
+            current_price=259.1,
+            bias_ma5=1.77,
+            volume_status=VolumeStatus.INTRADAY_UNKNOWN,
+            macd_status=MACDStatus.BEARISH,
+            rsi_status=RSIStatus.NEUTRAL,
+            support_ma5=True,
+        )
+        with patch("src.stock_analyzer.get_config", return_value=SimpleNamespace(bias_threshold=5.0)):
+            trend_engine._generate_signal(amzn_bear)
+        self.assertNotIn(amzn_bear.buy_signal, (BuySignal.HOLD, BuySignal.BUY, BuySignal.STRONG_BUY))
+        self.assertFalse(any("回踩后可考虑" in r for r in amzn_bear.signal_reasons))
+
+        # Monotonicity under bearish alignment: deeper crash (-10%) must NOT score higher than shallow dip (-2%)
+        bear_shallow = TrendAnalysisResult(
+            code="AMZN", trend_status=TrendStatus.BEAR, bias_ma5=-2.0,
+            volume_status=VolumeStatus.NORMAL, macd_status=MACDStatus.BEARISH, rsi_status=RSIStatus.OVERSOLD,
+        )
+        bear_crash = TrendAnalysisResult(
+            code="AMZN", trend_status=TrendStatus.BEAR, bias_ma5=-10.0,
+            volume_status=VolumeStatus.NORMAL, macd_status=MACDStatus.BEARISH, rsi_status=RSIStatus.OVERSOLD,
+        )
+        with patch("src.stock_analyzer.get_config", return_value=SimpleNamespace(bias_threshold=5.0)):
+            trend_engine._generate_signal(bear_shallow)
+            trend_engine._generate_signal(bear_crash)
+        self.assertLessEqual(bear_crash.signal_score, bear_shallow.signal_score)
+
+        # 3) IntradaySentinel: wait_watch blocks left-side pullback_buy, keeps right-side breakout_buy
+        dell_res = AnalysisResult(
+            code="DELL",
+            name="戴尔科技",
+            sentiment_score=42,
+            trend_prediction="震荡偏空",
+            operation_advice="观望",
+            decision_type="hold",
+            current_price=337.11,
+            dashboard={
+                "core_conclusion": {"one_sentence": "空头排列，全天观望"},
+                "battle_plan": {
+                    "intraday_watch": {
+                        "playbook_mode": "pullback_buy",  # even if LLM mislabeled, <=49/偏空 coerces to wait_watch
+                        "breakout_buy": 340.01,
+                        "pullback_buy_low": 326.74,
+                        "pullback_buy_high": 337.11,
+                        "hard_stop": 270.14,
+                        "take_profit_1": 382.03,
+                        "min_rvol": 1.3,
+                    }
+                },
+            },
+        )
+        watch_entry = self.sentinel.register_analysis_watch("DELL", "戴尔科技", dell_res, trading_day="2026-12-18")
+        self.assertEqual(watch_entry["playbook_mode"], "wait_watch")
+
+        fake_cfg = MagicMock()
+        fake_cfg.stock_list = ["DELL"]
+        fake_cfg.intraday_anomaly_pct = 5.0
+        fake_cfg.has_search_capability_enabled.return_value = False
+        fake_cfg.max_sector_positions = 2
+        fake_cfg.max_risk_per_trade_usd = 0.0
+        fake_cfg.account_capital_usd = 0.0
+
+        self.mock_fetcher.get_us_macro_and_index_context.return_value = {"indices": {"QQQ": {"change_pct": -0.3}}}
+        self.mock_fetcher.get_us_extended_session.return_value = {
+            "status": "ok",
+            "session_date": "2026-12-18",
+            "has_regular": True,
+            "regular_price": 335.0,
+            "regular_change_pct": -4.1,
+            "intraday_vwap": 338.0,
+            "above_intraday_vwap": False,
+            "intraday_rvol": 1.1,
+            "minutes_since_open": 25,
+            "last_bar_is_green": True,
+            "last_bar_lower_wick_ratio": 0.5,
+            "return_15m_pct": -0.5,
+        }
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 18)), \
+             patch.object(self.sentinel, "_dispatch_alert"):
+            dip_events = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 18, 9, 55, tzinfo=_NY_TZ))
+        self.assertEqual([e["kind"] for e in dip_events], [])
+
+        # Right-side confirmed volume breakout above VWAP still triggers
+        self.mock_fetcher.get_us_extended_session.return_value = {
+            "status": "ok",
+            "session_date": "2026-12-18",
+            "has_regular": True,
+            "regular_price": 341.0,
+            "regular_change_pct": -2.4,
+            "intraday_vwap": 339.2,
+            "above_intraday_vwap": True,
+            "intraday_rvol": 1.6,
+            "minutes_since_open": 40,
+            "last_bar_is_green": True,
+            "last_bar_lower_wick_ratio": 0.2,
+            "return_15m_pct": 1.2,
+        }
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 18)), \
+             patch.object(self.sentinel, "_dispatch_alert"):
+            bo_events = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 18, 10, 10, tzinfo=_NY_TZ))
+        self.assertEqual([e["kind"] for e in bo_events], ["breakout_buy"])
+
+        # 4) Options Call Wall strictly >= spot, Put Wall strictly <= spot; Prompt 数据日期 fallback
+        calls_df = pd.DataFrame(
+            [
+                {"strike": 700.0, "volume": 5000, "openInterest": 40000},
+                {"strike": 720.0, "volume": 3000, "openInterest": 15000},
+            ]
+        )
+        puts_df = pd.DataFrame(
+            [
+                {"strike": 710.0, "volume": 4000, "openInterest": 35000},
+                {"strike": 690.0, "volume": 2000, "openInterest": 12000},
+            ]
+        )
+        opt_meta = summarize_options_chain_frames([calls_df], [puts_df], spot_price=706.22, expirations=["2026-12-25"])
+        self.assertEqual(opt_meta["call_wall"], 720.0)
+        self.assertEqual(opt_meta["put_wall"], 690.0)
+        opt_spotless = summarize_options_chain_frames([calls_df], [puts_df], spot_price=None, expirations=["2026-12-25"])
+        self.assertIsNone(opt_spotless["call_wall"])
+        self.assertIsNone(opt_spotless["put_wall"])
+
+        with patch("src.analyzer.get_config", return_value=SimpleNamespace(bias_threshold=5.0)):
+            meta_prompt = analyzer._format_prompt(
+                {"code": "META", "stock_name": "META", "date": "2026-12-18", "analysis_date": "2026-12-18", "today": {"close": 706.22}},
+                "META",
+                None,
+            )
+        self.assertNotIn("| **数据日期** | **未知**", meta_prompt)
+        self.assertIn("| **数据日期** | **2026-12-18**", meta_prompt)
+
+        # 5) US pre-market session-aware window (2d on Tue-Fri, 4d on Monday), HTML tag & portal cleanup, SEC recency
+        fri_d = date(2026, 12, 18)
+        d0 = fri_d.isoformat()
+        d1 = (fri_d - timedelta(days=1)).isoformat()
+        d2 = (fri_d - timedelta(days=2)).isoformat()
+        d16 = (fri_d - timedelta(days=16)).isoformat()
+        d20 = (fri_d - timedelta(days=20)).isoformat()
+        d240 = (fri_d - timedelta(days=240)).isoformat()
+
+        svc_pm = SearchService(
+            tavily_keys=["tv1"],
+            rss_news_enabled=False,
+            searxng_public_instances_enabled=False,
+            news_max_age_days=3,
+            news_strategy_profile="short",
+        )
+        svc_pm._providers[0].search = MagicMock(
+            return_value=SearchResponse(
+                query="q",
+                results=[
+                    SearchResult(title="Portal", snippet="q", url="https://ca.finance.yahoo.com/quote/META", source="yahoo.com", published_date=d0),
+                    SearchResult(title="2d old", snippet="old", url="https://a.com/old", source="a.com", published_date=d2),
+                    SearchResult(title="<strong>Overnight</strong><br/>Beat", snippet="<b>EPS</b><wbr/> up\nnext", url="https://a.com/new", source="a.com", published_date=d1),
+                ],
+                provider="Tavily",
+                success=True,
+            )
+        )
+        svc_pm._us_sec_adapter = MagicMock()
+        svc_pm._us_sec_adapter.get_recent_filings.return_value = {
+            "status": "ok",
+            "items": [
+                {"form": "4", "filed": d16, "url": "https://www.sec.gov/Archives/f4a"},
+                {"form": "4", "filed": d16, "url": "https://www.sec.gov/Archives/f4b"},
+                {"form": "4", "filed": d16, "url": "https://www.sec.gov/Archives/f4c"},
+                {"form": "4", "filed": d16, "url": "https://www.sec.gov/Archives/f4d"},
+                {"form": "10-Q", "filed": d20, "url": "https://www.sec.gov/Archives/10q"},
+                {"form": "6-K", "filed": d240, "url": "https://www.sec.gov/Archives/3"},
+            ],
+        }
+        with patch("src.core.trading_calendar.get_market_session", return_value="pre_market"), \
+             patch("src.core.trading_calendar.get_market_today", return_value=fri_d), \
+             patch("src.core.trading_calendar.is_market_open", side_effect=lambda m, dt: dt.weekday() < 5), \
+             patch.object(svc_pm, "_direct_us_china_exposure", return_value=SearchResponse(query="cn", results=[], provider="SEC", success=True)), \
+             patch("src.search_service.time.sleep"):
+            pm_intel = svc_pm.search_comprehensive_intel("META", "META")
+        self.assertEqual([r.title for r in pm_intel["latest_news"].results], ["Overnight Beat"])
+        self.assertEqual(pm_intel["latest_news"].results[0].snippet, "EPS up next")
+        # 4 stale Form 4s (16d) were dropped, revealing the valid 20-day-old 10-Q!
+        self.assertEqual(len(pm_intel["official_filings"].results), 1)
+        self.assertIn("10-Q", pm_intel["official_filings"].results[0].title)
+
+        # On Monday 08:45 ET (2026-12-21), US pre-market window automatically expands to 4 days (covering Friday 12-18 post-market!)
+        mon_d = date(2026, 12, 21)
+        with patch("src.core.trading_calendar.get_market_session", return_value="pre_market"), \
+             patch("src.core.trading_calendar.get_market_today", return_value=mon_d), \
+             patch("src.core.trading_calendar.is_market_open", side_effect=lambda m, dt: dt.weekday() < 5):
+            self.assertEqual(svc_pm._resolve_market_news_window_days("us"), 4)
+            mon_fmt = svc_pm.format_intel_report(
+                {
+                    "macro_policy": SearchResponse(
+                        query="q",
+                        results=[SearchResult(title="Fri AMC Earnings", snippet="beat", url="https://a.com/fri", source="a.com", published_date="2026-12-18")],
+                        provider="Tavily",
+                        success=True,
+                    )
+                },
+                "META",
+            )
+        self.assertIn("周末/休市未开盘新催化", mon_fmt)
+
+        # Ultra-short + NEWS_MAX_AGE_DAYS=2 in Friday US pre-market resolves to 2 days (protects overnight post-market!)
+        svc_ultra = SearchService(
+            tavily_keys=["tv1"],
+            rss_news_enabled=False,
+            searxng_public_instances_enabled=False,
+            news_max_age_days=2,
+            news_strategy_profile="ultra_short",
+        )
+        with patch("src.core.trading_calendar.get_market_session", return_value="pre_market"), \
+             patch("src.core.trading_calendar.get_market_today", return_value=fri_d), \
+             patch("src.core.trading_calendar.is_market_open", side_effect=lambda m, dt: dt.weekday() < 5):
+            self.assertEqual(svc_ultra._resolve_market_news_window_days("us"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

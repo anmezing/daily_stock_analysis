@@ -776,13 +776,23 @@ def summarize_options_chain_frames(
         sub = sub[sub["_strike"].notna() & (sub["_oi"] > 0)]
         if sub.empty:
             return None, None
-        if spot and spot > 0:
-            if is_call:
-                filtered = sub[(sub["_strike"] >= spot * 0.98) & (sub["_strike"] <= spot * 1.30)]
-            else:
-                filtered = sub[(sub["_strike"] <= spot * 1.02) & (sub["_strike"] >= spot * 0.70)]
-            if not filtered.empty:
-                sub = filtered
+        if not spot or spot <= 0:
+            # 缺少现价锚点时无法区分实值/虚值方向，避免输出可能上下倒挂的阻力/支撑墙
+            return None, None
+        if is_call:
+            # 上方 Call Wall 阻力位必须严格 >= 当前价，防止把刚突破的平值/实值整数关口（如现价 706 时的 700）误标为上方阻力
+            directional = sub[sub["_strike"] >= spot]
+            if directional.empty:
+                return None, None
+            filtered = directional[directional["_strike"] <= spot * 1.35]
+            sub = filtered if not filtered.empty else directional
+        else:
+            # 下方 Put Wall 支撑位必须严格 <= 当前价
+            directional = sub[sub["_strike"] <= spot]
+            if directional.empty:
+                return None, None
+            filtered = directional[directional["_strike"] >= spot * 0.65]
+            sub = filtered if not filtered.empty else directional
         grouped = sub.groupby("_strike")["_oi"].sum()
         if grouped.empty:
             return None, None
@@ -829,10 +839,25 @@ def fetch_us_options_positioning(
         return {"status": "not_available"}
 
     now_ts = time.time()
+    req_spot = _safe_float(spot_price)
     with _OPTIONS_CACHE_LOCK:
         cached = _OPTIONS_CACHE.get(yf_symbol)
         if cached and (now_ts - cached[0]) < max(60, ttl_seconds):
-            return dict(cached[1])
+            cached_payload = dict(cached[1])
+            cached_spot = _safe_float(cached_payload.get("_spot_ref"))
+            spot_compatible = False
+            if req_spot is None or req_spot <= 0:
+                spot_compatible = cached_spot is None
+            elif cached_spot and cached_spot > 0:
+                cw_cached = _safe_float(cached_payload.get("call_wall"))
+                pw_cached = _safe_float(cached_payload.get("put_wall"))
+                walls_directional = (cw_cached is None or cw_cached >= req_spot) and (
+                    pw_cached is None or pw_cached <= req_spot
+                )
+                spot_compatible = walls_directional and (abs(req_spot - cached_spot) / cached_spot <= 0.005)
+            if spot_compatible:
+                cached_payload.pop("_spot_ref", None)
+                return cached_payload
 
     result: Dict[str, Any] = {"status": "not_available", "symbol": yf_symbol}
     try:
@@ -875,8 +900,11 @@ def fetch_us_options_positioning(
     except Exception as exc:
         logger.debug("[USIntraday] Options chain unavailable for %s: %s", yf_symbol, exc)
 
+    to_cache = dict(result)
+    if req_spot and req_spot > 0:
+        to_cache["_spot_ref"] = req_spot
     with _OPTIONS_CACHE_LOCK:
-        _OPTIONS_CACHE[yf_symbol] = (now_ts, dict(result))
+        _OPTIONS_CACHE[yf_symbol] = (now_ts, to_cache)
     return result
 
 

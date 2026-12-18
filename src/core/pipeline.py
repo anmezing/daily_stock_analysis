@@ -420,11 +420,18 @@ class StockAnalysisPipeline:
                 logger.debug(f"{stock_name}({code}) 市场热点获取失败: {e}")
                 market_themes = {"status": "not_supported", "market": market, "reason": str(e)}
 
-            # Step 2.7: 用户真实持仓状态 + 美股期权墙与宏观快照（fail-open）
+            # Step 2.7: 用户真实持仓状态 + 美股期权墙/宏观/Finnhub机构信号/社交反指（fail-open）
             spot_ref = getattr(realtime_quote, "price", None) if realtime_quote else None
-            position_context = self._resolve_position_context(code, current_price=spot_ref)
+            sector_hint_val = self._extract_sector_hint(fundamental_context)
+            position_context = self._resolve_position_context(
+                code,
+                current_price=spot_ref,
+                sector_hint=sector_hint_val,
+            )
             options_positioning: Dict[str, Any] = {}
             us_macro_context: Dict[str, Any] = {}
+            institutional_signals: Dict[str, Any] = {}
+            social_sentiment: Dict[str, Any] = {}
             if market == "us":
                 try:
                     if not SearchService.is_index_or_etf(code, stock_name):
@@ -439,6 +446,20 @@ class StockAnalysisPipeline:
                         us_macro_context = raw_macro
                 except Exception as exc:
                     logger.debug("[%s] 美股宏观快照获取失败: %s", code, exc)
+                try:
+                    if not SearchService.is_index_or_etf(code, stock_name):
+                        raw_inst = self.fetcher_manager.get_us_institutional_signals(code)
+                        if isinstance(raw_inst, dict):
+                            institutional_signals = raw_inst
+                except Exception as exc:
+                    logger.debug("[%s] Finnhub 机构信号获取失败: %s", code, exc)
+                try:
+                    if not SearchService.is_index_or_etf(code, stock_name):
+                        raw_soc = self.fetcher_manager.get_us_social_sentiment(code)
+                        if isinstance(raw_soc, dict):
+                            social_sentiment = raw_soc
+                except Exception as exc:
+                    logger.debug("[%s] 社交舆情反指获取失败: %s", code, exc)
 
             # 基准状态在 Agent / 标准链之前算一次，供两条路径与相对强弱共用
             analysis_date = get_market_today(market)
@@ -593,6 +614,8 @@ class StockAnalysisPipeline:
                     options_positioning=options_positioning,
                     us_macro_context=us_macro_context,
                     position_context=position_context,
+                    institutional_signals=institutional_signals,
+                    social_sentiment=social_sentiment,
                 )
 
             # Step 5: 获取分析上下文（技术面数据 + 历史K线）
@@ -631,6 +654,8 @@ class StockAnalysisPipeline:
                 options_positioning=options_positioning,
                 us_macro_context=us_macro_context,
                 position_context=position_context,
+                institutional_signals=institutional_signals,
+                social_sentiment=social_sentiment,
             )
             
             # Step 7: 调用 AI 分析（传入增强的上下文和新闻）
@@ -725,6 +750,8 @@ class StockAnalysisPipeline:
         options_positioning: Optional[Dict[str, Any]] = None,
         us_macro_context: Optional[Dict[str, Any]] = None,
         position_context: Optional[Dict[str, Any]] = None,
+        institutional_signals: Optional[Dict[str, Any]] = None,
+        social_sentiment: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         增强分析上下文
@@ -932,6 +959,8 @@ class StockAnalysisPipeline:
         enhanced["options_positioning"] = options_positioning if isinstance(options_positioning, dict) else {}
         enhanced["us_macro_context"] = us_macro_context if isinstance(us_macro_context, dict) else {}
         enhanced["position_context"] = position_context if isinstance(position_context, dict) else {}
+        enhanced["institutional_signals"] = institutional_signals if isinstance(institutional_signals, dict) else {}
+        enhanced["social_sentiment"] = social_sentiment if isinstance(social_sentiment, dict) else {}
 
         # 美股盘前/盘中同刻量比（5分钟历史同刻口径，优于全天线性折算）
         ext = enhanced["extended_session"]
@@ -1098,6 +1127,8 @@ class StockAnalysisPipeline:
         options_positioning: Optional[Dict[str, Any]] = None,
         us_macro_context: Optional[Dict[str, Any]] = None,
         position_context: Optional[Dict[str, Any]] = None,
+        institutional_signals: Optional[Dict[str, Any]] = None,
+        social_sentiment: Optional[Dict[str, Any]] = None,
     ) -> Optional[AnalysisResult]:
         """
         使用 Agent 模式分析单只股票。
@@ -1131,6 +1162,10 @@ class StockAnalysisPipeline:
             if isinstance(position_context, dict) and position_context:
                 agent_analysis_context["position_context"] = position_context
                 initial_context["position_context"] = position_context
+            if isinstance(institutional_signals, dict) and institutional_signals:
+                initial_context["institutional_signals"] = institutional_signals
+            if isinstance(social_sentiment, dict) and social_sentiment:
+                initial_context["social_sentiment"] = social_sentiment
             initial_context["money_flow"] = compute_daily_money_flow(
                 agent_analysis_context.get("history") or []
             )
@@ -1428,19 +1463,54 @@ class StockAnalysisPipeline:
         parts = [str(data.get("industry") or "").strip(), str(data.get("sector") or "").strip()]
         return " ".join(p for p in parts if p)[:80]
 
-    def _resolve_position_context(self, code: str, current_price: Optional[float] = None) -> Dict[str, Any]:
+    def _resolve_position_context(
+        self,
+        code: str,
+        current_price: Optional[float] = None,
+        sector_hint: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        base_flat: Dict[str, Any] = {
+            "symbol": code,
+            "has_position": False,
+            "status": "flat",
+            "quantity": 0.0,
+            "avg_cost": None,
+        }
         if not isinstance(self.db, DatabaseManager):
-            return {"symbol": code, "has_position": False, "status": "flat", "quantity": 0.0, "avg_cost": None}
+            return base_flat
         try:
+            from src.core.us_market_intelligence import summarize_sector_concentration
             from src.repositories.portfolio_repo import PortfolioRepository
             from src.services.portfolio_service import PortfolioService
             from src.services.position_tracker_service import PositionTrackerService
 
+            if hasattr(self.config, "refresh_runtime_settings") and type(self.config).__name__ == "Config":
+                self.config.refresh_runtime_settings()
             tracker = PositionTrackerService(PortfolioService(PortfolioRepository(self.db)))
-            return tracker.get_position(code, current_price=current_price)
+            pos = tracker.get_position(code, current_price=current_price)
+            if get_market_for_stock(code) == "us":
+                us_held = tracker.list_positions(market_filter="us")
+                pos["sector_concentration"] = summarize_sector_concentration(
+                    code,
+                    us_held,
+                    sector_hint=sector_hint,
+                    max_sector_positions=int(getattr(self.config, "max_sector_positions", 2) or 2),
+                )
+                if pos.get("has_position"):
+                    try:
+                        from src.services.intraday_sentinel_service import get_intraday_sentinel
+
+                        w_info = get_intraday_sentinel().get_watch_for_symbol(code)
+                        if w_info.get("hard_stop"):
+                            pos["trailing_stop"] = w_info["hard_stop"]
+                    except Exception:
+                        pass
+            pos["max_risk_per_trade_usd"] = float(getattr(self.config, "max_risk_per_trade_usd", 0.0) or 0.0)
+            pos["account_capital_usd"] = float(getattr(self.config, "account_capital_usd", 0.0) or 0.0)
+            return pos
         except Exception as exc:
             logger.debug("[%s] 读取持仓状态失败，按空仓处理: %s", code, exc)
-            return {"symbol": code, "has_position": False, "status": "flat", "quantity": 0.0, "avg_cost": None}
+            return base_flat
 
     @staticmethod
     def _apply_us_extended_to_quote(

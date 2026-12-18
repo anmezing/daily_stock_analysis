@@ -477,36 +477,57 @@ def fetch_us_extended_snapshot(
         cached = _EXTENDED_CACHE.get(yf_symbol)
         if cached and (now_ts - cached[0]) < max(5, ttl_seconds):
             return dict(cached[1])
-    if now_ts < _YF_COOLDOWN_UNTIL:
-        return dict(cached[1]) if cached else {"status": "rate_limited", "symbol": yf_symbol}
 
+    now_et = datetime.now(_NY_TZ)
     result: Dict[str, Any] = {"status": "unavailable", "symbol": yf_symbol}
-    try:
-        import yfinance as yf
+    ticker_obj: Any = None
 
-        ticker = yf.Ticker(yf_symbol)
-        df_5m = ticker.history(
-            period="10d",
-            interval="5m",
-            prepost=True,
-            auto_adjust=False,
-        )
-        now_et = datetime.now(_NY_TZ)
-        parsed = analyze_us_intraday_bars(df_5m, prev_regular_close=prev_close, now_et=now_et)
-        if parsed.get("status") == "ok":
-            result = parsed
-            result["symbol"] = yf_symbol
-        else:
-            # Only hit ticker.info (/quoteSummary) outside regular hours to avoid extra 429 risk
-            now_mod = now_et.hour * 60 + now_et.minute
-            if not (now_et.weekday() < 5 and _REG_OPEN_MIN <= now_mod < _REG_CLOSE_MIN):
-                result = _fallback_extended_from_info(ticker, yf_symbol, prev_close)
-    except Exception as exc:
-        if _is_yf_rate_limited_error(exc):
-            _YF_COOLDOWN_UNTIL = time.time() + 180.0
-            logger.warning("[USIntraday] Yahoo Finance 触发限流 (429)，自动冷却 180s 后恢复")
-        else:
-            logger.debug("[USIntraday] 5m extended fetch failed for %s: %s", yf_symbol, exc)
+    if now_ts >= _YF_COOLDOWN_UNTIL:
+        try:
+            import yfinance as yf
+
+            ticker_obj = yf.Ticker(yf_symbol)
+            df_5m = ticker_obj.history(
+                period="10d",
+                interval="5m",
+                prepost=True,
+                auto_adjust=False,
+            )
+            parsed = analyze_us_intraday_bars(df_5m, prev_regular_close=prev_close, now_et=now_et)
+            if parsed.get("status") == "ok":
+                result = parsed
+                result["symbol"] = yf_symbol
+                result["source"] = "yfinance"
+        except Exception as exc:
+            if _is_yf_rate_limited_error(exc):
+                _YF_COOLDOWN_UNTIL = time.time() + 180.0
+                logger.warning("[USIntraday] Yahoo Finance 触发限流 (429)，自动冷却 180s 并尝试备用分时源")
+            else:
+                logger.debug("[USIntraday] 5m extended fetch failed for %s: %s", yf_symbol, exc)
+
+    # Dual-source hot-standby: try Alpaca free IEX 5m bars whenever yfinance failed or is cooling down
+    if result.get("status") != "ok":
+        try:
+            from src.core.us_market_intelligence import fetch_alpaca_5m_bars
+
+            alpaca_df = fetch_alpaca_5m_bars(stock_code)
+            if alpaca_df is not None and not alpaca_df.empty:
+                alpaca_parsed = analyze_us_intraday_bars(alpaca_df, prev_regular_close=prev_close, now_et=now_et)
+                if alpaca_parsed.get("status") == "ok":
+                    result = alpaca_parsed
+                    result["symbol"] = yf_symbol
+                    result["source"] = "alpaca_iex"
+        except Exception as exc:
+            logger.debug("[USIntraday] Alpaca fallback skipped for %s: %s", yf_symbol, exc)
+
+    if result.get("status") != "ok" and ticker_obj is not None and now_ts >= _YF_COOLDOWN_UNTIL:
+        # Only hit ticker.info (/quoteSummary) outside regular hours to avoid extra 429 risk
+        now_mod = now_et.hour * 60 + now_et.minute
+        if not (now_et.weekday() < 5 and _REG_OPEN_MIN <= now_mod < _REG_CLOSE_MIN):
+            result = _fallback_extended_from_info(ticker_obj, yf_symbol, prev_close)
+
+    if result.get("status") != "ok" and now_ts < _YF_COOLDOWN_UNTIL and cached:
+        return dict(cached[1])
 
     with _EXTENDED_CACHE_LOCK:
         _EXTENDED_CACHE[yf_symbol] = (now_ts, dict(result))
@@ -726,7 +747,7 @@ def fetch_us_macro_and_index_context(
             logger.debug("[USIntraday] Macro snapshot fetch failed: %s", exc)
 
     indices_ext: Dict[str, Dict[str, Any]] = {}
-    for idx_symbol in ("SPY", "QQQ"):
+    for idx_symbol in ("SPY", "QQQ", "SMH"):
         snap = fetch_us_extended_snapshot(idx_symbol, ttl_seconds=90)
         if snap.get("status") == "ok":
             change_pct = (
@@ -750,6 +771,19 @@ def fetch_us_macro_and_index_context(
     qqq_chg = _safe_float((indices_ext.get("QQQ") or {}).get("change_pct"))
     spy_chg = _safe_float((indices_ext.get("SPY") or {}).get("change_pct"))
 
+    fear_greed: Dict[str, Any] = {}
+    macro_calendar: Dict[str, Any] = {}
+    try:
+        from src.core.us_market_intelligence import (
+            fetch_us_fear_greed_index,
+            fetch_us_macro_calendar_alert,
+        )
+
+        fear_greed = fetch_us_fear_greed_index(vix_value=vix_val, qqq_change_pct=qqq_chg)
+        macro_calendar = fetch_us_macro_calendar_alert()
+    except Exception as exc:
+        logger.debug("[USIntraday] Fear/Greed or Macro Calendar skipped: %s", exc)
+
     # Market-wide intraday crash guard flag for sentinel anti-knife protection
     broad_selloff = bool(
         (qqq_chg is not None and qqq_chg <= -1.8)
@@ -758,9 +792,11 @@ def fetch_us_macro_and_index_context(
     )
 
     payload = {
-        "status": "ok" if (macro_raw or indices_ext) else "unavailable",
+        "status": "ok" if (macro_raw or indices_ext or fear_greed or macro_calendar) else "unavailable",
         "macro": macro_raw if isinstance(macro_raw, dict) else {},
         "indices": indices_ext,
+        "fear_greed": fear_greed,
+        "macro_calendar": macro_calendar,
         "broad_market_selloff": broad_selloff,
     }
     with _MACRO_CACHE_LOCK:

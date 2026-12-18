@@ -34,7 +34,11 @@ from data_provider.base import canonical_stock_code
 from src.config import Config, get_config
 from src.core.config_manager import ConfigManager
 from src.core.trading_calendar import get_market_for_stock
-from src.notification_sender.telegram_sender import TelegramSender, escape_telegram_markdown_v1
+from src.notification_sender.telegram_sender import (
+    TelegramSender,
+    escape_telegram_markdown_v1,
+    sanitize_telegram_code_span,
+)
 from src.services.intraday_sentinel_service import IntradaySentinelService, get_intraday_sentinel
 from src.services.position_tracker_service import PositionTrackerService, get_position_tracker
 
@@ -289,6 +293,8 @@ class TelegramBotPoller:
         action = parts[1]
         if action == "list":
             return self._render_positions_summary()
+        if action == "weekly":
+            return self._render_weekly_review(), None
 
         sym = canonical_stock_code(parts[2]) if len(parts) >= 3 else ""
         price = self._parse_positive_float(parts[3]) if len(parts) >= 4 else None
@@ -356,14 +362,27 @@ class TelegramBotPoller:
             return self._help_message(), [
                 [
                     {"text": "📊 查看持仓 & 防守线", "callback_data": "pos:list"},
+                    {"text": "📈 本周复盘周报", "callback_data": "pos:weekly"},
                 ]
             ]
 
-        # 3. Positions & Intraday Watch Status
+        # 3. Positions, Intraday Watch Status & Weekly Review
         if text.lower() in ("/pos", "/positions", "持仓", "我的持仓", "仓位"):
             return self._render_positions_summary()
         if text.lower() in ("/watch", "/watch_status", "盯盘", "盯盘状态"):
             return self._render_watch_summary(), None
+        if text.lower() in ("/weekly", "周报", "复盘周报", "本周复盘"):
+            return self._render_weekly_review(), None
+
+        # 3b. Risk Budget & Account Capital Settings: "风控 200" / "/risk 200" / "资金 20000"
+        if text.lower() in ("/risk", "风控", "仓位风控"):
+            return self._render_or_update_risk_settings(), None
+        m_risk = re.match(r"^(?:/risk|风控)\s+(\d+(?:\.\d+)?)\s*$", text, flags=re.IGNORECASE)
+        if m_risk:
+            return self._render_or_update_risk_settings(new_risk_usd=float(m_risk.group(1))), None
+        m_cap = re.match(r"^(?:/capital|资金|总资金)\s+(\d+(?:\.\d+)?)\s*$", text, flags=re.IGNORECASE)
+        if m_cap:
+            return self._render_or_update_risk_settings(new_capital_usd=float(m_cap.group(1))), None
 
         # 4. Buy command: "买 NVDA 140.6 [50]" or "/buy NVDA 140.6 [50]"
         m_buy = re.match(
@@ -419,7 +438,7 @@ class TelegramBotPoller:
         if m_ana:
             sym = canonical_stock_code(m_ana.group(1))
             if not sym or get_market_for_stock(sym) is None:
-                return f"❌ 无法识别股票代码：`{escape_telegram_markdown_v1(m_ana.group(1))}`（支持如 NVDA、BRK.B、00700、600519）", None
+                return f"❌ 无法识别股票代码：`{sanitize_telegram_code_span(m_ana.group(1))}`（支持如 NVDA、BRK.B、00700、600519）", None
             self._trigger_async_analysis(sym)
             return f"🔍 已启动 *{sym}* 实时多维分析（含最新盘前/盘中分时、期权墙与新闻催化），稍后推送结果…", None
 
@@ -437,7 +456,7 @@ class TelegramBotPoller:
         quick_button: bool = False,
     ) -> Tuple[str, Optional[List[List[Dict[str, str]]]]]:
         if not sym or get_market_for_stock(sym) is None or ":" in sym:
-            return f"❌ 无法识别股票代码：`{escape_telegram_markdown_v1(sym)}`", None
+            return f"❌ 无法识别股票代码：`{sanitize_telegram_code_span(sym)}`", None
         try:
             updated = self.tracker.record_buy(sym, price=price, quantity=quantity)
             watch = self.sentinel.on_position_changed(sym, updated)
@@ -480,7 +499,7 @@ class TelegramBotPoller:
         try:
             updated = self.tracker.record_sell(sym, price=price, quantity=quantity, sell_ratio=sell_ratio)
             if not updated.get("ok"):
-                return f"ℹ️ {updated.get('message') or f'当前未持有 {sym}'}", None
+                return f"ℹ️ {escape_telegram_markdown_v1(updated.get('message') or f'当前未持有 {sym}')}", None
             watch = self.sentinel.on_position_changed(sym, updated)
             pnl_pct = updated.get("realized_pnl_pct")
             pnl_txt = f"（本笔盈亏 *{pnl_pct:+.2f}%*）" if pnl_pct is not None else ""
@@ -511,7 +530,7 @@ class TelegramBotPoller:
         try:
             updated = self.tracker.clear_position(sym, price=price)
             if not updated.get("ok"):
-                return f"ℹ️ {updated.get('message') or f'{sym} 当前已是空仓'}", None
+                return f"ℹ️ {escape_telegram_markdown_v1(updated.get('message') or f'{sym} 当前已是空仓')}", None
             self.sentinel.on_position_changed(sym, updated)
             pnl_pct = updated.get("realized_pnl_pct")
             pnl_txt = f"（实现盈亏 *{pnl_pct:+.2f}%*）" if pnl_pct is not None else ""
@@ -662,6 +681,57 @@ class TelegramBotPoller:
         except Exception as exc:
             return f"❌ 更新配置文件 `STOCK_LIST` 失败：{escape_telegram_markdown_v1(exc)}"
 
+    def _render_weekly_review(self) -> str:
+        from src.services.weekly_review_service import WeeklyReviewService
+
+        svc = WeeklyReviewService(position_tracker=self.tracker, sentinel=self.sentinel)
+        return svc.build_weekly_report()
+
+    def _render_or_update_risk_settings(
+        self,
+        *,
+        new_risk_usd: Optional[float] = None,
+        new_capital_usd: Optional[float] = None,
+    ) -> str:
+        cfg = get_config()
+        if hasattr(cfg, "refresh_runtime_settings") and type(cfg).__name__ == "Config":
+            cfg.refresh_runtime_settings()
+        updates: List[Tuple[str, str]] = []
+        r_val: Optional[float] = None
+        c_val: Optional[float] = None
+        if new_risk_usd is not None:
+            r_val = max(0.0, round(float(new_risk_usd), 2))
+            updates.append(("MAX_RISK_PER_TRADE_USD", f"{r_val:g}"))
+        if new_capital_usd is not None:
+            c_val = max(0.0, round(float(new_capital_usd), 2))
+            updates.append(("ACCOUNT_CAPITAL_USD", f"{c_val:g}"))
+
+        if updates:
+            try:
+                self.config_manager.apply_updates(updates, set(), "******")
+            except Exception as exc:
+                return f"❌ 保存风控参数失败：{escape_telegram_markdown_v1(exc)}"
+            if r_val is not None:
+                os.environ["MAX_RISK_PER_TRADE_USD"] = f"{r_val:g}"
+                cfg.max_risk_per_trade_usd = r_val
+            if c_val is not None:
+                os.environ["ACCOUNT_CAPITAL_USD"] = f"{c_val:g}"
+                cfg.account_capital_usd = c_val
+
+        risk_now = float(getattr(cfg, "max_risk_per_trade_usd", 0.0) or 0.0)
+        cap_now = float(getattr(cfg, "account_capital_usd", 0.0) or 0.0)
+        sec_max = int(getattr(cfg, "max_sector_positions", 2) or 2)
+        prefix = "✅ *仓位风控参数已更新*\n" if updates else "🛡️ *当前仓位与定仓风控参数*\n"
+        return (
+            f"{prefix}"
+            f"• 单笔最大止损亏损额：`{f'${risk_now:g}' if risk_now > 0 else '未设（默认按每$100风险提示）'}`\n"
+            f"• 账户参考总资金：`{f'${cap_now:,.0f}' if cap_now > 0 else '未设'}`\n"
+            f"• 同板块集中度预警阈值：`≥ {sec_max} 只`\n\n"
+            "💡 修改指令：\n"
+            "• `风控 200`（设置每笔交易最多亏 $200，盘中推买点时自动反推最多买几股）\n"
+            "• `资金 20000`（可选，限制单只股票最高不超过总资金 25%）"
+        )
+
     def _trigger_async_analysis(self, sym: str) -> None:
         if self._analyze_runner is not None:
             threading.Thread(target=self._analyze_runner, args=(sym,), daemon=True).start()
@@ -715,7 +785,10 @@ class TelegramBotPoller:
             "• `盯盘`（或 `/watch`）：查看今日所有自选股盘中触发价\n\n"
             "4️⃣ *管理自选股与即时诊股*（无需手动改服务器 `.env`）：\n"
             "• `自选` / `加自选 AMD` / `删自选 INTC`\n"
-            "• `分析 NVDA`：立即跑一次深度盘前/盘中分析"
+            "• `分析 NVDA`：立即跑一次深度盘前/盘中分析\n\n"
+            "5️⃣ *止损定仓风控 & 每周复盘*：\n"
+            "• `风控 200` / `资金 20000`：按止损幅度自动计算每笔最多买多少股\n"
+            "• `周报`（或 `/weekly`）：查看持仓敞口、近7日操作与 AI 回测胜率"
         )
 
     @staticmethod

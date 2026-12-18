@@ -351,6 +351,9 @@ def build_trade_plan(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         elif pnl_pct < 0:
             # Cap single-position downside from cost at ~8% unless structural stop is tighter
             effective_stop = max(stop, avg_cost * 0.92)
+        saved_trail = _to_float(position_ctx.get("trailing_stop"))
+        if saved_trail and saved_trail > effective_stop and saved_trail < close * 0.995:
+            effective_stop = saved_trail
         if effective_stop >= close:
             effective_stop = close - 0.5 * atr
         effective_stop = max(0.01, min(effective_stop, max(0.01, close * 0.995)))

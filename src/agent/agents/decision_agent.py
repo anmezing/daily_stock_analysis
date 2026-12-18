@@ -183,6 +183,8 @@ new decision_type values.
             ("20-Day Money Flow", "money_flow"),
             ("Options Positioning (Call/Put Walls)", "options_positioning"),
             ("US Macro & Index Snapshot", "us_macro_context"),
+            ("Wall Street Institutional Signals (Earnings/Ratings/Insiders)", "institutional_signals"),
+            ("Retail Social Sentiment & Euphoria Contrarian Signal", "social_sentiment"),
         ):
             val = ctx.get_data(key)
             if val:

@@ -578,7 +578,8 @@ class AgentOrchestrator:
                              "intel_dimensions", "market_context", "fundamental_context",
                              "trade_plan_reference", "market_themes", "relative_strength",
                              "market_regime", "position_context", "extended_session",
-                             "options_positioning", "us_macro_context", "money_flow"):
+                             "options_positioning", "us_macro_context", "money_flow",
+                             "institutional_signals", "social_sentiment"):
                 if context.get(data_key):
                     ctx.set_data(data_key, context[data_key])
 

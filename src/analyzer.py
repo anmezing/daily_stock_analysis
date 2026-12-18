@@ -2834,11 +2834,20 @@ class GeminiAnalyzer:
         return "\n".join(lines)
 
     def _build_position_context_block(self, context: Dict[str, Any]) -> str:
-        """Render user's live portfolio position & cost basis when present."""
+        """Render user's live portfolio position, sector concentration, & risk sizing."""
         pos = context.get("position_context")
         if not isinstance(pos, dict) or not pos.get("status"):
             return ""
         currency = str(pos.get("currency") or "USD")
+        sec = pos.get("sector_concentration") if isinstance(pos.get("sector_concentration"), dict) else {}
+        sec_warn = f"\n- 板块集中度风控：**{sec['warning']}**" if sec.get("is_crowded") and sec.get("warning") else ""
+        risk_usd = float(pos.get("max_risk_per_trade_usd") or 0.0)
+        cap_usd = float(pos.get("account_capital_usd") or 0.0)
+        risk_note = ""
+        if risk_usd > 0 or cap_usd > 0:
+            eff_risk = risk_usd if risk_usd > 0 else round(cap_usd * 0.015, 2)
+            risk_note = f"\n- 仓位纪律：用户单笔最大可承受止损风险为 **{eff_risk:g} USD**，若给出买入建议请按 `单笔风险 ÷ (买入价 - 止损价)` 控制股数。"
+
         if pos.get("has_position") and pos.get("avg_cost"):
             qty = pos.get("quantity")
             avg_cost = float(pos["avg_cost"])
@@ -2846,13 +2855,15 @@ class GeminiAnalyzer:
             pnl_str = f"{float(pnl_pct):+.2f}%" if pnl_pct is not None else "N/A"
             return (
                 "## 用户当前真实持仓（决策必须以此为准）\n"
-                f"- 持仓状态：**已持仓** | 数量：{qty} 股 | 成本均价：**{avg_cost:.2f} {currency}** | 当前浮盈亏：**{pnl_str}**\n"
-                "- 决策要求：请直接站在该持仓成本上给出唯一行动指引（继续持有并上移保护损 / 趁强势加仓 / 分批止盈减仓 / 跌破防守位止损），"
+                f"- 持仓状态：**已持仓** | 数量：{qty} 股 | 成本均价：**{avg_cost:.2f} {currency}** | 当前浮盈亏：**{pnl_str}**"
+                f"{sec_warn}\n"
+                "- 决策要求：请直接站在该持仓成本上给出唯一行动指引（继续持有并上移阶梯移动止盈 / 趁强势加仓 / 分批止盈减仓 / 跌破防守位止损），"
                 "并在 `battle_plan.intraday_watch.hard_stop` 与 `take_profit_1` 中填好盘中自动盯盘触发价。"
             )
         return (
             "## 用户当前真实持仓（决策必须以此为准）\n"
-            "- 持仓状态：**空仓待买**\n"
+            f"- 持仓状态：**空仓待买**"
+            f"{sec_warn}{risk_note}\n"
             "- 决策要求：重点评估今日是否存在高胜率高赔率（盈亏比≥1.8）的开仓机会；"
             "明确选择“右侧突破跟进”“回踩支撑低吸”或“全天观望不追”，并在 `battle_plan.intraday_watch` 中给出盘中自动盯盘触发价。"
         )
@@ -2863,10 +2874,12 @@ class GeminiAnalyzer:
         flow = context.get("money_flow") if isinstance(context.get("money_flow"), dict) else {}
         opt = context.get("options_positioning") if isinstance(context.get("options_positioning"), dict) else {}
         us_macro = context.get("us_macro_context") if isinstance(context.get("us_macro_context"), dict) else {}
+        inst = context.get("institutional_signals") if isinstance(context.get("institutional_signals"), dict) else {}
+        soc = context.get("social_sentiment") if isinstance(context.get("social_sentiment"), dict) else {}
 
         sections: List[str] = []
 
-        # 1. US Macro & Index Pre-market / Intraday Environment
+        # 1. US Macro, Semiconductor ETF (SMH), Fear & Greed, and Macro Bomb Calendar
         if us_macro.get("status") == "ok":
             m_lines: List[str] = []
             macro_items = us_macro.get("macro") if isinstance(us_macro.get("macro"), dict) else {}
@@ -2879,7 +2892,7 @@ class GeminiAnalyzer:
                     chg_txt = f"（{float(chg):+.2f}%）" if isinstance(chg, (int, float)) else ""
                     m_lines.append(f"{label} {val}{unit}{chg_txt}")
             idx_items = us_macro.get("indices") if isinstance(us_macro.get("indices"), dict) else {}
-            for sym in ("SPY", "QQQ"):
+            for sym, disp in (("SPY", "SPY"), ("QQQ", "QQQ"), ("SMH", "SMH半导体ETF")):
                 info = idx_items.get(sym) if isinstance(idx_items.get(sym), dict) else {}
                 if info.get("price") is not None:
                     tag = "盘前" if info.get("is_premarket") else "盘中/最新"
@@ -2890,10 +2903,20 @@ class GeminiAnalyzer:
                         vwap_txt = "（站上VWAP）"
                     elif info.get("above_vwap") is False:
                         vwap_txt = "（位于VWAP下方）"
-                    m_lines.append(f"{sym}[{tag}] {float(info['price']):.2f}{chg_txt}{vwap_txt}")
-            if m_lines:
+                    m_lines.append(f"{disp}[{tag}] {float(info['price']):.2f}{chg_txt}{vwap_txt}")
+            fg = us_macro.get("fear_greed") if isinstance(us_macro.get("fear_greed"), dict) else {}
+            if fg.get("status") == "ok" and fg.get("score") is not None:
+                m_lines.append(f"市场恐慌贪婪指数 {fg['score']}/100（{fg.get('label', '')}）")
+            m_cal = us_macro.get("macro_calendar") if isinstance(us_macro.get("macro_calendar"), dict) else {}
+            cal_line = ""
+            if m_cal.get("is_high_risk_day") and m_cal.get("warning_banner"):
+                cal_line = f"\n- **【宏观事件排雷】{m_cal['warning_banner']}**"
+            elif m_cal.get("yield_spread_10y2y") is not None:
+                cal_line = f"\n- 美债 10Y-2Y 期限利差：{m_cal['yield_spread_10y2y']:+.2f}%"
+            if m_lines or cal_line:
                 selloff_note = "；当前大盘处于单边承压状态，严控逆势抄底" if us_macro.get("broad_market_selloff") else ""
-                sections.append("## 美股宏观与大盘即时水位\n- " + " | ".join(m_lines) + selloff_note)
+                header_body = ("- " + " | ".join(m_lines) + selloff_note) if m_lines else ""
+                sections.append("## 美股宏观与大盘即时水位\n" + (header_body + cal_line).lstrip("\n"))
 
         # 2. Pre-market / Intraday 5m Session Block
         if ext.get("status") == "ok" and (ext.get("has_premarket") or ext.get("has_regular")):
@@ -2966,6 +2989,42 @@ class GeminiAnalyzer:
             )
         if flow_lines:
             sections.append("## 买盘 vs 卖盘资金流与期权多空墙\n" + "\n".join(flow_lines))
+
+        # 4. Finnhub Institutional Trio & Adanos Retail Sentiment Contrarian Block
+        inst_lines: List[str] = []
+        if inst.get("status") == "ok":
+            earn = inst.get("earnings") if isinstance(inst.get("earnings"), dict) else None
+            if earn:
+                e_parts = [f"财报日期 {earn.get('date')}（{earn.get('hour_label', '')}，距今 {earn.get('days_from_today')} 天）"]
+                if earn.get("eps_estimate") is not None:
+                    e_parts.append(f"预期EPS {earn['eps_estimate']}")
+                if earn.get("eps_actual") is not None:
+                    surp = f"（超预期 {earn['eps_surprise_pct']:+.2f}%）" if earn.get("eps_surprise_pct") is not None else ""
+                    e_parts.append(f"实际EPS **{earn['eps_actual']}**{surp}")
+                if earn.get("verdict"):
+                    e_parts.append(f"结论：**{earn['verdict']}**")
+                inst_lines.append("- 财报预期与披露：" + " | ".join(e_parts))
+            rec = inst.get("analyst_consensus") if isinstance(inst.get("analyst_consensus"), dict) else None
+            if rec:
+                inst_lines.append(
+                    f"- 华尔街投行评级共识（共 {rec['total']} 家）：StrongBuy {rec['strong_buy']} / Buy {rec['buy']} / "
+                    f"Hold {rec['hold']} / Sell {rec['sell'] + rec['strong_sell']}（看多占比 **{rec['bullish_pct']}%**，"
+                    f"近期趋势：**{rec['shift_note']}**）"
+                )
+            ins = inst.get("insider_sentiment") if isinstance(inst.get("insider_sentiment"), dict) else None
+            if ins:
+                inst_lines.append(
+                    f"- 高管内部人买卖（近{ins['months_sampled']}个月 MSPR={ins['avg_mspr']:+.1f}，"
+                    f"净变动 {ins['net_share_change']:+,d} 股）：**{ins['label']}**"
+                )
+        if soc.get("status") == "ok":
+            r_txt = f"Reddit热度 {soc['reddit_buzz']}/100（情绪 {soc.get('reddit_sentiment')}）" if soc.get("reddit_buzz") is not None else ""
+            x_txt = f"X热度 {soc['x_buzz']}/100" if soc.get("x_buzz") is not None else ""
+            detail = "，".join(p for p in (r_txt, x_txt) if p)
+            detail_wrap = f"（{detail}）" if detail else ""
+            inst_lines.append(f"- 散户社交热度反指{detail_wrap}：**{soc.get('contrarian_label')}**")
+        if inst_lines:
+            sections.append("## 华尔街机构信号与散户情绪反指（防追高/验财报真伪）\n" + "\n".join(inst_lines))
 
         return "\n\n".join(sections)
 

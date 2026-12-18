@@ -30,12 +30,16 @@ import uuid
 from datetime import date, datetime
 from pathlib import Path
 from threading import RLock
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from data_provider.base import DataFetcherManager, canonical_stock_code
 from src.config import get_config
 from src.core.trade_plan import build_trade_plan
+from src.core.us_market_intelligence import (
+    calculate_position_sizing,
+    summarize_sector_concentration,
+)
 from src.core.trading_calendar import (
     get_market_for_stock,
     get_market_session,
@@ -80,6 +84,15 @@ def _safe_float(value: Any) -> Optional[float]:
     return num
 
 
+def _is_new_position_epoch(prev_epoch: Any, cur_epoch: Any) -> bool:
+    """Return True if all previously tracked holding lots were closed and re-opened."""
+    prev_s = str(prev_epoch or "").strip()
+    cur_s = str(cur_epoch or "").strip()
+    if not prev_s or not cur_s:
+        return False
+    return set(prev_s.split("|")).isdisjoint(set(cur_s.split("|")))
+
+
 def _is_us_regular_open_now(now_et: Optional[datetime] = None) -> bool:
     """Check regular NYSE trading hours including early-close half-days."""
     current = now_et or datetime.now(_NY_TZ)
@@ -108,6 +121,21 @@ def _is_us_regular_open_now(now_et: Optional[datetime] = None) -> bool:
     except Exception:
         mod = current.hour * 60 + current.minute
         return (9 * 60 + 30) <= mod < (16 * 60)
+
+
+def _is_us_afterhours_window_now(now_et: Optional[datetime] = None) -> bool:
+    """Check 16:05–17:30 ET earnings release flash window on open NYSE trading days."""
+    current = now_et or datetime.now(_NY_TZ)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=_NY_TZ)
+    else:
+        current = current.astimezone(_NY_TZ)
+
+    today = current.date()
+    if today.weekday() >= 5 or not is_market_open("us", today):
+        return False
+    mod = current.hour * 60 + current.minute
+    return (16 * 60 + 5) <= mod <= (17 * 60 + 30)
 
 
 class IntradaySentinelService:
@@ -162,12 +190,18 @@ class IntradaySentinelService:
             "alerts_sent": {},
             "anomaly_cooldowns": {},
             "seen_news_keys": [],
+            "position_trails": {},
         }
         try:
             if not self._state_path.exists():
                 return default_state
             raw = json.loads(self._state_path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict) or raw.get("trading_date") != target_day:
+            if not isinstance(raw, dict):
+                return default_state
+            if raw.get("trading_date") != target_day:
+                # Carry multi-day trailing stop high-water marks across trading sessions!
+                if isinstance(raw.get("position_trails"), dict):
+                    default_state["position_trails"] = dict(raw["position_trails"])
                 return default_state
             for key, fallback in default_state.items():
                 if not isinstance(raw.get(key), type(fallback)):
@@ -247,12 +281,35 @@ class IntradaySentinelService:
                     entry["pullback_invalidated"] = True
             if pos_now.get("has_position"):
                 entry["playbook_mode"] = "position_guard"
-                if isinstance(prev_watch, dict):
-                    prev_stop = _safe_float(prev_watch.get("hard_stop"))
-                    new_stop = _safe_float(entry.get("hard_stop"))
-                    if prev_stop and (cur_price is None or cur_price <= 0 or prev_stop < cur_price):
-                        if new_stop is None or prev_stop > new_stop:
-                            entry["hard_stop"] = prev_stop
+                pos_cost = _safe_float(pos_now.get("avg_cost"))
+                pos_epoch = pos_now.get("position_epoch")
+                trail_entry = (state.get("position_trails") or {}).get(sym)
+                epoch_reset = False
+                trail_stop: Optional[float] = None
+                if isinstance(trail_entry, dict):
+                    if _is_new_position_epoch(trail_entry.get("position_epoch"), pos_epoch):
+                        epoch_reset = True
+                        state["position_trails"].pop(sym, None)
+                    else:
+                        t_cost = _safe_float(trail_entry.get("avg_cost"))
+                        if pos_cost and t_cost and abs(t_cost - pos_cost) / pos_cost <= 0.05:
+                            trail_stop = _safe_float(trail_entry.get("trailing_stop"))
+                prev_stop = (
+                    _safe_float((prev_watch or {}).get("hard_stop"))
+                    if (isinstance(prev_watch, dict) and not epoch_reset)
+                    else None
+                )
+                best_saved = max(prev_stop or 0.0, trail_stop or 0.0)
+                new_stop = _safe_float(entry.get("hard_stop"))
+                if best_saved > 0:
+                    # Profit-locked stops (>= avg_cost) remain armed even across pre-market gap-downs;
+                    # sub-cost stops only preserve if below current spot
+                    is_locked_profit = bool(pos_cost and best_saved >= pos_cost)
+                    if is_locked_profit or cur_price is None or cur_price <= 0 or best_saved < cur_price:
+                        if new_stop is None or best_saved > new_stop:
+                            entry["hard_stop"] = best_saved
+            elif pos_now.get("status") == "flat":
+                state["position_trails"].pop(sym, None)
             state["watches"][sym] = entry
             self._save_state(state)
             logger.info(
@@ -285,8 +342,6 @@ class IntradaySentinelService:
             avg_cost = _safe_float(position.get("avg_cost"))
 
             if has_pos and avg_cost and avg_cost > 0:
-                # Transition FLAT/LONG -> LONG with updated cost basis:
-                # Re-anchor hard_stop and take_profit_1 around actual fill/avg_cost
                 atr_est = avg_cost * 0.025
                 old_stop = _safe_float(watch.get("hard_stop"))
                 new_stop = round(avg_cost - 1.5 * atr_est, 2)
@@ -297,18 +352,82 @@ class IntradaySentinelService:
                 if old_tp1 and old_tp1 > avg_cost * 1.015:
                     new_tp1 = old_tp1
 
+                raw_filled_p = _safe_float(position.get("filled_price"))
+                filled_p = raw_filled_p or avg_cost
+                total_qty = _safe_float(position.get("quantity"))
+                filled_qty = _safe_float(position.get("filled_quantity"))
+                pos_epoch = position.get("position_epoch")
+                prev_trail = state["position_trails"].get(sym) if isinstance(state["position_trails"].get(sym), dict) else {}
+                prev_cost = _safe_float(prev_trail.get("avg_cost"))
+                prev_trail_stop = _safe_float(prev_trail.get("trailing_stop"))
+                prev_tier = int(prev_trail.get("tier") or 0)
+                is_fresh_entry = _is_new_position_epoch(prev_trail.get("position_epoch"), pos_epoch) or bool(
+                    str(position.get("action") or "").lower() == "buy"
+                    and total_qty
+                    and filled_qty
+                    and abs(total_qty - filled_qty) <= 1e-4
+                )
+
+                keep_tier = 0
+                if (not is_fresh_entry) and prev_cost and abs(prev_cost - avg_cost) / avg_cost <= 0.05:
+                    # Partial trim (e.g. "🟠 减半仓") or minor add: preserve locked trailing stop!
+                    prev_high = _safe_float(prev_trail.get("highest_price")) or avg_cost
+                    best_prev_stop = max(old_stop or 0.0, prev_trail_stop or 0.0)
+                    inherited_trail = False
+                    if best_prev_stop > new_stop:
+                        if raw_filled_p is None or raw_filled_p > best_prev_stop:
+                            new_stop = best_prev_stop
+                            keep_tier = prev_tier
+                            inherited_trail = True
+                        elif raw_filled_p > avg_cost * 1.02:
+                            new_stop = round(max(avg_cost * 1.003, raw_filled_p * 0.985), 2)
+                            keep_tier = max(1, prev_tier - 1)
+                            inherited_trail = True
+                    elif raw_filled_p is None and prev_high > avg_cost:
+                        inherited_trail = True
+                    highest_now = (
+                        round(max(prev_high, avg_cost, filled_p), 2)
+                        if inherited_trail
+                        else round(max(avg_cost, filled_p), 2)
+                    )
+                else:
+                    # Brand-new entry or >5% cost-basis shift: reset high-water mark
+                    highest_now = round(max(avg_cost, filled_p), 2)
+
                 watch["playbook_mode"] = "position_guard"
                 watch["hard_stop"] = new_stop
                 watch["take_profit_1"] = new_tp1
                 watch["updated_at"] = datetime.now(_NY_TZ).isoformat()
+                trail_record: Dict[str, Any] = {
+                    "avg_cost": round(avg_cost, 4),
+                    "highest_price": highest_now,
+                    "trailing_stop": new_stop,
+                    "tier": keep_tier,
+                }
+                effective_epoch = pos_epoch or (None if is_fresh_entry else prev_trail.get("position_epoch"))
+                if effective_epoch:
+                    trail_record["position_epoch"] = effective_epoch
+                state["position_trails"][sym] = trail_record
                 # Clear exit alert dedup slots for the newly updated position
-                for suffix in ("hard_stop", "take_profit_1", "breakeven_guard"):
+                for suffix in (
+                    "hard_stop",
+                    "trailing_profit_exit",
+                    "take_profit_1",
+                    "breakeven_guard",
+                    "trail_tier2",
+                    "trail_tier3_ts",
+                ):
                     state["alerts_sent"].pop(f"{sym}:{suffix}", None)
             else:
-                # Position cleared -> reset back to entry watch
+                # Position cleared -> reset back to entry watch & purge trailing state
+                state["position_trails"].pop(sym, None)
+                prev_name = watch.get("name")
                 refreshed = self._bootstrap_watch_entry(sym, position=position)
+                watch.clear()
                 watch.update(refreshed)
-                for suffix in ("breakout_buy", "pullback_buy", "knife_intercept"):
+                if prev_name and str(prev_name).strip():
+                    watch["name"] = str(prev_name).strip()
+                for suffix in ("breakout_buy", "pullback_buy", "knife_intercept", "trail_tier3_ts"):
                     state["alerts_sent"].pop(f"{sym}:{suffix}", None)
 
             state["watches"][sym] = watch
@@ -319,7 +438,29 @@ class IntradaySentinelService:
         sym = canonical_stock_code(symbol)
         with _SENTINEL_LOCK:
             state = self._load_state(trading_day=trading_day)
-            return dict(state["watches"].get(sym) or {})
+            watch = dict(state["watches"].get(sym) or {})
+            trail = (state.get("position_trails") or {}).get(sym)
+            if isinstance(trail, dict):
+                pos = self.tracker.get_position(sym)
+                if not pos.get("has_position") and pos.get("status") == "flat":
+                    state["position_trails"].pop(sym, None)
+                    self._save_state(state)
+                elif pos.get("has_position") and trail.get("trailing_stop"):
+                    pos_cost = _safe_float(pos.get("avg_cost"))
+                    t_cost = _safe_float(trail.get("avg_cost"))
+                    t_stop = _safe_float(trail.get("trailing_stop"))
+                    if (
+                        not _is_new_position_epoch(trail.get("position_epoch"), pos.get("position_epoch"))
+                        and pos_cost
+                        and t_cost
+                        and abs(t_cost - pos_cost) / pos_cost <= 0.05
+                    ):
+                        cur_stop = _safe_float(watch.get("hard_stop"))
+                        if t_stop and (cur_stop is None or t_stop > cur_stop):
+                            watch.setdefault("symbol", sym)
+                            watch.setdefault("playbook_mode", "position_guard")
+                            watch["hard_stop"] = t_stop
+            return watch
 
     # ------------------------------------------------------------------
     # Main 5-minute Sentinel Sweep
@@ -338,11 +479,17 @@ class IntradaySentinelService:
         else:
             current_et = current_et.astimezone(_NY_TZ)
 
-        if not force and not _is_us_regular_open_now(current_et):
-            return []
+        is_regular_open = _is_us_regular_open_now(current_et)
+        is_afterhours_window = (not is_regular_open) and _is_us_afterhours_window_now(current_et)
 
         config = get_config()
-        if hasattr(config, "refresh_stock_list") and type(config).__name__ == "Config":
+        afterhours_enabled = bool(getattr(config, "afterhours_earnings_sentinel_enabled", True))
+        if not force and not is_regular_open and not (is_afterhours_window and afterhours_enabled):
+            return []
+
+        if hasattr(config, "refresh_runtime_settings") and type(config).__name__ == "Config":
+            config.refresh_runtime_settings()
+        elif hasattr(config, "refresh_stock_list") and type(config).__name__ == "Config":
             config.refresh_stock_list()
         anomaly_threshold = float(getattr(config, "intraday_anomaly_pct", 3.0) or 3.0)
         trading_day = current_et.date().isoformat()
@@ -354,13 +501,40 @@ class IntradaySentinelService:
             if code and (get_market_for_stock(code) == "us")
         ]
         live_positions = self.tracker.list_positions(market_filter="us")
+        # Purge stale position_trails for any US holding closed outside Telegram (e.g. Web UI)
+        with _SENTINEL_LOCK:
+            state = self._load_state(trading_day=trading_day)
+            stale_trails = [
+                k
+                for k in list((state.get("position_trails") or {}).keys())
+                if k not in live_positions and get_market_for_stock(k) == "us"
+            ]
+            if stale_trails:
+                for k in stale_trails:
+                    state["position_trails"].pop(k, None)
+                    w_old = state["watches"].get(k)
+                    if isinstance(w_old, dict) and w_old.get("playbook_mode") == "position_guard":
+                        w_old["playbook_mode"] = "pullback_or_breakout"
+                self._save_state(state)
+
         symbols = list(dict.fromkeys(watchlist_us + list(live_positions.keys())))
         if not symbols:
             return []
 
+        if is_afterhours_window and not force:
+            return self._check_afterhours_shocks(
+                symbols=symbols,
+                live_positions=live_positions,
+                trading_day=trading_day,
+                now_ts=time.time(),
+            )
+
         macro_ctx = self.fetcher.get_us_macro_and_index_context()
         broad_selloff = bool(macro_ctx.get("broad_market_selloff")) if isinstance(macro_ctx, dict) else False
         qqq_chg = _safe_float(((macro_ctx.get("indices") or {}).get("QQQ") or {}).get("change_pct")) if isinstance(macro_ctx, dict) else None
+        smh_chg = _safe_float(((macro_ctx.get("indices") or {}).get("SMH") or {}).get("change_pct")) if isinstance(macro_ctx, dict) else None
+        macro_cal = (macro_ctx.get("macro_calendar") or {}) if isinstance(macro_ctx, dict) else {}
+        macro_high_risk_banner = str(macro_cal.get("warning_banner") or "") if macro_cal.get("is_high_risk_day") else ""
 
         now_ts = time.time()
         run_news_sweep = (now_ts - self._last_news_sweep_ts) >= 900  # every 15 minutes
@@ -401,9 +575,13 @@ class IntradaySentinelService:
                     watch=watch,
                     snap=snap,
                     pos=pos,
+                    live_positions=live_positions,
+                    config=config,
                     state=state,
                     broad_selloff=broad_selloff,
                     qqq_chg=qqq_chg,
+                    smh_chg=smh_chg,
+                    macro_high_risk_banner=macro_high_risk_banner,
                     anomaly_threshold=anomaly_threshold,
                     check_breaking_news=run_news_sweep,
                     now_ts=now_ts,
@@ -427,15 +605,20 @@ class IntradaySentinelService:
         watch: Dict[str, Any],
         snap: Dict[str, Any],
         pos: Dict[str, Any],
+        live_positions: Optional[Dict[str, Dict[str, Any]]] = None,
+        config: Any = None,
         state: Dict[str, Any],
         broad_selloff: bool,
         qqq_chg: Optional[float],
+        smh_chg: Optional[float] = None,
+        macro_high_risk_banner: str = "",
         anomaly_threshold: float,
         check_breaking_news: bool,
         now_ts: float,
     ) -> List[Dict[str, Any]]:
         events: List[Dict[str, Any]] = []
         alerts_sent: Dict[str, Any] = state["alerts_sent"]
+        trails: Dict[str, Any] = state.setdefault("position_trails", {})
 
         price = float(snap["regular_price"])
         chg_pct = _safe_float(snap.get("regular_change_pct"))
@@ -449,71 +632,193 @@ class IntradaySentinelService:
 
         raw_name = str(watch.get("name") or sym)
         name = escape_telegram_markdown_v1(raw_name)
+        safe_sym = escape_telegram_markdown_v1(sym)
         chg_text = f"{chg_pct:+.2f}%" if chg_pct is not None else "N/A"
         rvol_text = f"{rvol:.2f}x" if rvol is not None else "待确认"
         vwap_text = f"${vwap:.2f}" if vwap is not None else "N/A"
-        qqq_text = f"QQQ {qqq_chg:+.2f}%" if qqq_chg is not None else "大盘平稳"
+        idx_parts = []
+        if qqq_chg is not None:
+            idx_parts.append(f"QQQ {qqq_chg:+.2f}%")
+        if smh_chg is not None:
+            idx_parts.append(f"SMH半导体 {smh_chg:+.2f}%")
+        qqq_text = " / ".join(idx_parts) if idx_parts else "大盘平稳"
 
         has_pos = bool(pos.get("has_position"))
         avg_cost = _safe_float(pos.get("avg_cost"))
 
-        # --- Branch A: Active Holding Protection (LONG) ---
+        # --- Branch A: Active Holding Protection & 3-Tier Dynamic Trailing Stop (LONG) ---
         if has_pos and avg_cost and avg_cost > 0:
             pnl_pct = (price - avg_cost) / avg_cost * 100.0
-            hard_stop = _safe_float(watch.get("hard_stop"))
-            tp1 = _safe_float(watch.get("take_profit_1"))
+            pos_epoch = pos.get("position_epoch")
+            trail = trails.setdefault(
+                sym,
+                {
+                    "avg_cost": round(avg_cost, 4),
+                    "highest_price": round(max(avg_cost, price), 2),
+                    "tier": 0,
+                    **({"position_epoch": pos_epoch} if pos_epoch else {}),
+                },
+            )
+            # Reset high-water mark if position was closed & re-opened (new epoch) or cost shifted > 5%
+            prev_cost = _safe_float(trail.get("avg_cost")) or avg_cost
+            epoch_changed = _is_new_position_epoch(trail.get("position_epoch"), pos_epoch)
+            if epoch_changed or abs(prev_cost - avg_cost) / avg_cost > 0.05:
+                trail = {
+                    "avg_cost": round(avg_cost, 4),
+                    "highest_price": round(max(avg_cost, price), 2),
+                    "tier": 0,
+                    **({"position_epoch": pos_epoch} if pos_epoch else {}),
+                }
+                trails[sym] = trail
+                if epoch_changed:
+                    # Brand-new holding lifecycle (e.g. Web UI close + re-buy): reset stop & TP1 to fresh cost basis
+                    watch["playbook_mode"] = "position_guard"
+                    watch["hard_stop"] = round(avg_cost * (1.0 - 1.5 * 0.025), 2)
+                    watch["take_profit_1"] = round(avg_cost * (1.0 + 3.0 * 0.025), 2)
+                    for suffix in (
+                        "hard_stop",
+                        "trailing_profit_exit",
+                        "take_profit_1",
+                        "breakeven_guard",
+                        "trail_tier2",
+                        "trail_tier3_ts",
+                    ):
+                        alerts_sent.pop(f"{sym}:{suffix}", None)
+            elif pos_epoch:
+                trail["position_epoch"] = pos_epoch
 
-            # A1. Hard Stop Breach (active immediately from 09:30 ET)
+            hard_stop = _safe_float(watch.get("hard_stop"))
+            saved_trail_stop = _safe_float(trail.get("trailing_stop"))
+            if saved_trail_stop and (hard_stop is None or saved_trail_stop > hard_stop):
+                hard_stop = saved_trail_stop
+                watch["hard_stop"] = hard_stop
+
+            tp1 = _safe_float(watch.get("take_profit_1"))
+            if tp1 is not None and tp1 <= avg_cost * 1.015:
+                tp1 = round(avg_cost * (1.0 + 3.0 * 0.025), 2)
+                watch["take_profit_1"] = tp1
+
+            # A1. Stop / Trailing-Profit Floor Breach (active immediately from 09:30 ET)
+            is_profit_locked_stop = bool(hard_stop and hard_stop >= avg_cost * 1.008)
+            stop_dedup_key = f"{sym}:trailing_profit_exit" if is_profit_locked_stop else f"{sym}:hard_stop"
             if (
                 hard_stop
                 and price <= hard_stop
                 and (above_vwap is False or price <= hard_stop * 0.992)
-                and f"{sym}:hard_stop" not in alerts_sent
+                and stop_dedup_key not in alerts_sent
             ):
-                alerts_sent[f"{sym}:hard_stop"] = now_ts
+                alerts_sent[stop_dedup_key] = now_ts
                 vwap_note = (
                     f"位于日内 VWAP（{vwap_text}）下方，同刻量比 {rvol_text}，卖压占优"
                     if above_vwap is False
-                    else f"日内VWAP {vwap_text}，同刻量比 {rvol_text}，直接击穿止损保护缓冲带"
+                    else f"日内VWAP {vwap_text}，同刻量比 {rvol_text}，直接击穿保护缓冲带"
                 )
-                msg = (
-                    f"🔴 *【盘中止损警报】{name} ({sym})*\n"
-                    f"• 现价：*${price:.2f}*（{chg_text}）｜跌破防守止损位 *${hard_stop:.2f}*\n"
-                    f"• 持仓成本：${avg_cost:.2f}（当前浮盈亏 *{pnl_pct:+.2f}%*）\n"
-                    f"• 盘中资金：{vwap_note}\n"
-                    f"• 建议动作：严格执行纪律减仓或止损离场，点击下方按钮同步持仓状态"
-                )
-                events.append(self._build_event(sym, "hard_stop", price, msg, buttons_mode="holding_exit"))
+                if is_profit_locked_stop:
+                    peak_p = _safe_float(trail.get("highest_price")) or price
+                    msg = (
+                        f"🟢 *【移动止盈锁利触发】* {name} ({safe_sym})\n"
+                        f"• 现价：*${price:.2f}*（{chg_text}）｜自高点 ${peak_p:.2f} 回撤触及阶梯止盈线 *${hard_stop:.2f}*\n"
+                        f"• 持仓成本：${avg_cost:.2f}（锁定实盘浮盈 *{pnl_pct:+.2f}%*）\n"
+                        f"• 盘中资金：{vwap_note}\n"
+                        f"• 建议动作：趋势走弱已触发移动锁利保护，建议果断止盈落袋或至少减半仓，绝不把到手利润吐回！"
+                    )
+                    events.append(self._build_event(sym, "trailing_profit_exit", price, msg, buttons_mode="holding_trim"))
+                else:
+                    msg = (
+                        f"🔴 *【盘中止损警报】* {name} ({safe_sym})\n"
+                        f"• 现价：*${price:.2f}*（{chg_text}）｜跌破防守止损位 *${hard_stop:.2f}*\n"
+                        f"• 持仓成本：${avg_cost:.2f}（当前浮盈亏 *{pnl_pct:+.2f}%*）\n"
+                        f"• 盘中资金：{vwap_note}\n"
+                        f"• 建议动作：严格执行纪律减仓或止损离场，点击下方按钮同步持仓状态"
+                    )
+                    events.append(self._build_event(sym, "hard_stop", price, msg, buttons_mode="holding_exit"))
                 return events
 
-            # A2. Take-Profit Target Reached (only when actually profitable vs cost basis)
-            if tp1 and price >= tp1 and pnl_pct >= 1.0 and f"{sym}:take_profit_1" not in alerts_sent:
+            # Update multi-day high-water mark after confirming floor wasn't breached
+            highest_price = max(_safe_float(trail.get("highest_price")) or avg_cost, avg_cost, price)
+            trail["highest_price"] = round(highest_price, 2)
+            peak_pnl_pct = (highest_price - avg_cost) / avg_cost * 100.0
+            cur_tier = int(trail.get("tier") or 0)
+
+            # A2/A3. Tier-3 Trend Runner (>= +14%) takes precedence over fixed TP1 so explosive
+            # surges lock 3.8% peak-drawdown runner stops instead of choking on fixed TP1
+            if peak_pnl_pct >= 14.0:
+                cand_stop = min(
+                    round(max(avg_cost * 1.09, highest_price * 0.962), 2),
+                    round(price * 0.992, 2),
+                )
+                if cand_stop >= round(avg_cost * 1.04, 2) and cand_stop > (hard_stop or 0.0) + max(0.05, avg_cost * 0.012):
+                    watch["hard_stop"] = cand_stop
+                    trail["trailing_stop"] = cand_stop
+                    trail["tier"] = 3
+                    alerts_sent.pop(f"{sym}:hard_stop", None)
+                    alerts_sent.pop(f"{sym}:trailing_profit_exit", None)
+                    if tp1 and price >= tp1:
+                        alerts_sent.setdefault(f"{sym}:take_profit_1", now_ts)
+                    last_t3_alert = float(alerts_sent.get(f"{sym}:trail_tier3_ts") or 0.0)
+                    if (now_ts - last_t3_alert) >= 2700:
+                        alerts_sent[f"{sym}:trail_tier3_ts"] = now_ts
+                        locked_pct = (cand_stop - avg_cost) / avg_cost * 100.0
+                        msg = (
+                            f"🚀 *【三阶主升浪移动止盈上移】* {name} ({safe_sym})\n"
+                            f"• 现价：*${price:.2f}*｜持仓最高冲至 *${highest_price:.2f}*（峰值浮盈 *{peak_pnl_pct:+.2f}%*）\n"
+                            f"• 移动止盈线已自动跟随上移至 *${cand_stop:.2f}*（至少锁定 *{locked_pct:+.2f}%* 实盘利润）\n"
+                            f"• 操作指引：不破 ${cand_stop:.2f} 继续安心拿住吃满主升浪！"
+                        )
+                        events.append(self._build_event(sym, "trailing_stop_up", price, msg, buttons_mode="holding_trim"))
+            elif tp1 and price >= tp1 and pnl_pct >= 1.0 and f"{sym}:take_profit_1" not in alerts_sent:
                 alerts_sent[f"{sym}:take_profit_1"] = now_ts
                 new_floor = min(
-                    round(max(avg_cost * 1.005, price * 0.975), 2),
+                    round(max(avg_cost * 1.005, price * 0.968), 2),
                     round(price * 0.99, 2),
                 )
-                watch["hard_stop"] = max(min(hard_stop or 0.0, round(price * 0.99, 2)), new_floor)
+                updated_stop = max(min(hard_stop or 0.0, round(price * 0.99, 2)), new_floor)
+                if hard_stop is None or updated_stop > hard_stop:
+                    alerts_sent.pop(f"{sym}:hard_stop", None)
+                    alerts_sent.pop(f"{sym}:trailing_profit_exit", None)
+                watch["hard_stop"] = updated_stop
+                trail["trailing_stop"] = watch["hard_stop"]
                 msg = (
-                    f"🟠 *【盘中止盈提醒】{name} ({sym})*\n"
+                    f"🟠 *【盘中止盈提醒】* {name} ({safe_sym})\n"
                     f"• 现价：*${price:.2f}*（{chg_text}）｜已触及目标止盈位 *${tp1:.2f}*\n"
                     f"• 持仓成本：${avg_cost:.2f}（当前浮盈 *{pnl_pct:+.2f}%*）\n"
                     f"• 盘中资金：日内 VWAP {vwap_text}，同刻量比 {rvol_text}\n"
-                    f"• 建议动作：可分批止盈减半锁住利润；剩余仓位防守线已自动上移至 *${watch['hard_stop']:.2f}*"
+                    f"• 建议动作：可分批止盈减半锁住利润；剩余仓位移动止损线已自动上移至 *${watch['hard_stop']:.2f}*"
                 )
                 events.append(self._build_event(sym, "take_profit_1", price, msg, buttons_mode="holding_trim"))
-
-            # A3. Breakeven Trail Upgrade once unrealized profit >= +4.5%
+            elif peak_pnl_pct >= 8.0 and cur_tier < 2 and f"{sym}:trail_tier2" not in alerts_sent:
+                cand_stop = min(
+                    round(max(avg_cost * 1.04, highest_price * 0.965), 2),
+                    round(price * 0.992, 2),
+                )
+                if cand_stop >= round(avg_cost * 1.01, 2) and cand_stop > (hard_stop or 0.0):
+                    alerts_sent[f"{sym}:trail_tier2"] = now_ts
+                    watch["hard_stop"] = cand_stop
+                    trail["trailing_stop"] = cand_stop
+                    trail["tier"] = 2
+                    alerts_sent.pop(f"{sym}:hard_stop", None)
+                    alerts_sent.pop(f"{sym}:trailing_profit_exit", None)
+                    locked_pct = (cand_stop - avg_cost) / avg_cost * 100.0
+                    msg = (
+                        f"🛡️ *【二阶锁利防守上移】* {name} ({safe_sym})\n"
+                        f"• 现价：*${price:.2f}*（较成本 ${avg_cost:.2f} 浮盈 *{pnl_pct:+.2f}%*）\n"
+                        f"• 服务器已将盘中移动止盈线上移至 *${cand_stop:.2f}*（保底锁死 *{locked_pct:+.2f}%* 利润），告别坐过山车！"
+                    )
+                    events.append(self._build_event(sym, "trailing_stop_up", price, msg, buttons_mode="holding_trim"))
             elif (
                 pnl_pct >= 4.5
                 and (hard_stop is None or hard_stop < avg_cost)
                 and f"{sym}:breakeven_guard" not in alerts_sent
             ):
                 alerts_sent[f"{sym}:breakeven_guard"] = now_ts
-                be_stop = round(avg_cost * 1.003, 2)
+                be_stop = min(round(avg_cost * 1.003, 2), round(price * 0.992, 2))
                 watch["hard_stop"] = be_stop
+                trail["trailing_stop"] = be_stop
+                trail["tier"] = max(cur_tier, 1)
+                alerts_sent.pop(f"{sym}:hard_stop", None)
+                alerts_sent.pop(f"{sym}:trailing_profit_exit", None)
                 msg = (
-                    f"🛡️ *【保本防守上移】{name} ({sym})*\n"
+                    f"🛡️ *【保本防守上移】* {name} ({safe_sym})\n"
                     f"• 现价：*${price:.2f}*（较成本 ${avg_cost:.2f} 浮盈 *{pnl_pct:+.2f}%*）\n"
                     f"• 服务器已自动将该股盘中硬止损位上移至保本位 *${be_stop:.2f}*，确保本笔交易不由盈转亏"
                 )
@@ -521,15 +826,31 @@ class IntradaySentinelService:
 
         # --- Branch B: Flat Watchlist Entry Detection (FLAT) ---
         else:
+            trails.pop(sym, None)
+            if watch.get("playbook_mode") == "position_guard":
+                watch["playbook_mode"] = "pullback_or_breakout"
             decision_type = str(watch.get("decision_type") or "hold")
             mode = str(watch.get("playbook_mode") or "")
             allow_entry = decision_type != "sell" and mode not in ("trim_or_exit", "wait_below_ma20")
             min_rvol = float(watch.get("min_rvol") or 1.3)
+            if macro_high_risk_banner:
+                # Tighten volume confirmation threshold on FOMC / CPI / NFP macro bomb days
+                min_rvol = max(min_rvol, 1.5)
             breakout_buy = _safe_float(watch.get("breakout_buy"))
             pb_low = _safe_float(watch.get("pullback_buy_low"))
             pb_high = _safe_float(watch.get("pullback_buy_high"))
             hard_stop = _safe_float(watch.get("hard_stop"))
             tp1 = _safe_float(watch.get("take_profit_1"))
+
+            sec_info = summarize_sector_concentration(
+                sym,
+                live_positions or {},
+                max_sector_positions=int(getattr(config, "max_sector_positions", 2) or 2) if config else 2,
+            )
+            max_risk_usd = float(getattr(config, "max_risk_per_trade_usd", 0.0) or 0.0) if config else 0.0
+            cap_usd = float(getattr(config, "account_capital_usd", 0.0) or 0.0) if config else 0.0
+            macro_line = f"\n• 🚨 {escape_telegram_markdown_v1(macro_high_risk_banner)}" if macro_high_risk_banner else ""
+            sec_line = f"\n• ⚠️ {escape_telegram_markdown_v1(sec_info['warning'])}" if sec_info.get("is_crowded") else ""
 
             # Skip opening 10 minutes (09:30–09:40 ET) to filter market-maker stop hunts
             if allow_entry and mins_open >= 10:
@@ -545,11 +866,20 @@ class IntradaySentinelService:
                     alerts_sent[f"{sym}:breakout_buy"] = now_ts
                     stop_ref = _safe_float(watch.get("breakout_stop")) or hard_stop or round(price * 0.965, 2)
                     tp_ref = _safe_float(watch.get("breakout_target")) or tp1 or round(price * 1.06, 2)
+                    sizing = calculate_position_sizing(
+                        price,
+                        stop_ref,
+                        max_risk_usd=max_risk_usd,
+                        account_capital_usd=cap_usd,
+                        sector_crowded=bool(sec_info.get("is_crowded")),
+                    )
+                    size_line = f"\n• 建议仓位：{sizing['summary_text']}" if sizing.get("ready") else ""
                     msg = (
-                        f"🟢 *【盘中突破买点触发】{name} ({sym})*\n"
+                        f"🟢 *【盘中突破买点触发】* {name} ({safe_sym})\n"
                         f"• 现价：*${price:.2f}*（{chg_text}）｜有效站上突破触发位 *${breakout_buy:.2f}*\n"
                         f"• 买卖力道：同刻量比 *{rvol_text}*（放量抢筹），稳居日内 VWAP（{vwap_text}）上方，{qqq_text}\n"
-                        f"• 执行参考：可分批右侧介入；防守止损 *${stop_ref:.2f}*，目标位 *${tp_ref:.2f}*\n"
+                        f"• 执行参考：可分批右侧介入；防守止损 *${stop_ref:.2f}*，目标位 *${tp_ref:.2f}*"
+                        f"{size_line}{sec_line}{macro_line}\n"
                         f"• 若你已下单成交，点击下方按钮一键记入持仓并切换自动止损护航"
                     )
                     events.append(self._build_event(sym, "breakout_buy", price, msg, buttons_mode="entry_buy"))
@@ -565,11 +895,20 @@ class IntradaySentinelService:
                         alerts_sent[f"{sym}:pullback_buy"] = now_ts
                         stop_ref = hard_stop or round(pb_low * 0.975, 2)
                         tp_ref = tp1 or round(price * 1.05, 2)
+                        sizing = calculate_position_sizing(
+                            price,
+                            stop_ref,
+                            max_risk_usd=max_risk_usd,
+                            account_capital_usd=cap_usd,
+                            sector_crowded=bool(sec_info.get("is_crowded")),
+                        )
+                        size_line = f"\n• 建议仓位：{sizing['summary_text']}" if sizing.get("ready") else ""
                         msg = (
-                            f"🟢 *【盘中回踩低吸触发】{name} ({sym})*\n"
+                            f"🟢 *【盘中回踩低吸触发】* {name} ({safe_sym})\n"
                             f"• 现价：*${price:.2f}*（{chg_text}）｜回踩预设支撑区 *${pb_low:.2f}–${pb_high:.2f}* 出现5分钟企稳信号\n"
                             f"• 买卖力道：日内 VWAP {vwap_text}，同刻量比 {rvol_text}，{qqq_text}\n"
                             f"• 执行参考：可按低吸计划试仓；跌破 *${stop_ref:.2f}* 止损，目标位 *${tp_ref:.2f}*"
+                            f"{size_line}{sec_line}{macro_line}"
                         )
                         events.append(self._build_event(sym, "pullback_buy", price, msg, buttons_mode="entry_buy"))
                     elif (
@@ -581,7 +920,7 @@ class IntradaySentinelService:
                         watch["pullback_invalidated"] = True
                         alerts_sent[f"{sym}:knife_intercept"] = now_ts
                         msg = (
-                            f"⚠️ *【低吸买点失效拦截】{name} ({sym})*\n"
+                            f"⚠️ *【低吸买点失效拦截】* {name} ({safe_sym})\n"
                             f"• 现价 *${price:.2f}*（{chg_text}）放量（量比 {rvol_text}）直接砸穿低吸下沿 *${pb_low:.2f}*\n"
                             f"• 系统已自动撤销今日低吸计划，切勿盲目抄底接飞刀"
                         )
@@ -609,7 +948,7 @@ class IntradaySentinelService:
                 state["anomaly_cooldowns"][sym] = now_ts
                 emergency_msg = self._build_emergency_diagnosis(
                     sym=sym,
-                    name=name,
+                    raw_name=raw_name,
                     price=price,
                     chg_text=chg_text,
                     ret_15m=ret_15m,
@@ -623,6 +962,121 @@ class IntradaySentinelService:
                 events.append(self._build_event(sym, "intraday_emergency", price, emergency_msg, buttons_mode=btn_mode))
 
         return events
+
+    # ------------------------------------------------------------------
+    # After-Hours Earnings & Major Gap Flash Sentinel (16:05–17:30 ET)
+    # ------------------------------------------------------------------
+
+    def _check_afterhours_shocks(
+        self,
+        *,
+        symbols: List[str],
+        live_positions: Dict[str, Dict[str, Any]],
+        trading_day: str,
+        now_ts: float,
+    ) -> List[Dict[str, Any]]:
+        """Monitor 16:05–17:30 ET earnings releases & >=4% post-market shocks."""
+        candidates: List[Tuple[str, Dict[str, Any], Dict[str, Any], float, float]] = []
+        for sym in symbols:
+            snap = self.fetcher.get_us_extended_session(sym)
+            if (
+                not isinstance(snap, dict)
+                or snap.get("status") != "ok"
+                or not snap.get("has_postmarket")
+                or not snap.get("has_regular")
+            ):
+                continue
+            if str(snap.get("session_date") or "") != trading_day:
+                continue
+            post_price = _safe_float(snap.get("postmarket_price"))
+            reg_close = _safe_float(snap.get("regular_price"))
+            if not post_price or post_price <= 0 or not reg_close or reg_close <= 0:
+                continue
+            ah_gap_pct = round((post_price - reg_close) / reg_close * 100.0, 2)
+            if abs(ah_gap_pct) < 2.0:
+                continue
+            inst: Dict[str, Any] = {}
+            if hasattr(self.fetcher, "get_us_institutional_signals"):
+                try:
+                    inst = self.fetcher.get_us_institutional_signals(sym, ttl_seconds=180) or {}
+                except TypeError:
+                    inst = self.fetcher.get_us_institutional_signals(sym) or {}
+                except Exception:
+                    inst = {}
+            is_ah_earn_today = bool(inst.get("is_afterhours_earnings_today", inst.get("is_earnings_today")))
+            earn_obj = inst.get("earnings") if isinstance(inst.get("earnings"), dict) else {}
+            has_actual_eps = earn_obj.get("eps_actual") is not None
+            # For 2%–4% moves on earnings day, wait until actual EPS is published so pre-release drift doesn't fire prematurely
+            if abs(ah_gap_pct) < 4.0 and not (is_ah_earn_today and has_actual_eps):
+                continue
+            candidates.append((sym, snap, inst, post_price, ah_gap_pct))
+
+        if not candidates:
+            return []
+
+        triggered: List[Dict[str, Any]] = []
+        for sym, snap, inst, post_price, ah_gap_pct in candidates:
+            with _SENTINEL_LOCK:
+                state = self._load_state(trading_day=trading_day)
+                if f"{sym}:afterhours_flash" in state["alerts_sent"]:
+                    continue
+                state["alerts_sent"][f"{sym}:afterhours_flash"] = now_ts
+                watch = state["watches"].get(sym) or {}
+                raw_name = str(watch.get("name") or sym)
+                headline = self._check_breaking_headline(sym, raw_name, state, allow_quota_search=True)
+                self._save_state(state)
+
+            name = escape_telegram_markdown_v1(raw_name)
+            safe_sym = escape_telegram_markdown_v1(sym)
+            pos = self.tracker.get_position(sym, current_price=post_price)
+            has_pos = bool(pos.get("has_position"))
+            reg_close = _safe_float(snap.get("regular_price")) or post_price
+
+            earn = inst.get("earnings") if isinstance(inst.get("earnings"), dict) else None
+            earn_line = ""
+            if earn:
+                e_bits = []
+                if earn.get("eps_actual") is not None:
+                    surp = f"（超预期 {earn['eps_surprise_pct']:+.2f}%）" if earn.get("eps_surprise_pct") is not None else ""
+                    e_bits.append(f"实际EPS *{earn['eps_actual']}*{surp}")
+                elif earn.get("eps_estimate") is not None:
+                    e_bits.append(f"预期EPS {earn['eps_estimate']}")
+                if earn.get("verdict"):
+                    e_bits.append(escape_telegram_markdown_v1(earn["verdict"]))
+                if e_bits:
+                    earn_line = f"• 财报成绩单：{' ｜ '.join(e_bits)}\n"
+
+            news_line = f"• 最新快讯：{escape_telegram_markdown_v1(headline)}\n" if headline else ""
+            pos_line = (
+                f"已持仓（成本 ${float(pos['avg_cost']):.2f}，按盘后价折算浮盈亏 {float(pos.get('unrealized_pnl_pct') or 0):+.2f}%）"
+                if has_pos and pos.get("avg_cost")
+                else "当前空仓观察"
+            )
+            direction_emoji = "🟢" if ah_gap_pct >= 0 else "🔴"
+            action_tip = (
+                "盘后流动性较薄、点差偏大，切忌在盘后尖点盲目市价追单；明早 08:45 ET 盘前报告将结合电话会指引重算开盘 VWAP 买点与防守线。"
+                if ah_gap_pct > 0
+                else "盘后出现显著跳水，请勿急于在盘后无量暗盘接飞刀；重点核查财报指引是否恶化，等待明早 08:45 ET 盘前企稳评估。"
+            )
+            msg = (
+                f"📢 *{direction_emoji}【盘后财报/异动快讯】* {name} ({safe_sym})\n"
+                f"• 盘后最新价：*${post_price:.2f}*（较今日收盘 ${reg_close:.2f} 跳空 *{ah_gap_pct:+.2f}%*）\n"
+                f"• 你的仓位：{pos_line}\n"
+                f"{earn_line}"
+                f"{news_line}"
+                f"• 应对预案：{action_tip}"
+            )
+            ev = self._build_event(
+                sym,
+                "afterhours_flash",
+                post_price,
+                msg,
+                buttons_mode="holding_trim" if has_pos else "observe_only",
+            )
+            self._dispatch_alert(ev)
+            triggered.append(ev)
+
+        return triggered
 
     # ------------------------------------------------------------------
     # Breaking News & Emergency AI Diagnosis
@@ -671,7 +1125,8 @@ class IntradaySentinelService:
         allow_quota_search: bool = True,
     ) -> Optional[str]:
         config = get_config()
-        if not config.has_search_capability_enabled():
+        has_search_fn = getattr(config, "has_search_capability_enabled", None)
+        if not callable(has_search_fn) or not has_search_fn():
             return None
         try:
             svc = self._get_news_search_service(config, allow_quota_search=allow_quota_search)
@@ -702,7 +1157,7 @@ class IntradaySentinelService:
         self,
         *,
         sym: str,
-        name: str,
+        raw_name: str,
         price: float,
         chg_text: str,
         ret_15m: Optional[float],
@@ -727,7 +1182,7 @@ class IntradaySentinelService:
             analyzer = GeminiAnalyzer()
             if analyzer.is_available():
                 prompt = (
-                    f"标的：{name} ({sym})\n"
+                    f"标的：{raw_name} ({sym})\n"
                     f"盘中现价：${price:.2f}（日内涨跌 {chg_text}，{move_desc}）\n"
                     f"分时结构：位于{vwap_pos}（VWAP={vwap_text}），同刻量比={rvol_text}\n"
                     f"用户持仓：{pos_desc}\n"
@@ -752,11 +1207,13 @@ class IntradaySentinelService:
             else:
                 ai_advice = "盘中短线卖压骤增且受制于 VWAP：空仓暂缓接刀，持仓重点盯紧硬止损位，反抽不过 VWAP 优先减仓避险。"
 
+        safe_name = escape_telegram_markdown_v1(raw_name)
+        safe_sym = escape_telegram_markdown_v1(sym)
         safe_headline = escape_telegram_markdown_v1(headline) if headline else ""
         safe_advice = escape_telegram_markdown_v1(ai_advice)
         news_line = f"• 突发消息：{safe_headline}\n" if safe_headline else ""
         return (
-            f"⚡ *【盘中异动AI急诊】{name} ({sym})*\n"
+            f"⚡ *【盘中异动AI急诊】* {safe_name} ({safe_sym})\n"
             f"• 现价：*${price:.2f}*（日内 {chg_text}｜{move_desc}）\n"
             f"• 资金面：{vwap_pos}（{vwap_text}），同刻量比 *{rvol_text}*｜{pos_desc}\n"
             f"{news_line}"

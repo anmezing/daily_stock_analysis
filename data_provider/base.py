@@ -1898,13 +1898,45 @@ class DataFetcherManager:
             return {}
 
     def get_us_macro_and_index_context(self) -> Dict[str, Any]:
-        """获取缓存的美股宏观快照（10Y美债/DXY/VIX）+ SPY/QQQ 盘前/盘中状态。"""
+        """获取缓存的美股宏观快照（10Y美债/DXY/VIX）+ SPY/QQQ/SMH + 恐慌贪婪指数 + 宏观日历。"""
         try:
             from src.core.us_intraday_metrics import fetch_us_macro_and_index_context
 
             return fetch_us_macro_and_index_context(fetcher_manager=self)
         except Exception as exc:
             logger.debug("[DataFetcherManager] get_us_macro_and_index_context failed: %s", exc)
+            return {}
+
+    def get_us_institutional_signals(
+        self,
+        stock_code: str,
+        ttl_seconds: int = 7200,
+    ) -> Dict[str, Any]:
+        """获取 Finnhub 免费机构级信号（财报预期差/华尔街评级变化/高管增减持 MSPR）。"""
+        try:
+            from src.core.us_market_intelligence import fetch_finnhub_institutional_signals
+
+            return fetch_finnhub_institutional_signals(stock_code, ttl_seconds=ttl_seconds)
+        except Exception as exc:
+            logger.debug("[DataFetcherManager] get_us_institutional_signals failed for %s: %s", stock_code, exc)
+            return {}
+
+    def get_us_social_sentiment(self, stock_code: str) -> Dict[str, Any]:
+        """获取 Adanos 美股社交舆情与散户过热反指信号（Reddit/X/Polymarket）。"""
+        try:
+            from src.config import get_config
+            from src.services.social_sentiment_service import SocialSentimentService
+
+            cfg = get_config()
+            svc = SocialSentimentService(
+                api_key=getattr(cfg, "social_sentiment_api_key", None),
+                api_url=getattr(cfg, "social_sentiment_api_url", "https://api.adanos.org"),
+            )
+            if not svc.is_available:
+                return {}
+            return svc.get_ticker_sentiment(stock_code)
+        except Exception as exc:
+            logger.debug("[DataFetcherManager] get_us_social_sentiment failed for %s: %s", stock_code, exc)
             return {}
 
     def get_northbound_flow(self) -> Dict[str, Any]:

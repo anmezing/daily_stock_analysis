@@ -602,6 +602,14 @@ class Config:
     intraday_sentinel_enabled: bool = False  # Enable US 5-min intraday watch & breaking-news AI sentinel
     intraday_sentinel_interval_minutes: int = 5  # Polling interval in minutes for IntradaySentinel
     intraday_anomaly_pct: float = 3.0  # 15-minute move (%) threshold to trigger intraday emergency AI diagnosis
+    afterhours_earnings_sentinel_enabled: bool = True  # Enable 16:05–17:30 ET earnings & >=4% post-market shock flash
+    weekly_review_enabled: bool = True  # Enable Saturday >=09:00 ET automatic weekly position & backtest review
+    alpaca_api_key: Optional[str] = None  # Optional Alpaca Markets free IEX real-time 5m bars hot-standby key
+    alpaca_api_secret: Optional[str] = None  # Optional Alpaca Markets API secret
+    fred_api_key: Optional[str] = None  # Optional St. Louis Fed FRED API key for CPI/NFP/PCE release calendar & yield spread
+    max_risk_per_trade_usd: float = 0.0  # Optional max dollar loss per trade to compute exact share sizing (0 = unit hint)
+    account_capital_usd: float = 0.0  # Optional total US equity capital in USD (caps single position at 25%)
+    max_sector_positions: int = 2  # Correlated same-sector holding threshold for concentration warning
 
     # === 通知配置（可同时配置多个，全部推送）===
 
@@ -1328,6 +1336,29 @@ class Config:
                 field_name='INTRADAY_ANOMALY_PCT',
                 minimum=0.5,
             ),
+            afterhours_earnings_sentinel_enabled=os.getenv('AFTERHOURS_EARNINGS_SENTINEL_ENABLED', 'true').lower() in ('true', '1', 'yes'),
+            weekly_review_enabled=os.getenv('WEEKLY_REVIEW_ENABLED', 'true').lower() in ('true', '1', 'yes'),
+            alpaca_api_key=(os.getenv('ALPACA_API_KEY') or '').strip() or None,
+            alpaca_api_secret=(os.getenv('ALPACA_API_SECRET') or '').strip() or None,
+            fred_api_key=(os.getenv('FRED_API_KEY') or '').strip() or None,
+            max_risk_per_trade_usd=parse_env_float(
+                os.getenv('MAX_RISK_PER_TRADE_USD'),
+                0.0,
+                field_name='MAX_RISK_PER_TRADE_USD',
+                minimum=0.0,
+            ),
+            account_capital_usd=parse_env_float(
+                os.getenv('ACCOUNT_CAPITAL_USD'),
+                0.0,
+                field_name='ACCOUNT_CAPITAL_USD',
+                minimum=0.0,
+            ),
+            max_sector_positions=parse_env_int(
+                os.getenv('MAX_SECTOR_POSITIONS'),
+                2,
+                field_name='MAX_SECTOR_POSITIONS',
+                minimum=1,
+            ),
             wechat_webhook_url=os.getenv('WECHAT_WEBHOOK_URL'),
             feishu_webhook_url=os.getenv('FEISHU_WEBHOOK_URL'),
             feishu_webhook_secret=os.getenv('FEISHU_WEBHOOK_SECRET'),
@@ -1995,6 +2026,57 @@ class Config:
         ]
 
         self.stock_list = stock_list
+
+    def refresh_runtime_settings(self) -> None:
+        """Hot-reload `.env` watchlist, risk-sizing, and sentinel switches directly from disk.
+
+        In Docker Compose (`env_file: ../.env`), container startup bakes initial `.env` values
+        into `os.environ`. Reading `dotenv_values(env_path)` directly ensures WebUI / Telegram
+        updates (e.g. `STOCK_LIST`, `MAX_RISK_PER_TRADE_USD`, `ACCOUNT_CAPITAL_USD`) take effect
+        across containers and restarts without recreating the container.
+        """
+        self.refresh_stock_list()
+        env_file = os.getenv("ENV_FILE")
+        env_path = Path(env_file) if env_file else (Path(__file__).parent.parent / ".env")
+        if not env_path.exists():
+            return
+        try:
+            vals = dotenv_values(env_path)
+        except Exception:
+            return
+        if "MAX_RISK_PER_TRADE_USD" in vals:
+            self.max_risk_per_trade_usd = parse_env_float(
+                vals.get("MAX_RISK_PER_TRADE_USD"), 0.0, field_name="MAX_RISK_PER_TRADE_USD", minimum=0.0
+            )
+        if "ACCOUNT_CAPITAL_USD" in vals:
+            self.account_capital_usd = parse_env_float(
+                vals.get("ACCOUNT_CAPITAL_USD"), 0.0, field_name="ACCOUNT_CAPITAL_USD", minimum=0.0
+            )
+        if "MAX_SECTOR_POSITIONS" in vals:
+            self.max_sector_positions = parse_env_int(
+                vals.get("MAX_SECTOR_POSITIONS"), 2, field_name="MAX_SECTOR_POSITIONS", minimum=1
+            )
+        if "INTRADAY_ANOMALY_PCT" in vals:
+            self.intraday_anomaly_pct = parse_env_float(
+                vals.get("INTRADAY_ANOMALY_PCT"), 3.0, field_name="INTRADAY_ANOMALY_PCT", minimum=0.5
+            )
+        if "AFTERHOURS_EARNINGS_SENTINEL_ENABLED" in vals:
+            self.afterhours_earnings_sentinel_enabled = str(vals.get("AFTERHOURS_EARNINGS_SENTINEL_ENABLED") or "true").strip().lower() in ("true", "1", "yes")
+        if "WEEKLY_REVIEW_ENABLED" in vals:
+            self.weekly_review_enabled = str(vals.get("WEEKLY_REVIEW_ENABLED") or "true").strip().lower() in ("true", "1", "yes")
+        if "ALPACA_API_KEY" in vals:
+            self.alpaca_api_key = str(vals.get("ALPACA_API_KEY") or "").strip() or None
+        if "ALPACA_API_SECRET" in vals:
+            self.alpaca_api_secret = str(vals.get("ALPACA_API_SECRET") or "").strip() or None
+        if "FRED_API_KEY" in vals:
+            self.fred_api_key = str(vals.get("FRED_API_KEY") or "").strip() or None
+        raw_sent = str(vals.get("INTRADAY_SENTINEL_ENABLED") if "INTRADAY_SENTINEL_ENABLED" in vals else (os.getenv("INTRADAY_SENTINEL_ENABLED") or "")).strip().lower()
+        if raw_sent in ("true", "1", "yes", "on"):
+            self.intraday_sentinel_enabled = True
+        elif raw_sent in ("false", "0", "no", "off"):
+            self.intraday_sentinel_enabled = False
+        else:
+            self.intraday_sentinel_enabled = self._resolve_intraday_sentinel_enabled(self.stock_list)
 
     def validate_structured(self) -> List[ConfigIssue]:
         """Return structured validation issues with severity levels.

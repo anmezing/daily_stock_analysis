@@ -1350,7 +1350,7 @@ def main() -> int:
             except Exception as exc:
                 logger.debug("[Main] Schedule mode Telegram poller skipped: %s", exc)
 
-            if getattr(config, 'intraday_sentinel_enabled', False):
+            if getattr(config, 'intraday_sentinel_enabled', False) or getattr(config, 'weekly_review_enabled', False):
                 from src.services.intraday_sentinel_service import get_intraday_sentinel
 
                 sentinel = get_intraday_sentinel()
@@ -1358,11 +1358,19 @@ def main() -> int:
 
                 def intraday_sentinel_task():
                     live_cfg = get_config()
-                    if not getattr(live_cfg, 'intraday_sentinel_enabled', True):
-                        return
-                    events = sentinel.check_once()
-                    if events:
-                        logger.info("[IntradaySentinel] 本轮触发 %d 条盘中买卖/异动提醒", len(events))
+                    if hasattr(live_cfg, "refresh_runtime_settings") and type(live_cfg).__name__ == "Config":
+                        live_cfg.refresh_runtime_settings()
+                    if getattr(live_cfg, 'intraday_sentinel_enabled', False):
+                        events = sentinel.check_once()
+                        if events:
+                            logger.info("[IntradaySentinel] 本轮触发 %d 条盘中买卖/异动提醒", len(events))
+                    if getattr(live_cfg, 'weekly_review_enabled', True):
+                        try:
+                            from src.services.weekly_review_service import get_weekly_review_service
+
+                            get_weekly_review_service().run_scheduled_check()
+                        except Exception as exc:
+                            logger.debug("[WeeklyReview] 定时检查跳过: %s", exc)
 
                 background_tasks.append({
                     "task": intraday_sentinel_task,

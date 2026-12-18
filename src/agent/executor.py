@@ -508,6 +508,16 @@ class AgentExecutor:
                     f"\n[美股宏观利率/VIX与大盘指数快照]\n"
                     f"{json.dumps(context['us_macro_context'], ensure_ascii=False, default=str)}"
                 )
+            if context.get("institutional_signals"):
+                parts.append(
+                    f"\n[Finnhub华尔街机构信号（财报预期差/投行评级共识/高管内部人MSPR）]\n"
+                    f"{json.dumps(context['institutional_signals'], ensure_ascii=False, default=str)}"
+                )
+            if context.get("social_sentiment"):
+                parts.append(
+                    f"\n[Reddit/X/Polymarket散户社交热度与过热反指]\n"
+                    f"{json.dumps(context['social_sentiment'], ensure_ascii=False, default=str)}"
+                )
             if context.get("market_themes"):
                 parts.append(
                     f"\n[当前市场热点与板块轮动]\n"

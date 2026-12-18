@@ -218,6 +218,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [改进] 美股情报搜索与分析师提示词防踏空升级：`SearchService` 新增每轮共享缓存的当日宏观政策与行业产业链催化检索，并对新闻标注近 24 小时新催化与非今日已定价旧闻；重构美股标准链与 Agent 链提示词及 `trade_plan.py`，支持强催化跳空跟进（Gap & Go）、趋势回踩低吸、观望与离场 4 种开盘 If-Then 剧本，消除机械要求等 MA10 回踩导致的踏空，并同步输出机器可读的 `intraday_watch` 盯盘阈值。
 - [新功能] 新增美股盘中智能盯盘哨兵（`src/services/intraday_sentinel_service.py`）与持仓跟踪桥接层（`src/services/position_tracker_service.py`）：`09:30–16:00 ET` 每 5 分钟执行零 Token 量价真伪过滤（开盘 10 分钟扫单过滤、同刻量比、日内 VWAP、放量破位飞刀拦截与大盘暴跌保护），支持持仓浮盈达标自动上移保本止损，并在 15 分钟异动达 `±3%` 或出现突发重要新闻时自动唤醒单次 AI 急诊推送。
 - [新功能] 新增 Telegram 双向持仓记账与盯盘交互机器人（`bot/platforms/telegram_poller.py`、`TelegramSender.send_telegram_with_keyboard`）：复用现有 `TELEGRAM_BOT_TOKEN` 与 `TELEGRAM_CHAT_ID`（带单实例租约锁与 HTTP 409 自动退避），支持通知底部快捷按钮一键确认买卖及自然语言指令（`买/卖/清/持仓/盯盘/加自选/删自选/分析`），成交记录实时写入 `PortfolioService` 数据库并即时切换盘中止损/止盈护航线；云服务器部署模板默认调度时间同步调整至美东盘前 `08:45`。
+- [新功能] 美股多源机构情报与双源分时热备增强（`src/core/us_market_intelligence.py`、`src/services/social_sentiment_service.py`）：激活已有 `FINNHUB_API_KEYS` 免费机构三件套（`/calendar/earnings` 财报预期差 Beat/Miss 与盘前盘后时段、`/stock/recommendation` 华尔街投行评级共识变化、`/stock/insider-sentiment` 高管 MSPR 净增减持）与 `SOCIAL_SENTIMENT_API_KEY`（Adanos Reddit/X/Polymarket 热度及散户极度狂热反指，带 6h 榜单共享缓存与配额熔断保护）；新增可选 `ALPACA_API_KEY` 免费 IEX 实时 5m 扩展分时热备、`FRED_API_KEY`/内置 FOMC 宏观高危日历排雷、市场恐慌贪婪指数与 `SMH` 半导体 ETF 联动基准。
+- [新功能] 美股实盘风控闭环升级：盘中哨兵新增跨交易日记忆的**三阶动态移动止盈**（浮盈 `+4.5%` 移保本、`+8%` 锁 `+4%`、`+14%` 开启最高价回撤主升浪跟踪并区分移动止盈落袋提醒）、同板块相关性集中度预警与单笔止损定仓股数计算器（支持 Telegram `风控 <美元>` / `资金 <美元>` 在线配置）、`16:05–17:30 ET` 盘后财报与大幅跳空专项快讯，以及每周六自动推送/Telegram `周报` 随时可查的实盘与 AI 信号回测复盘周报（`src/services/weekly_review_service.py`）。
 
 ## [3.11.0] - 2026-03-27
 ## [3.12.0] - 2026-04-01

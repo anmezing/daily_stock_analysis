@@ -19,11 +19,16 @@ logger = logging.getLogger(__name__)
 
 
 def escape_telegram_markdown_v1(value: Any) -> str:
-    """Escape Telegram Legacy Markdown v1 control chars (`_`, `*`, `` ` ``, `[`) in dynamic text."""
+    """Escape Telegram Legacy Markdown v1 control chars (`_`, `*`, `` ` ``, `[`) outside entities."""
     text = str(value if value is not None else "")
     for ch in ("_", "*", "`", "["):
         text = text.replace(ch, f"\\{ch}")
     return text
+
+
+def sanitize_telegram_code_span(value: Any) -> str:
+    """Sanitize dynamic text placed inside backtick `` `...` `` spans (no backslash escaping)."""
+    return str(value if value is not None else "").replace("`", "'").replace("\r", " ").replace("\n", " ")
 
 
 class TelegramSender:

@@ -86,6 +86,15 @@ class PositionTrackerService:
                         existing["quantity"] = new_qty
                         existing["total_cost"] = new_cost
                         existing["avg_cost"] = (new_cost / new_qty) if new_qty > EPS else 0.0
+                        epochs = sorted(
+                            {
+                                e
+                                for raw_ep in (existing.get("position_epoch"), pos.get("position_epoch"))
+                                for e in str(raw_ep or "").split("|")
+                                if e
+                            }
+                        )
+                        existing["position_epoch"] = "|".join(epochs) if epochs else None
 
             for sym, pos in list(aggregated.items()):
                 pos["quantity"] = round(float(pos["quantity"]), 4)
@@ -145,6 +154,7 @@ class PositionTrackerService:
             "avg_cost": round(avg_cost, 4),
             "total_cost": round(float(pos.get("total_cost") or (qty * avg_cost)), 2),
             "account_id": pos.get("account_id"),
+            "position_epoch": pos.get("position_epoch"),
             "unrealized_pnl_pct": pnl_pct,
             "unrealized_pnl_amount": pnl_amt,
         }
@@ -399,10 +409,13 @@ class PositionTrackerService:
                     "total_cost": 0.0,
                     "account_id": account_id,
                     "latest_trade_date": None,
+                    "open_trade_id": None,
                 },
             )
             side = (ev.side or "").strip().lower()
             if side == "buy":
+                if st["quantity"] <= EPS:
+                    st["open_trade_id"] = ev.id
                 st["quantity"] += qty
                 st["total_cost"] += qty * price + fee
                 prev_dt = st.get("latest_trade_date")
@@ -420,11 +433,14 @@ class PositionTrackerService:
                     st["quantity"] = 0.0
                     st["total_cost"] = 0.0
                     st["latest_trade_date"] = None
+                    st["open_trade_id"] = None
 
         result: Dict[str, Dict[str, Any]] = {}
         for sym, st in states.items():
             if st["quantity"] > EPS:
                 st["avg_cost"] = st["total_cost"] / st["quantity"]
+                if st.get("open_trade_id") is not None:
+                    st["position_epoch"] = f"{account_id}:{st['open_trade_id']}"
                 result[sym] = st
         return result
 

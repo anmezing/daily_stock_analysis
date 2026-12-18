@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
@@ -625,6 +626,461 @@ class TestPositionTrackerSentinelAndTelegramClosedLoop(unittest.TestCase):
         self.assertGreater(penny_plan["entry_low"], 0.0)
         self.assertGreater(penny_plan["stop_loss"], 0.0)
         self.assertFalse(_is_us_regular_open_now(datetime(2026, 12, 19, 10, 30, tzinfo=_NY_TZ)))
+
+    def test_institutional_social_trailing_sizing_afterhours_and_weekly_review(self) -> None:
+        from src.core.us_market_intelligence import (
+            calculate_position_sizing,
+            clear_us_intelligence_caches,
+            fetch_us_fear_greed_index,
+            fetch_us_macro_calendar_alert,
+            summarize_finnhub_institutional_payloads,
+            summarize_sector_concentration,
+        )
+        from src.services.social_sentiment_service import (
+            SocialSentimentService,
+            clear_social_sentiment_cache,
+        )
+        from src.services.weekly_review_service import WeeklyReviewService
+
+        clear_us_intelligence_caches()
+        clear_social_sentiment_cache()
+
+        # 1) Finnhub institutional trio parser (Earnings Beat + Analyst shift + Insider cashing out)
+        inst_summary = summarize_finnhub_institutional_payloads(
+            "NVDA",
+            today_et=date(2026, 12, 18),
+            earnings_raw={
+                "earningsCalendar": [
+                    {
+                        "symbol": "NVDA",
+                        "date": "2026-12-18",
+                        "hour": "amc",
+                        "epsEstimate": 0.80,
+                        "epsActual": 0.92,
+                        "revenueEstimate": 35_000_000_000,
+                        "revenueActual": 37_500_000_000,
+                    }
+                ]
+            },
+            recommendations_raw=[
+                {"period": "2026-12-01", "strongBuy": 22, "buy": 38, "hold": 4, "sell": 0, "strongSell": 0},
+                {"period": "2026-11-01", "strongBuy": 19, "buy": 37, "hold": 6, "sell": 1, "strongSell": 0},
+            ],
+            insider_raw={
+                "data": [
+                    {"year": 2026, "month": 10, "mspr": -45.0, "change": -80000},
+                    {"year": 2026, "month": 11, "mspr": -55.0, "change": -120000},
+                ]
+            },
+        )
+        self.assertEqual(inst_summary["status"], "ok")
+        self.assertTrue(inst_summary["is_earnings_today"])
+        self.assertAlmostEqual(inst_summary["earnings"]["eps_surprise_pct"], 15.0)
+        self.assertIn("超预期", inst_summary["earnings"]["verdict"])
+        self.assertIn("上调看多", inst_summary["analyst_consensus"]["shift_note"])
+        self.assertTrue(inst_summary["insider_cashing_out"])
+
+        # 2) Quota-safe Adanos SocialSentimentService (resolves from trending cache + euphoria contrarian flag)
+        soc_svc = SocialSentimentService(api_key="sk_live_test", api_url="https://api.adanos.org")
+        with patch("src.services.social_sentiment_service.requests.get") as mock_soc_get:
+            mock_resp = MagicMock(status_code=200)
+            mock_resp.json.return_value = {
+                "trending": [
+                    {"ticker": "NVDA", "buzz_score": 88.0, "sentiment_score": 0.52, "mentions": 3200, "trend": "rising"}
+                ]
+            }
+            mock_soc_get.return_value = mock_resp
+            s1 = soc_svc.get_ticker_sentiment("NVDA")
+            s2 = soc_svc.get_ticker_sentiment("NVDA")
+            self.assertEqual(s1["status"], "ok")
+            self.assertTrue(s1["retail_overheated"])
+            self.assertIn("极度狂热", s1["contrarian_label"])
+            # 3 trending endpoints cached across repeated calls -> 0 extra per-ticker report calls!
+            self.assertEqual(mock_soc_get.call_count, 3)
+            self.assertEqual(s2["max_buzz"], 88.0)
+
+            # HTTP 404 on unlisted small-cap is negative-cached (second call makes 0 HTTP requests)
+            resp_404 = MagicMock(status_code=404)
+            mock_soc_get.return_value = resp_404
+            s_404_first = soc_svc.get_ticker_sentiment("SPCX")
+            self.assertEqual(s_404_first["status"], "empty")
+            self.assertEqual(mock_soc_get.call_count, 4)
+            s_404_second = soc_svc.get_ticker_sentiment("SPCX")
+            self.assertEqual(s_404_second["status"], "empty")
+            self.assertEqual(mock_soc_get.call_count, 4)
+
+            # 200 payload with all-null metrics must classify as empty (not 50.0/0.0 neutral signal)
+            resp_null = MagicMock(status_code=200)
+            resp_null.json.return_value = {
+                "ticker": "LITE",
+                "buzz_score": None,
+                "sentiment_score": None,
+                "mentions": 0,
+            }
+            mock_soc_get.return_value = resp_null
+            self.assertEqual(soc_svc.get_ticker_sentiment("LITE")["status"], "empty")
+
+        # 3) FOMC Macro Bomb Calendar + FRED plural /releases/dates + VIX Fear & Greed proxy fallback
+        fomc_cal = fetch_us_macro_calendar_alert(date(2026, 12, 9))
+        self.assertTrue(fomc_cal["is_high_risk_day"])
+        self.assertIn("FOMC", fomc_cal["warning_banner"])
+        clear_us_intelligence_caches()
+        with patch("src.core.us_market_intelligence.requests.get") as mock_fred_get:
+            fred_rel_resp = MagicMock(status_code=200)
+            fred_rel_resp.json.return_value = {
+                "release_dates": [{"release_id": 10, "release_name": "Consumer Price Index", "date": "2026-12-10"}]
+            }
+            fred_obs_resp = MagicMock(status_code=200)
+            fred_obs_resp.json.return_value = {"observations": [{"value": "0.24"}]}
+            mock_fred_get.side_effect = [fred_rel_resp, fred_obs_resp]
+            fred_cal = fetch_us_macro_calendar_alert(date(2026, 12, 10), fred_api_key="fred_key_123")
+            self.assertTrue(fred_cal["is_high_risk_day"])
+            self.assertIn("/releases/dates", mock_fred_get.call_args_list[0].args[0])
+            self.assertAlmostEqual(fred_cal["yield_spread_10y2y"], 0.24)
+        with patch("src.core.us_market_intelligence.requests.get", side_effect=OSError("blocked")):
+            fg = fetch_us_fear_greed_index(vix_value=31.0, qqq_change_pct=-2.0)
+            self.assertEqual(fg["status"], "ok")
+            self.assertEqual(fg["source"], "vix_proxy")
+            self.assertEqual(fg["rating"], "extreme_fear")
+
+        # 4) Sector Concentration + Stop-Distance Share Calculator
+        self.tracker.record_buy("NVDA", price=100.0, quantity=20)
+        self.tracker.record_buy("AMD", price=120.0, quantity=15)
+        held = self.tracker.list_positions(market_filter="us")
+        conc = summarize_sector_concentration("AVGO", held, max_sector_positions=2)
+        self.assertTrue(conc["is_crowded"])
+        self.assertEqual(conc["same_sector_peers"], ["AMD", "NVDA"])
+        sizing_normal = calculate_position_sizing(200.0, 195.0, max_risk_usd=200.0, sector_crowded=False)
+        sizing_crowded = calculate_position_sizing(200.0, 195.0, max_risk_usd=200.0, sector_crowded=True)
+        self.assertEqual(sizing_normal["max_shares"], 40)   # $200 / $5 risk = 40 shares
+        self.assertEqual(sizing_crowded["max_shares"], 20)  # halved to 20 shares when sector crowded!
+
+        # 5) Multi-Day 3-Tier Trailing Stop Carryover + Celebratory Trailing Profit Exit
+        self.sentinel.on_position_changed("NVDA", self.tracker.get_position("NVDA"), trading_day="2026-12-18")
+        fake_cfg = Config(
+            stock_list=["NVDA", "AVGO"],
+            telegram_bot_token="test-token",
+            telegram_chat_id="998877",
+            max_risk_per_trade_usd=200.0,
+        )
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg):
+            # NVDA surges to $116 (+16% -> Tier 3 runner trail locks max(109.0, 116*0.962=111.59) = $111.59!)
+            self.mock_fetcher.get_us_extended_session.side_effect = lambda code, **kw: (
+                {
+                    "status": "ok",
+                    "session_date": "2026-12-18",
+                    "has_regular": True,
+                    "regular_price": 116.0,
+                    "regular_change_pct": 8.0,
+                    "intraday_vwap": 113.5,
+                    "above_intraday_vwap": True,
+                    "intraday_rvol": 2.2,
+                    "minutes_since_open": 40,
+                    "last_bar_is_green": True,
+                    "last_bar_lower_wick_ratio": 0.1,
+                    "return_15m_pct": 1.5,
+                }
+                if code == "NVDA"
+                else {"status": "unavailable"}
+            )
+            ev_t3 = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 18, 10, 15, tzinfo=_NY_TZ))
+            self.assertTrue(any(e["kind"] == "trailing_stop_up" for e in ev_t3))
+            locked_stop = self.sentinel.get_watch_for_symbol("NVDA", trading_day="2026-12-18")["hard_stop"]
+            self.assertAlmostEqual(locked_stop, 111.59)
+
+            # Partial 50% trim ("减半仓") must NOT reset $111.59 locked trail back to cost*0.9625 ($96.25),
+            # whether called with record_sell() payload (filled_price=115.0) or get_position() snapshot!
+            sold_half = self.tracker.record_sell("NVDA", price=115.0, quantity=10)
+            self.sentinel.on_position_changed("NVDA", sold_half, trading_day="2026-12-18")
+            self.assertAlmostEqual(
+                self.sentinel.get_watch_for_symbol("NVDA", trading_day="2026-12-18")["hard_stop"],
+                111.59,
+            )
+            self.sentinel.on_position_changed("NVDA", self.tracker.get_position("NVDA"), trading_day="2026-12-18")
+            self.assertAlmostEqual(
+                self.sentinel.get_watch_for_symbol("NVDA", trading_day="2026-12-18")["hard_stop"],
+                111.59,
+            )
+            # Saturday / next-day pre-08:45 ET lookup before watches rollover must still reflect $111.59
+            self.assertAlmostEqual(
+                self.sentinel.get_watch_for_symbol("NVDA", trading_day="2026-12-19")["hard_stop"],
+                111.59,
+            )
+
+            # Next Monday (2026-12-21): NVDA pulls back to $111.00 below VWAP -> carries over $111.59 trail & locks profit!
+            self.mock_fetcher.get_us_extended_session.side_effect = lambda code, **kw: (
+                {
+                    "status": "ok",
+                    "session_date": "2026-12-21",
+                    "has_regular": True,
+                    "regular_price": 111.0,
+                    "regular_change_pct": -3.5,
+                    "intraday_vwap": 112.4,
+                    "above_intraday_vwap": False,
+                    "intraday_rvol": 1.8,
+                    "minutes_since_open": 25,
+                    "last_bar_is_green": False,
+                    "last_bar_lower_wick_ratio": 0.05,
+                    "return_15m_pct": -1.2,
+                }
+                if code == "NVDA"
+                else {"status": "unavailable"}
+            )
+            ev_exit = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 21, 9, 55, tzinfo=_NY_TZ))
+            self.assertEqual(len(ev_exit), 1)
+            self.assertEqual(ev_exit[0]["kind"], "trailing_profit_exit")
+            self.assertIn("移动止盈锁利触发", ev_exit[0]["message"])
+
+            # 6) 16:15 ET After-Hours Earnings Flash Sentinel
+            self.mock_fetcher.get_us_institutional_signals.return_value = inst_summary
+            self.mock_fetcher.get_us_extended_session.side_effect = lambda code, **kw: (
+                {
+                    "status": "ok",
+                    "session_date": "2026-12-18",
+                    "has_regular": True,
+                    "regular_price": 115.0,
+                    "has_postmarket": True,
+                    "postmarket_price": 124.2,
+                }
+                if code == "NVDA"
+                else {"status": "unavailable"}
+            )
+            with patch("src.services.intraday_sentinel_service.is_market_open", return_value=True):
+                ev_ah = self.sentinel.check_once(
+                    force=False,
+                    now_et=datetime(2026, 12, 18, 16, 15, tzinfo=_NY_TZ),
+                )
+            self.assertEqual(len(ev_ah), 1)
+            self.assertEqual(ev_ah[0]["kind"], "afterhours_flash")
+            self.assertIn("实际EPS *0.92*", ev_ah[0]["message"])
+
+        # 7) Telegram "/risk 250", "资金 30000", "周报" + WeeklyReviewService Saturday dedup
+        poller = TelegramBotPoller(
+            config=fake_cfg,
+            position_tracker=self.tracker,
+            sentinel=self.sentinel,
+            lease_path=self.lease_file,
+            config_manager=self.cfg_mgr,
+        )
+        with patch("bot.platforms.telegram_poller.get_config", return_value=fake_cfg):
+            r_msg, _ = poller.handle_text("998877", "风控 250")
+            self.assertIn("$250", r_msg)
+            self.assertEqual(self.cfg_mgr.read_config_map()["MAX_RISK_PER_TRADE_USD"], "250")
+            c_msg, _ = poller.handle_text("998877", "资金 30000")
+            self.assertIn("$30,000", c_msg)
+            w_msg, _ = poller.handle_text("998877", "周报")
+            self.assertIn("每周实盘与AI信号复盘周报", w_msg)
+            self.assertIn("NVDA", w_msg)
+
+        weekly_state_path = os.path.join(self.tmp.name, "weekly_state.json")
+        weekly_svc = WeeklyReviewService(
+            state_path=weekly_state_path,
+            position_tracker=self.tracker,
+            sentinel=self.sentinel,
+            db_manager=self.db,
+            notifier=self.mock_notifier,
+        )
+        sat_dt = datetime(2026, 12, 19, 9, 30, tzinfo=_NY_TZ)  # Saturday 09:30 ET
+        self.assertTrue(weekly_svc.run_scheduled_check(now_et=sat_dt))
+        self.assertFalse(weekly_svc.run_scheduled_check(now_et=sat_dt))  # Deduped same week!
+
+    def test_post_fix_adversarial_reaudit_three_edge_cases(self):
+        """Regression tests for the 3 post-fix re-audit edge cases (Web UI epoch reset, ratcheted stop re-arm, AH fallback)."""
+        fake_cfg = SimpleNamespace(
+            stock_list=["NVDA", "AAPL"],
+            telegram_bot_token="test-token",
+            telegram_chat_id="998877",
+            max_risk_per_trade_usd=0.0,
+            account_capital_usd=0.0,
+            max_sector_positions=2,
+            afterhours_earnings_sentinel_enabled=True,
+        )
+        self.mock_fetcher.get_us_macro_and_index_context.return_value = {
+            "status": "ok",
+            "indices": {"QQQ": {"change_pct": 0.4}, "SMH": {"change_pct": 0.8}},
+            "broad_market_selloff": False,
+        }
+
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg):
+            # --- Case 1: Web UI close + immediate Web UI re-buy within 5% cost basis (position_epoch reset) ---
+            bought1 = self.tracker.record_buy("NVDA", price=100.0, quantity=20)
+            self.sentinel.on_position_changed("NVDA", bought1, trading_day="2026-12-18")
+
+            # Surge to $116 -> locks Tier 3 stop at $111.59 and highest_price = $116.0
+            self.mock_fetcher.get_us_extended_session.side_effect = lambda code, **kw: (
+                {
+                    "status": "ok",
+                    "session_date": "2026-12-18",
+                    "has_regular": True,
+                    "regular_price": 116.0,
+                    "regular_change_pct": 16.0,
+                    "intraday_vwap": 113.0,
+                    "above_intraday_vwap": True,
+                    "intraday_rvol": 2.0,
+                    "minutes_since_open": 30,
+                    "last_bar_is_green": True,
+                    "last_bar_lower_wick_ratio": 0.1,
+                    "return_15m_pct": 1.0,
+                }
+                if code == "NVDA"
+                else {"status": "unavailable"}
+            )
+            self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 18, 10, 0, tzinfo=_NY_TZ))
+            self.assertAlmostEqual(
+                self.sentinel.get_watch_for_symbol("NVDA", trading_day="2026-12-18")["hard_stop"],
+                111.59,
+            )
+
+            # User closes ALL 20 shares directly in Web UI (PortfolioService, bypassing sentinel.on_position_changed)
+            # AND immediately re-buys 15 shares at $102.00 in Web UI before any intermediate sweep!
+            acc_id = bought1["account_id"]
+            trade_dt = date(2026, 12, 18)
+            self.tracker.portfolio.record_trade(
+                account_id=acc_id,
+                symbol="NVDA",
+                trade_date=trade_dt,
+                side="sell",
+                quantity=20.0,
+                price=115.0,
+                market="us",
+                currency="USD",
+                note="webui_close",
+            )
+            self.tracker.portfolio.record_trade(
+                account_id=acc_id,
+                symbol="NVDA",
+                trade_date=trade_dt,
+                side="buy",
+                quantity=15.0,
+                price=102.0,
+                market="us",
+                currency="USD",
+                note="webui_rebuy",
+            )
+            # Price at $102.50: MUST NOT falsely trigger old $111.59 trailing_profit_exit,
+            # and rallying +4.8% to $106.90 MUST trigger Tier-1 breakeven (NOT phantom $116 Tier-3)!
+            self.mock_fetcher.get_us_extended_session.side_effect = lambda code, **kw: (
+                {
+                    "status": "ok",
+                    "session_date": "2026-12-18",
+                    "has_regular": True,
+                    "regular_price": 102.5,
+                    "regular_change_pct": 0.5,
+                    "intraday_vwap": 103.0,
+                    "above_intraday_vwap": False,
+                    "intraday_rvol": 1.4,
+                    "minutes_since_open": 60,
+                    "last_bar_is_green": True,
+                    "last_bar_lower_wick_ratio": 0.1,
+                    "return_15m_pct": 0.2,
+                }
+                if code == "NVDA"
+                else {"status": "unavailable"}
+            )
+            ev_rebuy = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 18, 10, 30, tzinfo=_NY_TZ))
+            self.assertFalse(any(e["kind"] in ("trailing_profit_exit", "hard_stop") for e in ev_rebuy))
+
+            self.mock_fetcher.get_us_extended_session.side_effect = lambda code, **kw: (
+                {
+                    "status": "ok",
+                    "session_date": "2026-12-18",
+                    "has_regular": True,
+                    "regular_price": 106.9,
+                    "regular_change_pct": 4.8,
+                    "intraday_vwap": 105.0,
+                    "above_intraday_vwap": True,
+                    "intraday_rvol": 1.6,
+                    "minutes_since_open": 75,
+                    "last_bar_is_green": True,
+                    "last_bar_lower_wick_ratio": 0.1,
+                    "return_15m_pct": 0.8,
+                }
+                if code == "NVDA"
+                else {"status": "unavailable"}
+            )
+            ev_be = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 18, 10, 45, tzinfo=_NY_TZ))
+            self.assertEqual([e["kind"] for e in ev_be], ["breakeven_guard"])
+
+            # --- Case 2: Ratcheted-up stop re-arms exit alert even if an earlier lower stop fired today ---
+            # Open AAPL @ $100 with TP1=$110 -> dip to $96 (fires hard_stop) -> hold & rally to $105 (breakeven $100.30)
+            # -> drop to $99.50 below VWAP MUST fire hard_stop for the promised $100.30 breakeven floor!
+            aapl_buy = self.tracker.record_buy("AAPL", price=100.0, quantity=10)
+            self.sentinel.on_position_changed("AAPL", aapl_buy, trading_day="2026-12-18")
+            self.sentinel.register_analysis_watch(
+                "AAPL",
+                "Apple",
+                AnalysisResult(
+                    code="AAPL",
+                    name="Apple",
+                    sentiment_score=75,
+                    trend_prediction="看多",
+                    operation_advice="持有",
+                    decision_type="hold",
+                    dashboard={
+                        "battle_plan": {
+                            "intraday_watch": {
+                                "playbook_mode": "position_guard",
+                                "hard_stop": 96.5,
+                                "take_profit_1": 110.0,
+                            }
+                        }
+                    },
+                ),
+                trading_day="2026-12-18",
+            )
+
+            def _aapl_snap(p: float, above_v: bool):
+                return lambda code, **kw: (
+                    {
+                        "status": "ok",
+                        "session_date": "2026-12-18",
+                        "has_regular": True,
+                        "regular_price": p,
+                        "regular_change_pct": (p - 100.0),
+                        "intraday_vwap": 100.5,
+                        "above_intraday_vwap": above_v,
+                        "intraday_rvol": 1.5,
+                        "minutes_since_open": 90,
+                        "last_bar_is_green": above_v,
+                        "last_bar_lower_wick_ratio": 0.1,
+                        "return_15m_pct": 0.5,
+                    }
+                    if code == "AAPL"
+                    else {"status": "unavailable"}
+                )
+
+            self.mock_fetcher.get_us_extended_session.side_effect = _aapl_snap(96.0, False)
+            ev_dip1 = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 18, 11, 0, tzinfo=_NY_TZ))
+            self.assertEqual([e["kind"] for e in ev_dip1], ["hard_stop"])
+
+            self.mock_fetcher.get_us_extended_session.side_effect = _aapl_snap(105.0, True)
+            ev_rally = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 18, 11, 30, tzinfo=_NY_TZ))
+            self.assertEqual([e["kind"] for e in ev_rally], ["breakeven_guard"])
+
+            self.mock_fetcher.get_us_extended_session.side_effect = _aapl_snap(99.5, False)
+            ev_dip2 = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 18, 12, 0, tzinfo=_NY_TZ))
+            self.assertEqual([e["kind"] for e in ev_dip2], ["hard_stop"])
+            self.assertIn("$100.30", ev_dip2[0]["message"])
+
+            # --- Case 3: After-hours ticker.info fallback without today's regular_price/session_date MUST NOT false-fire ---
+            self.mock_fetcher.get_us_extended_session.side_effect = lambda code, **kw: (
+                {
+                    "status": "ok",
+                    "has_regular": False,
+                    "regular_price": None,
+                    "prev_regular_close": 200.0,
+                    "has_postmarket": True,
+                    "postmarket_price": 209.05,
+                }
+                if code == "AAPL"
+                else {"status": "unavailable"}
+            )
+            with patch("src.services.intraday_sentinel_service.is_market_open", return_value=True):
+                ev_ah_fallback = self.sentinel.check_once(
+                    force=False,
+                    now_et=datetime(2026, 12, 18, 16, 20, tzinfo=_NY_TZ),
+                )
+            self.assertEqual(ev_ah_fallback, [])
 
 
 if __name__ == "__main__":

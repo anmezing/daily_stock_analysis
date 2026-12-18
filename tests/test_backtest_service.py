@@ -740,5 +740,130 @@ class BacktestServiceTestCase(unittest.TestCase):
             with patch("src.services.backtest_service.get_market_session", return_value="post_market"):
                 self.assertEqual(len(BacktestService._settled_bars("AAPL", bars)), 2)
 
+    def test_premarket_analysis_evaluates_on_same_trading_day_open_not_next_day(self) -> None:
+        """08:45 ET pre-market signal on day T must enter at day T's 09:30 ET open (not day T+1)."""
+        with self.db.get_session() as session:
+            # Monday 2024-01-08 settled close = 100.0; Tuesday 2024-01-09 gaps to 106.0 pre-market, opens 106.5, hits 113.0 TP
+            session.add_all(
+                [
+                    StockDaily(code="NVDA", date=date(2024, 1, 8), open=98.0, high=101.0, low=97.5, close=100.0),
+                    StockDaily(code="NVDA", date=date(2024, 1, 9), open=106.5, high=113.0, low=105.8, close=111.5),
+                    StockDaily(code="NVDA", date=date(2024, 1, 10), open=111.0, high=112.0, low=108.0, close=109.0),
+                ]
+            )
+            session.add(
+                AnalysisHistory(
+                    query_id="q-premarket",
+                    code="NVDA",
+                    name="NVIDIA",
+                    report_type="simple",
+                    sentiment_score=84,
+                    operation_advice="买入",
+                    trend_prediction="看多",
+                    analysis_summary="盘前强催化跳空跟进",
+                    raw_result=json.dumps(
+                        {
+                            "model_used": "gemini/gemini-2.5-flash",
+                            "success": True,
+                            "parse_mode": "structured",
+                            "current_price": 106.0,
+                        }
+                    ),
+                    stop_loss=103.5,
+                    take_profit=112.0,
+                    created_at=datetime(2024, 1, 9, 8, 45, 0),
+                    context_snapshot=json.dumps(
+                        {
+                            "enhanced_context": {
+                                "date": "2024-01-09",
+                                "analysis_date": "2024-01-09",
+                                "market_session": "pre_market",
+                                "before_regular_open": True,
+                                "extended_session": {"premarket_price": 106.0},
+                            }
+                        }
+                    ),
+                )
+            )
+            # Same-day post-close analysis (16:30 ET Tuesday) targets Wednesday 2024-01-10 and must coexist
+            session.add(
+                AnalysisHistory(
+                    query_id="q-postmarket",
+                    code="NVDA",
+                    name="NVIDIA",
+                    report_type="simple",
+                    sentiment_score=40,
+                    operation_advice="减仓",
+                    trend_prediction="震荡",
+                    analysis_summary="收盘冲高锁利",
+                    raw_result=json.dumps(
+                        {
+                            "model_used": "gemini/gemini-2.5-flash",
+                            "success": True,
+                            "parse_mode": "structured",
+                            "current_price": 111.5,
+                        }
+                    ),
+                    created_at=datetime(2024, 1, 9, 16, 30, 0),
+                    context_snapshot=json.dumps(
+                        {
+                            "enhanced_context": {
+                                "date": "2024-01-09",
+                                "analysis_date": "2024-01-09",
+                                "market_session": "post_market",
+                                "before_regular_open": False,
+                            }
+                        }
+                    ),
+                )
+            )
+            session.commit()
+
+        service = BacktestService(self.db)
+        with patch("src.services.backtest_service.get_market_session", return_value="post_market"):
+            stats = service.run_backtest(code="NVDA", force=False, eval_window_days=1, min_age_days=1, limit=10)
+
+        self.assertEqual(stats["completed"], 2)
+        with self.db.get_session() as session:
+            rows = (
+                session.query(BacktestResult)
+                .filter(BacktestResult.code == "NVDA", BacktestResult.eval_window_days == 1)
+                .order_by(BacktestResult.analysis_history_id.asc())
+                .all()
+            )
+            self.assertEqual(len(rows), 2)
+            pre_res, post_res = rows[0], rows[1]
+            self.assertEqual(pre_res.analysis_date, date(2024, 1, 9))
+            self.assertAlmostEqual(pre_res.simulated_entry_price, 106.5)
+            self.assertTrue(pre_res.hit_take_profit)
+            self.assertAlmostEqual(pre_res.simulated_exit_price, 112.0)
+            self.assertEqual(pre_res.first_hit_date, date(2024, 1, 9))
+
+            # Post-market Tuesday signal enters on Wednesday 2024-01-10 (open 111.0 -> close 109.0 < 0 -> win for 减仓)
+            self.assertEqual(post_res.analysis_date, date(2024, 1, 9))
+            self.assertAlmostEqual(post_res.start_price, 111.0)
+            self.assertAlmostEqual(post_res.end_close, 109.0)
+            self.assertTrue(post_res.direction_correct)
+
+        # Even if BACKTEST_ENTRY_MODE=analysis_close is configured, pre-market signals must NOT time-travel
+        # back to Monday's close ($100.0); they still enter at Tuesday's regular open ($106.5)!
+        os.environ["BACKTEST_ENTRY_MODE"] = "analysis_close"
+        Config._instance = None
+        with patch("src.services.backtest_service.get_market_session", return_value="post_market"):
+            stats_ac = service.run_backtest(code="NVDA", force=False, eval_window_days=1, min_age_days=1, limit=10)
+        self.assertEqual(stats_ac["completed"], 2)
+        with self.db.get_session() as session:
+            ac_pre = (
+                session.query(BacktestResult)
+                .filter(
+                    BacktestResult.code == "NVDA",
+                    BacktestResult.engine_version == f"v1@ac-{EXECUTION_LOGIC_REVISION}",
+                )
+                .order_by(BacktestResult.analysis_history_id.asc())
+                .first()
+            )
+            self.assertIsNotNone(ac_pre)
+            self.assertAlmostEqual(ac_pre.simulated_entry_price, 106.5)
+
 if __name__ == "__main__":
     unittest.main()

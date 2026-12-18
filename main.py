@@ -601,6 +601,26 @@ def run_full_analysis(
                     else:
                         logger.warning("合并推送失败")
 
+        # === Auto backtest（前置至快捷面板前：利用刚刷新的昨日收盘日线即时结算最新信号，供面板展示近期战绩） ===
+        try:
+            if getattr(config, 'backtest_enabled', False) and not getattr(args, 'dry_run', False):
+                from src.services.backtest_service import BacktestService
+
+                logger.info("开始自动回测...")
+                service = BacktestService()
+                stats = service.run_backtest(
+                    force=False,
+                    eval_window_days=getattr(config, 'backtest_eval_window_days', 10),
+                    min_age_days=getattr(config, 'backtest_min_age_days', None),
+                    limit=200,
+                )
+                logger.info(
+                    f"自动回测完成: processed={stats.get('processed')} saved={stats.get('saved')} "
+                    f"completed={stats.get('completed')} insufficient={stats.get('insufficient')} errors={stats.get('errors')}"
+                )
+        except Exception as e:
+            logger.warning(f"自动回测失败（已忽略）: {e}")
+
         # 输出摘要
         if results:
             logger.info("\n===== 分析结果摘要 =====")
@@ -653,26 +673,6 @@ def run_full_analysis(
 
         except Exception as e:
             logger.error(f"飞书文档生成失败: {e}")
-
-        # === Auto backtest ===
-        try:
-            if getattr(config, 'backtest_enabled', False):
-                from src.services.backtest_service import BacktestService
-
-                logger.info("开始自动回测...")
-                service = BacktestService()
-                stats = service.run_backtest(
-                    force=False,
-                    eval_window_days=getattr(config, 'backtest_eval_window_days', 10),
-                    min_age_days=getattr(config, 'backtest_min_age_days', None),
-                    limit=200,
-                )
-                logger.info(
-                    f"自动回测完成: processed={stats.get('processed')} saved={stats.get('saved')} "
-                    f"completed={stats.get('completed')} insufficient={stats.get('insufficient')} errors={stats.get('errors')}"
-                )
-        except Exception as e:
-            logger.warning(f"自动回测失败（已忽略）: {e}")
 
     except Exception as e:
         logger.exception(f"分析流程执行失败: {e}")
@@ -752,6 +752,98 @@ def start_bot_stream_clients(config: Config) -> None:
         logger.warning(f"[Main] Telegram interactive poller skipped: {exc}")
 
 
+def _build_recent_backtest_panel_lines(escape_fn: Any) -> List[str]:
+    """Build a compact 1-2 line recent backtest verification scorecard for the morning Telegram panel."""
+    try:
+        from sqlalchemy import and_, desc, select
+        from src.core.backtest_engine import BacktestEngine
+        from src.services.backtest_service import BacktestService
+        from src.storage import BacktestResult, get_db
+
+        cfg_now = get_config()
+        entry_mode = BacktestEngine._normalize_entry_mode(
+            getattr(cfg_now, "backtest_entry_mode", "next_open")
+        )
+        effective_engine_version = BacktestService._effective_engine_version(
+            str(getattr(cfg_now, "backtest_engine_version", "v1")),
+            entry_mode,
+        )
+
+        cutoff_day = (datetime.now() - timedelta(days=21)).date()
+        with get_db().get_session() as session:
+            rows = list(
+                session.execute(
+                    select(BacktestResult)
+                    .where(
+                        and_(
+                            BacktestResult.eval_status == "completed",
+                            BacktestResult.engine_version == effective_engine_version,
+                            BacktestResult.analysis_date >= cutoff_day,
+                        )
+                    )
+                    .order_by(
+                        BacktestResult.eval_window_days.asc(),
+                        desc(BacktestResult.analysis_date),
+                        desc(BacktestResult.evaluated_at),
+                    )
+                    .limit(120)
+                ).scalars().all()
+            )
+        if not rows:
+            return []
+
+        # Lock to a single horizon (prefer 1-day verification when available, else shortest completed horizon)
+        one_day = [r for r in rows if int(getattr(r, "eval_window_days", 0) or 0) == 1]
+        target_win = 1 if one_day else int(getattr(rows[0], "eval_window_days", 1) or 1)
+        pool = one_day if one_day else [r for r in rows if int(getattr(r, "eval_window_days", 0) or 0) == target_win]
+        window_label = "1日次日验证" if target_win == 1 else f"{target_win}日窗口"
+
+        deduped: List[Any] = []
+        seen_ids: set = set()
+        for r in pool:
+            hid = getattr(r, "analysis_history_id", None)
+            key = hid if hid is not None else id(r)
+            if key in seen_ids:
+                continue
+            seen_ids.add(key)
+            deduped.append(r)
+
+        if not deduped:
+            return []
+
+        dir_rows = [r for r in deduped if r.direction_correct is not None]
+        long_rows = [
+            r for r in deduped
+            if (r.position_recommendation or "") == "long" and r.simulated_return_pct is not None
+        ]
+        bits = [f"近3周已验 {len(deduped)} 笔"]
+        if dir_rows:
+            acc = round(sum(1 for r in dir_rows if r.direction_correct is True) / len(dir_rows) * 100.0, 1)
+            bits.append(f"方向准确 *{acc}%*")
+        if long_rows:
+            wins = sum(1 for r in long_rows if float(r.simulated_return_pct or 0.0) > 0)
+            wr = round(wins / len(long_rows) * 100.0, 1)
+            bits.append(f"做多胜率 *{wr}%*")
+
+        out = [f"\n📈 *AI信号{window_label}*：{'｜'.join(bits)}"]
+        latest_day = deduped[0].analysis_date
+        latest_samples = [r for r in deduped if r.analysis_date == latest_day][:3]
+        sample_txts: List[str] = []
+        for r in latest_samples:
+            sym = escape_fn(str(r.code or ""))
+            adv = escape_fn(str(r.operation_advice or "")[:6])
+            ret = r.stock_return_pct
+            ret_txt = f"{float(ret):+.2f}%" if ret is not None else "0.00%"
+            mark = "✅" if r.direction_correct is True else ("❌" if r.direction_correct is False else "➖")
+            sample_txts.append(f"{sym} {adv}({ret_txt}{mark})")
+        if sample_txts:
+            out.append(f"• 最新结算({latest_day})：{'、'.join(sample_txts)}")
+        return out
+    except Exception as exc:
+        logger.debug("[Main] 构建回测战绩简报跳过: %s", exc)
+        return []
+
+
 def _maybe_send_telegram_quick_panel(config: Config, notifier: Any, results: List[Any]) -> None:
     """在服务器推送完盘前/日常报告后，附送一张 Telegram 快捷记账与盯盘状态面板。"""
     try:
@@ -775,27 +867,31 @@ def _maybe_send_telegram_quick_panel(config: Config, notifier: Any, results: Lis
         keyboard: List[List[Dict[str, str]]] = [
             [
                 {"text": "📊 查看当前持仓 & 防守线", "callback_data": "pos:list"},
+                {"text": "📈 本周复盘周报", "callback_data": "pos:weekly"},
             ]
         ]
         lines = ["🎯 *今日美股盘中自动盯盘单已就绪*（点击按钮可随时同步你的成交记录）："]
         for r in us_results[:6]:
             sym = canonical_stock_code(r.code)
+            safe_sym = escape_telegram_markdown_v1(sym)
             price_val = float(getattr(r, "current_price", 0) or 0)
             pos = positions.get(sym)
             safe_advice = escape_telegram_markdown_v1(getattr(r, "operation_advice", "") or "")
             if pos and pos.get("avg_cost"):
-                lines.append(f"• *{sym}*（已持仓｜成本 ${float(pos['avg_cost']):.2f}）：{safe_advice}")
+                lines.append(f"• {safe_sym}（已持仓｜成本 *${float(pos['avg_cost']):.2f}*）：{safe_advice}")
                 if price_val > 0:
                     keyboard.append([
                         {"text": f"🟠 {sym} 减半仓(${price_val:.2f})", "callback_data": f"pos:half:{sym}:{price_val:.2f}"},
                         {"text": f"🔴 {sym} 已清仓", "callback_data": f"pos:clear:{sym}"},
                     ])
             else:
-                lines.append(f"• *{sym}*（空仓观察）：{safe_advice}")
+                lines.append(f"• {safe_sym}（空仓观察）：{safe_advice}")
                 keyboard.append([
                     {"text": f"✏️ 记买入 {sym}", "callback_data": f"pos:askbuy:{sym}"},
                     {"text": f"🔍 重分析 {sym}", "callback_data": f"pos:analyze:{sym}"},
                 ])
+        if getattr(config, "backtest_enabled", False):
+            lines.extend(_build_recent_backtest_panel_lines(escape_telegram_markdown_v1))
         notifier.send_telegram_with_keyboard("\n".join(lines), keyboard)
     except Exception as exc:
         logger.debug("[Main] 发送 Telegram 快捷交互面板跳过: %s", exc)

@@ -793,6 +793,7 @@ class DataFetcherManager:
         from .baostock_fetcher import BaostockFetcher
         from .yfinance_fetcher import YfinanceFetcher
         from .twelvedata_fetcher import TwelveDataFetcher
+        from .alpaca_fetcher import AlpacaFetcher
         from .longbridge_fetcher import LongbridgeFetcher
         from .ibkr_fetcher import IBKRFetcher
         from .finnhub_fetcher import FinnhubFetcher
@@ -806,6 +807,7 @@ class DataFetcherManager:
         baostock = BaostockFetcher()
         yfinance = YfinanceFetcher()
         twelvedata = TwelveDataFetcher()
+        alpaca = AlpacaFetcher()    # 美股官方高速源 (P1, 200 calls/min)，未配 Key 时不参与链路
         longbridge = LongbridgeFetcher()
         ibkr = IBKRFetcher()        # Interactive Brokers
         finnhub = FinnhubFetcher()  # 美股专用，未配置 Key 时不参与链路
@@ -823,6 +825,12 @@ class DataFetcherManager:
             longbridge,
             ibkr,
         ]
+
+        if alpaca.is_api_ready():
+            self._fetchers.append(alpaca)
+            logger.info("[AlpacaFetcher] ✅ ALPACA_API_KEY 已配置，美股日线/实时高速优先链 (P%d) 已激活", alpaca.priority)
+        else:
+            logger.debug("[AlpacaFetcher] ALPACA_API_KEY / ALPACA_API_SECRET 未配置，跳过")
 
         if finnhub.is_api_ready():
             self._fetchers.append(finnhub)
@@ -896,7 +904,13 @@ class DataFetcherManager:
         return selected
 
     def _is_us_hk_api_fetcher_ready(self, fetcher: BaseFetcher) -> bool:
-        if fetcher.name not in {"TwelveDataFetcher", "LongbridgeFetcher", "FinnhubFetcher", "AlphaVantageFetcher"}:
+        if fetcher.name not in {
+            "AlpacaFetcher",
+            "TwelveDataFetcher",
+            "LongbridgeFetcher",
+            "FinnhubFetcher",
+            "AlphaVantageFetcher",
+        }:
             return False
         readiness = getattr(fetcher, "is_api_ready", None)
         if callable(readiness):
@@ -952,6 +966,8 @@ class DataFetcherManager:
 
         for attempt, fetcher in enumerate(fetchers, start=1):
             if not hasattr(fetcher, 'get_realtime_quote'):
+                continue
+            if primary_quote is not None and getattr(fetcher, "provides_quote_supplements", True) is False:
                 continue
 
             # 预算在调用前判断：超限时不再发起请求，避免多打一次网络再丢弃结果。

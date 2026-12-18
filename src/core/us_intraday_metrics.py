@@ -444,6 +444,7 @@ def analyze_us_intraday_bars(
     if not post_df.empty:
         post_price = _safe_float(post_df["Close"].iloc[-1])
         payload["postmarket_price"] = _round_opt(post_price, 2)
+        payload["postmarket_last_time_et"] = post_df.index[-1].strftime("%H:%M")
         if post_price and resolved_prev_close and resolved_prev_close > 0:
             payload["postmarket_change_pct"] = round(
                 (post_price - resolved_prev_close) / resolved_prev_close * 100.0, 2
@@ -461,12 +462,76 @@ def analyze_us_intraday_bars(
     return payload
 
 
+def _parse_hhmm_to_minutes(hhmm: Any) -> Optional[int]:
+    if not hhmm or not isinstance(hhmm, str) or ":" not in hhmm:
+        return None
+    try:
+        parts = hhmm.strip().split(":", 1)
+        return int(parts[0]) * 60 + int(parts[1])
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_alpaca_snapshot_complete_for_session(parsed: Dict[str, Any], now_et: datetime) -> bool:
+    """Return True if Alpaca IEX 5m snapshot already covers the current US session freshly."""
+    if not isinstance(parsed, dict) or parsed.get("status") != "ok":
+        return False
+
+    now_mod = now_et.hour * 60 + now_et.minute
+    is_active_us_day = False
+    if now_et.weekday() < 5 and now_mod >= _PRE_START_MIN:
+        try:
+            from src.core.trading_calendar import is_market_open
+
+            is_active_us_day = bool(is_market_open("us", now_et.date()))
+        except Exception:
+            is_active_us_day = True
+
+    if not is_active_us_day:
+        return True
+
+    if str(parsed.get("session_date") or "") != now_et.date().isoformat():
+        return False
+
+    if _PRE_START_MIN <= now_mod < _REG_OPEN_MIN:
+        if not parsed.get("has_premarket"):
+            return False
+        pm_mod = _parse_hhmm_to_minutes(parsed.get("premarket_last_time_et"))
+        return bool(pm_mod is not None and (now_mod - pm_mod) <= 45)
+
+    if _REG_OPEN_MIN <= now_mod < _REG_CLOSE_MIN:
+        if not parsed.get("has_regular"):
+            return False
+        reg_mod = _parse_hhmm_to_minutes(parsed.get("regular_last_time_et"))
+        return bool(reg_mod is not None and (now_mod - reg_mod) <= 20)
+
+    if _REG_CLOSE_MIN <= now_mod < _POST_END_MIN:
+        if not (parsed.get("has_regular") and parsed.get("has_postmarket")):
+            return False
+        post_mod = _parse_hhmm_to_minutes(parsed.get("postmarket_last_time_et"))
+        return bool(post_mod is not None and (now_mod - post_mod) <= 45)
+
+    return bool(parsed.get("has_regular"))
+
+
+def _snapshot_freshness_rank(snap: Dict[str, Any]) -> Tuple[int, str, str, str, str]:
+    if not isinstance(snap, dict) or snap.get("status") != "ok":
+        return (0, "", "", "", "")
+    return (
+        1,
+        str(snap.get("session_date") or ""),
+        str(snap.get("postmarket_last_time_et") or ""),
+        str(snap.get("regular_last_time_et") or ""),
+        str(snap.get("premarket_last_time_et") or ""),
+    )
+
+
 def fetch_us_extended_snapshot(
     stock_code: str,
     prev_close: Optional[float] = None,
     ttl_seconds: int = 90,
 ) -> Dict[str, Any]:
-    """Fetch 5-minute extended-hours snapshot for a US ticker via yfinance."""
+    """Fetch 5-minute extended-hours snapshot (Alpaca primary when configured -> yfinance gap-filler)."""
     yf_symbol = _to_yf_us_symbol(stock_code)
     if not yf_symbol:
         return {"status": "invalid_symbol"}
@@ -480,9 +545,30 @@ def fetch_us_extended_snapshot(
 
     now_et = datetime.now(_NY_TZ)
     result: Dict[str, Any] = {"status": "unavailable", "symbol": yf_symbol}
+    alpaca_candidate: Optional[Dict[str, Any]] = None
+    alpaca_complete = False
     ticker_obj: Any = None
 
-    if now_ts >= _YF_COOLDOWN_UNTIL:
+    # 1. Primary (when ALPACA_API_KEY + ALPACA_API_SECRET configured): official Alpaca 200 req/min API
+    if not yf_symbol.startswith("^"):
+        try:
+            from src.core.us_market_intelligence import fetch_alpaca_5m_bars, has_alpaca_credentials
+
+            if has_alpaca_credentials():
+                alpaca_df = fetch_alpaca_5m_bars(stock_code)
+                if alpaca_df is not None and not alpaca_df.empty:
+                    alpaca_parsed = analyze_us_intraday_bars(alpaca_df, prev_regular_close=prev_close, now_et=now_et)
+                    if alpaca_parsed.get("status") == "ok":
+                        alpaca_parsed["symbol"] = yf_symbol
+                        alpaca_parsed["source"] = "alpaca_iex"
+                        alpaca_candidate = alpaca_parsed
+                        result = alpaca_parsed
+                        alpaca_complete = _is_alpaca_snapshot_complete_for_session(alpaca_parsed, now_et)
+        except Exception as exc:
+            logger.debug("[USIntraday] Alpaca primary 5m fetch skipped for %s: %s", yf_symbol, exc)
+
+    # 2. Secondary / Gap-Filler: yfinance (only hit when Alpaca is unconfigured, failed, or sparse on thin tickers)
+    if not alpaca_complete and now_ts >= _YF_COOLDOWN_UNTIL:
         try:
             import yfinance as yf
 
@@ -495,30 +581,16 @@ def fetch_us_extended_snapshot(
             )
             parsed = analyze_us_intraday_bars(df_5m, prev_regular_close=prev_close, now_et=now_et)
             if parsed.get("status") == "ok":
-                result = parsed
-                result["symbol"] = yf_symbol
-                result["source"] = "yfinance"
+                parsed["symbol"] = yf_symbol
+                parsed["source"] = "yfinance"
+                if alpaca_candidate is None or _snapshot_freshness_rank(parsed) > _snapshot_freshness_rank(alpaca_candidate):
+                    result = parsed
         except Exception as exc:
             if _is_yf_rate_limited_error(exc):
                 _YF_COOLDOWN_UNTIL = time.time() + 180.0
-                logger.warning("[USIntraday] Yahoo Finance 触发限流 (429)，自动冷却 180s 并尝试备用分时源")
+                logger.warning("[USIntraday] Yahoo Finance 触发限流 (429)，自动冷却 180s")
             else:
                 logger.debug("[USIntraday] 5m extended fetch failed for %s: %s", yf_symbol, exc)
-
-    # Dual-source hot-standby: try Alpaca free IEX 5m bars whenever yfinance failed or is cooling down
-    if result.get("status") != "ok":
-        try:
-            from src.core.us_market_intelligence import fetch_alpaca_5m_bars
-
-            alpaca_df = fetch_alpaca_5m_bars(stock_code)
-            if alpaca_df is not None and not alpaca_df.empty:
-                alpaca_parsed = analyze_us_intraday_bars(alpaca_df, prev_regular_close=prev_close, now_et=now_et)
-                if alpaca_parsed.get("status") == "ok":
-                    result = alpaca_parsed
-                    result["symbol"] = yf_symbol
-                    result["source"] = "alpaca_iex"
-        except Exception as exc:
-            logger.debug("[USIntraday] Alpaca fallback skipped for %s: %s", yf_symbol, exc)
 
     if result.get("status") != "ok" and ticker_obj is not None and now_ts >= _YF_COOLDOWN_UNTIL:
         # Only hit ticker.info (/quoteSummary) outside regular hours to avoid extra 429 risk

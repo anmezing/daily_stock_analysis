@@ -343,6 +343,13 @@ class StockAnalysisPipeline:
                     if realtime_quote:
                         if market_session in ("trading", "post_market"):
                             prev_ref = getattr(realtime_quote, "pre_close", None)
+                        elif (
+                            market_session == "pre_market"
+                            and getattr(realtime_quote, "open_price", None) is None
+                            and getattr(realtime_quote, "pre_close", None)
+                        ):
+                            # Alpaca pre-market snapshot already sets price=premarket_trade & pre_close=yesterday_close
+                            prev_ref = getattr(realtime_quote, "pre_close", None)
                         else:
                             prev_ref = (
                                 getattr(realtime_quote, "price", None)
@@ -463,6 +470,7 @@ class StockAnalysisPipeline:
 
             # 基准状态在 Agent / 标准链之前算一次，供两条路径与相对强弱共用
             analysis_date = get_market_today(market)
+            before_regular_open = self._is_before_regular_open(market, analysis_date, market_session)
             market_regime: Dict[str, Any] = {}
             try:
                 if market in ("us", "hk"):
@@ -616,6 +624,8 @@ class StockAnalysisPipeline:
                     position_context=position_context,
                     institutional_signals=institutional_signals,
                     social_sentiment=social_sentiment,
+                    market_session=market_session,
+                    before_regular_open=before_regular_open,
                 )
 
             # Step 5: 获取分析上下文（技术面数据 + 历史K线）
@@ -656,6 +666,8 @@ class StockAnalysisPipeline:
                 position_context=position_context,
                 institutional_signals=institutional_signals,
                 social_sentiment=social_sentiment,
+                market_session=market_session,
+                before_regular_open=before_regular_open,
             )
             
             # Step 7: 调用 AI 分析（传入增强的上下文和新闻）
@@ -752,6 +764,8 @@ class StockAnalysisPipeline:
         position_context: Optional[Dict[str, Any]] = None,
         institutional_signals: Optional[Dict[str, Any]] = None,
         social_sentiment: Optional[Dict[str, Any]] = None,
+        market_session: Optional[str] = None,
+        before_regular_open: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
         增强分析上下文
@@ -935,9 +949,15 @@ class StockAnalysisPipeline:
         # 基准指数状态（SPY/2800.HK）：风险偏好与中期趋势
         enhanced["market_regime"] = market_regime if isinstance(market_regime, dict) else {}
 
-        # Improvement 3+4: inject market session label so LLM knows data timeliness
+        # Improvement 3+4: inject market session label so LLM & BacktestService know exact data timeliness
+        effective_session = market_session or get_market_session(market_tag)
         enhanced["session_label"] = get_session_label(market_tag)
-        enhanced["is_intraday"] = get_market_session(market_tag) == "trading"
+        enhanced["market_session"] = effective_session
+        enhanced["is_intraday"] = effective_session == "trading"
+        if before_regular_open is not None:
+            enhanced["before_regular_open"] = bool(before_regular_open)
+        else:
+            enhanced["before_regular_open"] = effective_session == "pre_market"
 
         # P0: append unified fundamental block; keep as additional context only
         enhanced["fundamental_context"] = (
@@ -1017,6 +1037,27 @@ class StockAnalysisPipeline:
         trend = enhanced.get("trend_analysis")
         if isinstance(trend, dict):
             trend["volume_ratio_5d"] = ratio
+
+    @staticmethod
+    def _is_before_regular_open(market: str, analysis_date: date, market_session: str) -> bool:
+        """Return True when an analysis runs on an active trading day before regular market open."""
+        if market_session == "pre_market":
+            return True
+        if market_session in ("trading", "post_market"):
+            return False
+        try:
+            from src.core.trading_calendar import _MARKET_HOURS, is_market_open
+
+            if not is_market_open(market, analysis_date):
+                return False
+            hours = _MARKET_HOURS.get(market)
+            if not hours:
+                return False
+            now_mkt = get_market_now(market)
+            frac_hour = now_mkt.hour + now_mkt.minute / 60.0
+            return bool(now_mkt.date() == analysis_date and frac_hour < float(hours["open_start"]))
+        except Exception:
+            return False
 
     def _ensure_agent_history(self, code: str, min_days: int = 320) -> None:
         """Ensure at least *min_days* of K-line history is in DB for agent tools."""
@@ -1129,6 +1170,8 @@ class StockAnalysisPipeline:
         position_context: Optional[Dict[str, Any]] = None,
         institutional_signals: Optional[Dict[str, Any]] = None,
         social_sentiment: Optional[Dict[str, Any]] = None,
+        market_session: Optional[str] = None,
+        before_regular_open: Optional[bool] = None,
     ) -> Optional[AnalysisResult]:
         """
         使用 Agent 模式分析单只股票。
@@ -1139,6 +1182,8 @@ class StockAnalysisPipeline:
             # Build executor from shared factory (ToolRegistry and SkillManager prototype are cached)
             executor = build_agent_executor(self.config, getattr(self.config, 'agent_skills', None) or None)
 
+            market_for_code = get_market_for_stock(code)
+            effective_session = market_session or get_market_session(market_for_code)
             # Build initial context to avoid redundant tool calls
             initial_context = {
                 "stock_code": code,
@@ -1147,7 +1192,13 @@ class StockAnalysisPipeline:
                 "report_language": getattr(self.config, "report_language", "zh"),
                 # 回测要按"做出判断的那一天"取前向行情；缺了它只能退回 created_at，
                 # 而 created_at 是服务器本地时间，美股夜盘/跨时区会错一天。
-                "analysis_date": get_market_today(get_market_for_stock(code)).isoformat(),
+                "analysis_date": get_market_today(market_for_code).isoformat(),
+                "market_session": effective_session,
+                "before_regular_open": (
+                    bool(before_regular_open)
+                    if before_regular_open is not None
+                    else (effective_session == "pre_market")
+                ),
                 "fundamental_context": fundamental_context,
             }
             agent_analysis_context = self._load_agent_analysis_context(code)

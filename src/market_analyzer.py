@@ -79,6 +79,8 @@ class MarketOverview:
     total_amount: float = 0.0           # 两市成交额（亿元）
     northbound_flow: Optional[float] = None  # 北向资金净流入（亿元）
     macro_snapshot: Dict[str, Dict[str, Any]] = field(default_factory=dict)  # 美股宏观快照
+    session: str = "closed"             # 市场时段: pre_market / trading / post_market / closed
+    us_extended_context: Dict[str, Any] = field(default_factory=dict)  # SPY/QQQ/SMH盘前+恐慌贪婪+宏观日历
     
     # 板块涨幅榜
     top_sectors: List[Dict] = field(default_factory=list)     # 涨幅前5板块
@@ -126,8 +128,15 @@ class MarketAnalyzer:
         Returns:
             MarketOverview: 市场概览数据对象
         """
-        today = datetime.now().strftime('%Y-%m-%d')
-        overview = MarketOverview(date=today)
+        try:
+            from src.core.trading_calendar import get_market_session, get_market_today
+
+            today = get_market_today(self.region).isoformat()
+            session = get_market_session(self.region)
+        except Exception:
+            today = datetime.now().strftime('%Y-%m-%d')
+            session = "closed"
+        overview = MarketOverview(date=today, session=session)
         
         # 1. 获取主要指数行情（按 region 切换 A 股/美股）
         overview.indices = self._get_main_indices()
@@ -239,7 +248,7 @@ class MarketAnalyzer:
             logger.warning(f"[大盘] 获取北向资金失败: {e}")
 
     def _get_us_macro_snapshot(self, overview: MarketOverview):
-        """获取美股宏观快照。"""
+        """获取美股宏观快照 + SPY/QQQ/SMH 盘前/盘中状态 + 恐慌贪婪指数 + 宏观日历。"""
         try:
             logger.info("[大盘] 获取美股宏观快照...")
             snapshot = self.data_manager.get_macro_snapshot(region="us")
@@ -248,6 +257,72 @@ class MarketAnalyzer:
                 logger.info(f"[大盘] 获取到 {len(snapshot)} 个宏观指标")
         except Exception as e:
             logger.warning(f"[大盘] 获取美股宏观快照失败: {e}")
+
+        try:
+            if hasattr(self.data_manager, "get_us_macro_and_index_context"):
+                ext_ctx = self.data_manager.get_us_macro_and_index_context()
+                if isinstance(ext_ctx, dict) and ext_ctx:
+                    overview.us_extended_context = ext_ctx
+                    if not overview.macro_snapshot and isinstance(ext_ctx.get("macro"), dict):
+                        overview.macro_snapshot = ext_ctx["macro"]
+        except Exception as exc:
+            logger.debug("[大盘] 获取美股扩展盘前/恐慌贪婪/宏观日历快照跳过: %s", exc)
+
+    @staticmethod
+    def _format_us_extended_briefing_lines(overview: MarketOverview, locale: str = "zh") -> List[str]:
+        """格式化 SPY/QQQ/SMH 盘前/盘中风向、恐慌贪婪指数与宏观高危日历。"""
+        ext = getattr(overview, "us_extended_context", None)
+        if not isinstance(ext, dict) or not ext:
+            return []
+        lines: List[str] = []
+
+        indices = ext.get("indices") if isinstance(ext.get("indices"), dict) else {}
+        etf_bits: List[str] = []
+        for sym in ("SPY", "QQQ", "SMH"):
+            info = indices.get(sym)
+            if not isinstance(info, dict) or info.get("price") is None:
+                continue
+            chg = info.get("change_pct")
+            chg_txt = f" ({chg:+.2f}%)" if isinstance(chg, (int, float)) else ""
+            tag = ""
+            if info.get("is_premarket"):
+                tag = " [盘前]" if locale != "en" else " [Pre-Mkt]"
+            vwap_flag = info.get("above_vwap")
+            if vwap_flag is True:
+                vwap_txt = " 站上VWAP" if locale != "en" else " >VWAP"
+            elif vwap_flag is False:
+                vwap_txt = " 跌破VWAP" if locale != "en" else " <VWAP"
+            else:
+                vwap_txt = ""
+            etf_bits.append(f"{sym} ${info['price']}{chg_txt}{tag}{vwap_txt}")
+        if etf_bits:
+            prefix = "核心ETF实时风向" if locale != "en" else "Core ETF Live Tape"
+            lines.append(f"- {prefix}: {' | '.join(etf_bits)}")
+
+        fg = ext.get("fear_greed") if isinstance(ext.get("fear_greed"), dict) else {}
+        if fg.get("score") is not None:
+            fg_label = fg.get("label_zh") if locale != "en" else (fg.get("rating") or fg.get("label_zh") or "")
+            prefix = "市场恐慌与贪婪指数" if locale != "en" else "Fear & Greed Index"
+            lines.append(f"- {prefix}: {fg['score']}/100 ({fg_label})")
+
+        mcal = ext.get("macro_calendar") if isinstance(ext.get("macro_calendar"), dict) else {}
+        if mcal.get("warning_banner"):
+            prefix = "今日宏观排雷日历" if locale != "en" else "Macro Event Alert"
+            lines.append(f"- {prefix}: {mcal['warning_banner']}")
+        elif mcal.get("upcoming_events"):
+            ev_names = ", ".join(
+                f"{ev.get('date')} {ev.get('name')}"
+                for ev in (mcal.get("upcoming_events") or [])[:2]
+                if isinstance(ev, dict)
+            )
+            if ev_names:
+                prefix = "近期宏观日程" if locale != "en" else "Upcoming Macro Schedule"
+                lines.append(f"- {prefix}: {ev_names}")
+        if mcal.get("yield_spread_10y2y") is not None:
+            prefix = "10Y-2Y美债利差" if locale != "en" else "10Y-2Y Yield Spread"
+            lines.append(f"- {prefix}: {mcal['yield_spread_10y2y']:+.2f}%")
+
+        return lines
 
     @staticmethod
     def _format_macro_snapshot_lines(snapshot: Dict[str, Dict[str, Any]], locale: str = "zh") -> List[str]:
@@ -359,17 +434,29 @@ class MarketAnalyzer:
         indices_block = self._build_indices_block(overview)
         sector_block = self._build_sector_block(overview)
 
-        # Inject market stats after "### 一、市场总结" section (before next ###)
+        # Inject market stats after "### 一、市场总结" / "### 1. Market Summary" (allowing optional heading emoji)
         if stats_block:
-            review = self._insert_after_section(review, r'###\s*一、市场总结', stats_block)
+            review = self._insert_after_section(
+                review,
+                r'###[^\r\n]*?(?:一、市场总结|1\.\s*Market Summary)',
+                stats_block,
+            )
 
-        # Inject indices table after "### 二、指数点评" section
+        # Inject indices table after "### 二、指数点评" / "### 2. Index Commentary" (allowing optional heading emoji)
         if indices_block:
-            review = self._insert_after_section(review, r'###\s*二、指数点评', indices_block)
+            review = self._insert_after_section(
+                review,
+                r'###[^\r\n]*?(?:二、指数点评|2\.\s*Index Commentary)',
+                indices_block,
+            )
 
-        # Inject sector rankings after "### 四、热点解读" section
+        # Inject sector rankings after "### 四、热点解读" / "### 4. Sector/Theme Highlights" (allowing optional heading emoji)
         if sector_block:
-            review = self._insert_after_section(review, r'###\s*四、热点解读', sector_block)
+            review = self._insert_after_section(
+                review,
+                r'###[^\r\n]*?(?:四、热点解读|4\.\s*Sector/Theme Highlights)',
+                sector_block,
+            )
 
         return review
 
@@ -521,20 +608,41 @@ Lagging: {bottom_sectors_text if bottom_sectors_text else "N/A"}"""
         indices_placeholder = indices_text if indices_text else ("No index data (API error)" if self.region == "us" else "暂无指数数据（接口异常）")
         news_placeholder = news_text if news_text else ("No relevant news" if self.region == "us" else "暂无相关新闻")
 
-        # 美股场景使用英文提示语，便于生成更符合美股语境的报告
+        # 美股场景：遵循 REPORT_LANGUAGE（默认 zh 输出中文，en 输出英文），并识别盘前 vs 盘后时段
         if self.region == "us":
-            data_no_indices_hint_en = (
-                "Note: Market data fetch failed. Rely mainly on [Market News] for qualitative analysis. Do not invent index levels."
-                if not indices_text
-                else ""
+            cfg_obj = getattr(self, "config", None) or get_config()
+            report_lang = str(getattr(cfg_obj, "report_language", "zh") or "zh").strip().lower()
+            is_us_premarket = getattr(overview, "session", "closed") == "pre_market"
+            ext_lines = self._format_us_extended_briefing_lines(
+                overview,
+                locale="en" if report_lang == "en" else "zh",
             )
-            return f"""You are a professional US/A/H market analyst. Please produce a concise US market recap report based on the data below.
+            combined_macro_lines = list(us_macro_lines) + ext_lines
+            macro_block = (
+                "## Macro & Flows\n" + "\n".join(combined_macro_lines)
+                if combined_macro_lines
+                else "## Macro & Flows\n(No macro snapshot available.)"
+            )
+
+            if report_lang == "en":
+                data_no_indices_hint_en = (
+                    "Note: Market data fetch failed. Rely mainly on [Market News] for qualitative analysis. Do not invent index levels."
+                    if not indices_text
+                    else ""
+                )
+                title_en = f"{overview.date} US Pre-Market Briefing" if is_us_premarket else f"{overview.date} US Market Recap"
+                premarket_note_en = (
+                    "\n- IMPORTANT: US market is currently in PRE-MARKET (before 09:30 ET open). Major Indices show the PRIOR regular close baseline, while Core ETF Live Tape (SPY/QQQ/SMH) shows live pre-market direction. Do NOT describe prior close moves as today's closed session."
+                    if is_us_premarket
+                    else ""
+                )
+                return f"""You are a professional US market analyst. Please produce a concise US market report based on the data below.
 
 [Requirements]
 - Output pure Markdown only
 - No JSON
 - No code blocks
-- Use emoji sparingly in headings (at most one per heading)
+- Use emoji sparingly in headings (at most one per heading){premarket_note_en}
 
 ---
 
@@ -563,25 +671,25 @@ Lagging: {bottom_sectors_text if bottom_sectors_text else "N/A"}"""
 
 # Output Template (follow this structure)
 
-## {overview.date} US Market Recap
+## {title_en}
 
 ### 1. Market Summary
-(2-3 sentences on overall market performance, index moves, volume)
+(2-3 sentences on overall market regime, overnight/pre-market direction, volatility)
 
 ### 2. Index Commentary
-(Analyse S&P 500, Nasdaq, Dow and other major index moves.)
+(Analyse S&P 500, Nasdaq, Dow and SPY/QQQ/SMH ETF structure.)
 
 ### 3. Fund Flows
-(Interpret volume and flow implications)
+(Interpret yield, DXY, VIX, Fear & Greed and ETF VWAP implications)
 
 ### 4. Sector/Theme Highlights
-(Analyze drivers behind leading/lagging sectors)
+(Analyze drivers behind leading/lagging tech, semiconductor and macro themes)
 
 ### 5. Outlook
-(Short-term view based on price action and news)
+(Intraday / short-term view based on price action and news)
 
 ### 6. Risk Alerts
-(Key risks to watch)
+(Key macro calendar events and risks to watch)
 
 ### 7. Strategy Plan
 (Provide risk-on/neutral/risk-off stance, position sizing guideline, and one invalidation trigger.)
@@ -589,6 +697,78 @@ Lagging: {bottom_sectors_text if bottom_sectors_text else "N/A"}"""
 ---
 
 Output the report content directly, no extra commentary.
+"""
+
+            # 中文美股报告（REPORT_LANGUAGE=zh）：保留 Macro & Flows / Strategy Plan 策略块，正文强制全中文
+            us_title_zh = (
+                f"{overview.date} 美股盘前大盘风向与宏观排雷晨报"
+                if is_us_premarket
+                else f"{overview.date} 美股大盘复盘"
+            )
+            us_timeliness_rule = (
+                "- 【盘前时效铁律】当前处于美股盘前时段（尚未正式开盘）！下方“主要指数”点位为上一交易日正规盘收盘基准，"
+                "“Macro & Flows”中的 SPY/QQQ/SMH 为今日最新盘前实时表现。严禁把上一交易日收盘涨跌误写成“今日已收盘表现”，"
+                "必须按【隔夜收盘结构回顾 + 今日盘前 ETF/期指风向 + 今日开盘作战总基调】撰写！"
+                if is_us_premarket
+                else "- 请结合最新指数点位、美债/美元/VIX/恐慌贪婪指数与市场新闻，给出清晰的美股市场复盘。"
+            )
+            return f"""你是一位华尔街资深美股宏观与策略分析师，请根据以下数据生成一份专业、简洁的中文美股大盘报告。
+
+【重要】输出要求：
+- 必须全程使用**简体中文**输出纯 Markdown 文本（除 SPY/QQQ/SMH/VIX/FOMC/CPI 等专有代码缩写外，严禁输出整段英文）
+- 禁止输出 JSON 格式或代码块
+- emoji 仅在标题处少量使用（每个标题最多1个）
+{us_timeliness_rule}
+
+---
+
+# 美股市场与宏观数据
+
+## 日期
+{overview.date}（时段：{getattr(overview, "session", "closed")}）
+
+## 主要指数（盘前时段代表上一交易日收盘基准）
+{indices_text if indices_text else "暂无指数数据（接口异常）"}
+
+{macro_block}
+
+## 市场新闻
+{news_text if news_text else "暂无相关新闻"}
+
+{data_no_indices_hint}
+
+{self.strategy.to_prompt_block()}
+
+---
+
+# 输出格式模板（请严格按此中文标题结构输出，以便注入指数行情表）
+
+## {us_title_zh}
+
+### 一、市场总结
+（2-3句话定调：概括隔夜三大指数收盘强弱、今日盘前 SPY/QQQ/SMH 期指跳空方向与市场恐慌贪婪情绪）
+
+### 二、指数点评
+（点评标普500、纳斯达克、道指及半导体 SMH 的关键支撑/阻力位与强弱分化）
+
+### 三、资金动向
+（解读 10Y美债收益率、美元指数 DXY、VIX 波动率及盘前 ETF 站上/跌破 VWAP 对科技成长股估值和买盘的含义）
+
+### 四、热点解读
+（结合新闻梳理 AI 芯片/科技巨头/宏观政策当前主线催化与领涨领跌逻辑）
+
+### 五、后市展望
+（给出今日 09:30 ET 开盘后的关键观察窗口与多空推演）
+
+### 六、风险提示
+（重点排查今日是否有 FOMC/CPI/非农/PCE 等宏观核弹日程及潜在诱多/踩踏风险）
+
+### 七、策略计划 (Strategy Plan)
+（明确给出 进攻 Risk-on / 均衡 Neutral / 防守 Risk-off 总姿态、建议总仓位上限、开盘前10分钟纪律及一条明确的失效触发条件；最后补充“建议仅供参考，不构成投资建议”。）
+
+---
+
+请直接输出中文报告内容，不要输出其他说明文字。
 """
 
         # A 股场景使用中文提示语
@@ -694,6 +874,8 @@ Output the report content directly, no extra commentary.
             overview.macro_snapshot,
             locale="en" if self.region == "us" else "zh",
         )
+        if self.region == "us":
+            macro_lines = list(macro_lines) + self._format_us_extended_briefing_lines(overview, locale="zh")
         
         # 按 region 决定是否包含涨跌统计和板块（美股无）
         stats_section = ""
@@ -726,11 +908,18 @@ Output the report content directly, no extra commentary.
             "hk": "港股",
             "us": "美股",
         }.get(self.region, self.region)
+        is_us_premarket = self.region == "us" and getattr(overview, "session", "closed") == "pre_market"
+        report_title = f"{overview.date} 美股盘前大盘风向晨报" if is_us_premarket else f"{overview.date} 大盘复盘"
+        summary_sentence = (
+            f"上一交易日{market_label}收盘整体呈现**{market_mood}**态势（当前处于美股盘前时段，请结合下方盘前 ETF 与宏观日历排雷）。"
+            if is_us_premarket
+            else f"今日{market_label}市场整体呈现**{market_mood}**态势。"
+        )
         strategy_summary = self.strategy.to_markdown_block()
-        report = f"""## {overview.date} 大盘复盘
+        report = f"""## {report_title}
 
 ### 一、市场总结
-今日{market_label}市场整体呈现**{market_mood}**态势。
+{summary_sentence}
 
 ### 二、主要指数
 {indices_text}

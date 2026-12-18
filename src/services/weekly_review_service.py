@@ -197,13 +197,25 @@ class WeeklyReviewService:
         # 3. Recent AI Signal Backtest Scoreboard (deduplicated to 1 window per analysis_history_id)
         bt_line = "\n3️⃣ *AI信号近期回测成绩单*：新策略样本积累中（满 1/5/10 个交易日后自动出胜率）"
         try:
+            from src.core.backtest_engine import BacktestEngine
+            from src.services.backtest_service import BacktestService
+
+            cfg_now = get_config()
             cutoff_dt = today - timedelta(days=21)
-            pref_window = int(getattr(get_config(), "backtest_eval_window_days", 10) or 10)
+            pref_window = int(getattr(cfg_now, "backtest_eval_window_days", 10) or 10)
+            entry_mode = BacktestEngine._normalize_entry_mode(
+                getattr(cfg_now, "backtest_entry_mode", "next_open")
+            )
+            eff_ver = BacktestService._effective_engine_version(
+                str(getattr(cfg_now, "backtest_engine_version", "v1")),
+                entry_mode,
+            )
             with self.db.get_session() as session:
                 all_rows = (
                     session.query(BacktestResult)
                     .filter(
                         BacktestResult.eval_status == "completed",
+                        BacktestResult.engine_version == eff_ver,
                         BacktestResult.analysis_date >= cutoff_dt,
                     )
                     .all()

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import replace as _dc_replace
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
@@ -216,11 +217,22 @@ class BacktestService:
                         )
                     )
                     continue
-                start_daily = self.stock_repo.get_start_daily(code=analysis.code, analysis_date=analysis_date)
+                is_premarket = self.repo.is_premarket_analysis(
+                    getattr(analysis, "context_snapshot", None)
+                )
+                # 盘前（如 08:45 ET）生成的作战报告针对的是当天（analysis_date）09:30 ET 开盘入场，
+                # 因此其信号前的已结算基准日线必须取 < analysis_date 的上一交易日，首根前向 K 线即为 analysis_date 当天。
+                anchor_date = (analysis_date - timedelta(days=1)) if is_premarket else analysis_date
+                start_daily = self.stock_repo.get_start_daily(code=analysis.code, analysis_date=anchor_date)
 
                 if start_daily is None or start_daily.close is None:
-                    self._try_fill_daily_data(code=analysis.code, analysis_date=analysis_date, eval_window_days=eval_window_days)
-                    start_daily = self.stock_repo.get_start_daily(code=analysis.code, analysis_date=analysis_date)
+                    fill_start = (anchor_date - timedelta(days=5)) if is_premarket else analysis_date
+                    self._try_fill_daily_data(
+                        code=analysis.code,
+                        analysis_date=fill_start,
+                        eval_window_days=eval_window_days + (5 if is_premarket else 0),
+                    )
+                    start_daily = self.stock_repo.get_start_daily(code=analysis.code, analysis_date=anchor_date)
 
                 if start_daily is None or start_daily.close is None:
                     insufficient += 1
@@ -259,6 +271,8 @@ class BacktestService:
                         ),
                     )
 
+                recorded_signal_date = analysis_date if is_premarket else start_daily.date
+
                 # 拆股/并股会在日线里留下 ±45% 以上的假跳变；这种窗口不能当真实收益回测。
                 if self._has_suspicious_jump(
                     forward_bars, reference_close=start_daily.close
@@ -268,13 +282,13 @@ class BacktestService:
                         "回测跳过疑似拆股/并股窗口: %s#%s %s",
                         analysis.code,
                         analysis.id,
-                        start_daily.date,
+                        recorded_signal_date,
                     )
                     results_to_save.append(
                         BacktestResult(
                             analysis_history_id=analysis.id,
                             code=analysis.code,
-                            analysis_date=start_daily.date,
+                            analysis_date=recorded_signal_date,
                             eval_window_days=int(eval_window_days),
                             engine_version=effective_engine_version,
                             eval_status="data_quality",
@@ -285,14 +299,31 @@ class BacktestService:
                     )
                     continue
 
+                signal_start_price = float(start_daily.close)
+                if is_premarket:
+                    premarket_ref = self.repo.parse_signal_reference_price(
+                        getattr(analysis, "context_snapshot", None),
+                        getattr(analysis, "raw_result", None),
+                    )
+                    if (
+                        premarket_ref is not None
+                        and abs(premarket_ref - signal_start_price) / signal_start_price <= 0.45
+                    ):
+                        signal_start_price = premarket_ref
+
+                effective_eval_config = (
+                    _dc_replace(eval_config, entry_mode="next_open")
+                    if (is_premarket and eval_config.entry_mode == "analysis_close")
+                    else eval_config
+                )
                 evaluation = BacktestEngine.evaluate_single(
                     operation_advice=analysis.operation_advice,
-                    analysis_date=start_daily.date,
-                    start_price=float(start_daily.close),
+                    analysis_date=recorded_signal_date,
+                    start_price=signal_start_price,
                     forward_bars=forward_bars,
                     stop_loss=analysis.stop_loss,
                     take_profit=analysis.take_profit,
-                    config=eval_config,
+                    config=effective_eval_config,
                 )
 
                 # 双轨归因：同一条分析、同一段行情，再判一次"校准前"的原始建议，

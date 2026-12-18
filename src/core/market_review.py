@@ -87,11 +87,21 @@ def run_market_review(
             review_report = market_analyzer.run_daily_review()
         
         if review_report:
+            is_us_premarket = False
+            if region == "us":
+                try:
+                    from src.core.trading_calendar import get_market_session
+
+                    is_us_premarket = get_market_session("us") == "pre_market"
+                except Exception:
+                    is_us_premarket = False
+            header_title = "🎯 美股盘前大盘风向晨报" if is_us_premarket else "🎯 大盘复盘"
+
             # 保存报告到文件
             date_str = datetime.now().strftime('%Y%m%d')
             report_filename = f"market_review_{date_str}.md"
             filepath = notifier.save_report_to_file(
-                f"# 🎯 大盘复盘\n\n{review_report}", 
+                f"# {header_title}\n\n{review_report}", 
                 report_filename
             )
             logger.info(f"大盘复盘报告已保存: {filepath}")
@@ -101,7 +111,7 @@ def run_market_review(
                 logger.info("合并推送模式：跳过大盘复盘单独推送，将在个股+大盘复盘后统一发送")
             elif send_notification and notifier.is_available():
                 # 添加标题
-                report_content = f"🎯 大盘复盘\n\n{review_report}"
+                report_content = f"{header_title}\n\n{review_report}"
 
                 success = notifier.send(report_content, email_send_to_all=True)
                 if success:

@@ -24,6 +24,7 @@ from sqlalchemy import desc, select
 
 from src.core.backtest_engine import BacktestEngine
 from src.core.trading_calendar import get_market_for_stock
+from src.repositories.backtest_repo import BacktestRepository
 from src.services.analysis_calibration_model import SmallCalibrationModel
 from src.services.backtest_service import BacktestService
 from src.storage import AnalysisHistory, BacktestResult, DatabaseManager
@@ -1408,7 +1409,10 @@ class AnalysisCalibrationService:
                 if getattr(backtest_row, "analysis_date", None)
                 else ""
             )
-            dedupe_key = (history_row.code, signal_day)
+            is_premarket = BacktestRepository.is_premarket_analysis(
+                getattr(history_row, "context_snapshot", None)
+            )
+            dedupe_key = (history_row.code, signal_day, is_premarket)
             if signal_day and dedupe_key in seen_signal_days:
                 skipped_duplicate += 1
                 continue

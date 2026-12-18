@@ -43,6 +43,7 @@ class _Signal:
     signal_date: date
     decision: str
     score: int
+    is_premarket: bool = False
 
 
 @dataclass
@@ -108,7 +109,8 @@ class PortfolioBacktestService:
             if decision not in {"buy", "hold", "sell"}:
                 decision = BacktestEngine.infer_direction_expected(row.operation_advice)
                 decision = {"up": "buy", "down": "sell"}.get(decision, "hold")
-            key = (canonical_stock_code(row.code), signal_date)
+            is_pre = BacktestRepository.is_premarket_analysis(row.context_snapshot)
+            key = (canonical_stock_code(row.code), signal_date, is_pre)
             if key in seen:
                 continue
             seen.add(key)
@@ -118,6 +120,7 @@ class PortfolioBacktestService:
                     signal_date=signal_date,
                     decision=decision,
                     score=int(payload.get("sentiment_score") or row.sentiment_score or 50),
+                    is_premarket=is_pre,
                 )
             )
         signals.sort(key=lambda item: (item.signal_date, -item.score, item.code))
@@ -174,7 +177,14 @@ class PortfolioBacktestService:
         exits_by_day: Dict[date, List[str]] = {}
         for signal in signals:
             code_bars = bars.get(signal.code, {})
-            exec_day = next((day for day in sorted(code_bars) if day > signal.signal_date), None)
+            exec_day = next(
+                (
+                    day
+                    for day in sorted(code_bars)
+                    if (day >= signal.signal_date if signal.is_premarket else day > signal.signal_date)
+                ),
+                None,
+            )
             if exec_day is None:
                 continue
             if signal.decision == "buy" and signal.score >= cfg.min_score:

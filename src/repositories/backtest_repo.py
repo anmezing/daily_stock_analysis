@@ -118,10 +118,11 @@ class BacktestRepository:
         deduped: List[AnalysisHistory] = []
         seen: set = set()
         for row in evaluable:
-            signal_day = self.parse_analysis_date_from_snapshot(
-                getattr(row, "context_snapshot", None)
-            ) or (row.created_at.date() if getattr(row, "created_at", None) else None)
-            key = (getattr(row, "code", None), signal_day)
+            snap_raw = getattr(row, "context_snapshot", None)
+            signal_day = self.parse_analysis_date_from_snapshot(snap_raw) or (
+                row.created_at.date() if getattr(row, "created_at", None) else None
+            )
+            key = (getattr(row, "code", None), signal_day, self.is_premarket_analysis(snap_raw))
             if key in seen:
                 continue
             seen.add(key)
@@ -303,7 +304,7 @@ class BacktestRepository:
 
         enhanced = payload.get("enhanced_context")
         if isinstance(enhanced, dict):
-            date_str = enhanced.get("date")
+            date_str = enhanced.get("analysis_date") or enhanced.get("date")
         else:
             date_str = None
         if not date_str:
@@ -318,3 +319,72 @@ class BacktestRepository:
             return datetime.strptime(str(date_str)[:10], "%Y-%m-%d").date()
         except (TypeError, ValueError):
             return None
+
+    @staticmethod
+    def is_premarket_analysis(context_snapshot: Optional[str]) -> bool:
+        """Return True if the analysis was produced before that trading day's regular session opened."""
+        if not context_snapshot:
+            return False
+        try:
+            payload = json.loads(context_snapshot)
+        except (TypeError, json.JSONDecodeError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+
+        enhanced = payload.get("enhanced_context") if isinstance(payload.get("enhanced_context"), dict) else {}
+        if enhanced.get("before_regular_open") is True or payload.get("before_regular_open") is True:
+            return True
+        if enhanced.get("before_regular_open") is False or payload.get("before_regular_open") is False:
+            return False
+
+        sess = str(enhanced.get("market_session") or payload.get("market_session") or "").strip().lower()
+        if sess == "pre_market":
+            return True
+        if sess in {"trading", "post_market"}:
+            return False
+
+        label = str(enhanced.get("session_label") or payload.get("session_label") or "")
+        return ("盘前" in label) or ("尚未开盘" in label)
+
+    @staticmethod
+    def parse_signal_reference_price(
+        context_snapshot: Optional[str],
+        raw_result: Optional[Any] = None,
+    ) -> Optional[float]:
+        """Extract the live pre-market / signal-time price anchor when stop/target were set."""
+        candidates: List[Any] = []
+        if isinstance(raw_result, dict):
+            candidates.append(raw_result.get("current_price"))
+        elif isinstance(raw_result, str) and raw_result.strip():
+            try:
+                parsed_raw = json.loads(raw_result)
+                if isinstance(parsed_raw, dict):
+                    candidates.append(parsed_raw.get("current_price"))
+            except (TypeError, ValueError):
+                pass
+
+        if context_snapshot:
+            try:
+                payload = json.loads(context_snapshot)
+                if isinstance(payload, dict):
+                    enhanced = payload.get("enhanced_context") if isinstance(payload.get("enhanced_context"), dict) else {}
+                    ext = enhanced.get("extended_session") or payload.get("extended_session") or {}
+                    if isinstance(ext, dict):
+                        candidates.extend([ext.get("premarket_price"), ext.get("effective_price")])
+                    rt = enhanced.get("realtime") or payload.get("realtime_quote") or payload.get("realtime_quote_raw") or {}
+                    if isinstance(rt, dict):
+                        candidates.append(rt.get("price"))
+            except (TypeError, ValueError):
+                pass
+
+        for val in candidates:
+            if val is None or isinstance(val, bool):
+                continue
+            try:
+                num = float(val)
+                if num > 0 and num == num and num not in (float("inf"), float("-inf")):
+                    return num
+            except (TypeError, ValueError):
+                continue
+        return None

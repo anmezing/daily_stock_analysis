@@ -354,8 +354,8 @@ class TelegramSender:
         # Step 3: protect valid http(s) markdown links only
         result = re.sub(r'\[([^\]]+)\]\((https?://[^)\s]+)\)', _save_link, result)
 
-        # Step 4: escape stray '[' outside valid links and code spans
-        result = result.replace('[', '\\[')
+        # Step 4: escape stray unescaped '[' outside valid links and code spans (avoid turning '\[' into '\\[')
+        result = re.sub(r'(?<!\\)\[', r'\\[', result)
 
         # Step 5: restore links then code blocks
         for i, link in enumerate(saved_links):

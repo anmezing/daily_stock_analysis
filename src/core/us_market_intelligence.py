@@ -45,6 +45,7 @@ _MACRO_CAL_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _FG_CACHE: Tuple[float, Dict[str, Any]] = (0.0, {})
 _FH_KEY_IDX: int = 0
 _FH_KEY_COOLDOWN: Dict[str, float] = {}
+_ALPACA_5M_COOLDOWN_UNTIL: float = 0.0
 
 # Published Federal Reserve FOMC Rate Decision announcement days (14:00 ET)
 _FOMC_DECISION_DATES = {
@@ -114,12 +115,13 @@ _US_SECTOR_MAP: Dict[str, Tuple[str, str]] = {
 
 def clear_us_intelligence_caches() -> None:
     """Clear module-level caches (used by unit tests)."""
-    global _FG_CACHE
+    global _FG_CACHE, _ALPACA_5M_COOLDOWN_UNTIL
     with _CACHE_LOCK:
         _INST_CACHE.clear()
         _MACRO_CAL_CACHE.clear()
         _FH_KEY_COOLDOWN.clear()
         _FG_CACHE = (0.0, {})
+        _ALPACA_5M_COOLDOWN_UNTIL = 0.0
 
 
 def _safe_float(val: Any) -> Optional[float]:
@@ -419,8 +421,21 @@ def fetch_finnhub_institutional_signals(
 
 
 # ---------------------------------------------------------------------------
-# 2. Alpaca Markets Free Real-Time Extended 5m Bars (Dual-Source Redundancy)
+# 2. Alpaca Markets Free Real-Time Extended 5m Bars (Primary When Configured)
 # ---------------------------------------------------------------------------
+
+def has_alpaca_credentials() -> bool:
+    """Return True when valid string ALPACA_API_KEY + ALPACA_API_SECRET are configured and not cooling down."""
+    if time.time() < _ALPACA_5M_COOLDOWN_UNTIL:
+        return False
+    try:
+        from data_provider.alpaca_fetcher import _resolve_alpaca_credentials
+
+        key, secret = _resolve_alpaca_credentials()
+        return bool(key and secret)
+    except Exception:
+        return False
+
 
 def fetch_alpaca_5m_bars(
     stock_code: str,
@@ -430,19 +445,23 @@ def fetch_alpaca_5m_bars(
     lookback_days: int = 14,
 ) -> Optional[pd.DataFrame]:
     """Fetch extended-hours 5-minute OHLCV bars from Alpaca Data API v2 (IEX free feed)."""
+    global _ALPACA_5M_COOLDOWN_UNTIL
+
     sym = canonical_stock_code(stock_code)
     if not sym or not is_us_stock_code(sym):
         return None
 
-    key = (api_key or "").strip()
-    secret = (api_secret or "").strip()
+    explicit_creds = bool(isinstance(api_key, str) and api_key.strip() and isinstance(api_secret, str) and api_secret.strip())
+    if not explicit_creds and time.time() < _ALPACA_5M_COOLDOWN_UNTIL:
+        return None
+
+    key = api_key.strip() if isinstance(api_key, str) else ""
+    secret = api_secret.strip() if isinstance(api_secret, str) else ""
     if not (key and secret):
         try:
-            from src.config import get_config
+            from data_provider.alpaca_fetcher import _resolve_alpaca_credentials
 
-            cfg = get_config()
-            key = (getattr(cfg, "alpaca_api_key", None) or "").strip()
-            secret = (getattr(cfg, "alpaca_api_secret", None) or "").strip()
+            key, secret = _resolve_alpaca_credentials()
         except Exception:
             return None
     if not (key and secret):
@@ -455,7 +474,7 @@ def fetch_alpaca_5m_bars(
         "APCA-API-SECRET-KEY": secret,
         "Accept": "application/json",
     }
-    params = {
+    base_params: Dict[str, Any] = {
         "timeframe": "5Min",
         "start": start_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "end": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -464,17 +483,39 @@ def fetch_alpaca_5m_bars(
         "feed": "iex",
     }
     try:
-        resp = requests.get(
-            f"{_ALPACA_DATA_URL}/stocks/{sym}/bars",
-            headers=headers,
-            params=params,
-            timeout=8,
-        )
-        if resp.status_code != 200:
-            logger.debug("[Alpaca] %s 5m bars HTTP %s", sym, resp.status_code)
-            return None
-        payload = resp.json() or {}
-        bars = payload.get("bars") or []
+        bars: List[Dict[str, Any]] = []
+        page_token: Optional[str] = None
+        for _ in range(2):
+            params = dict(base_params)
+            if page_token:
+                params["page_token"] = page_token
+            resp = requests.get(
+                f"{_ALPACA_DATA_URL}/stocks/{sym}/bars",
+                headers=headers,
+                params=params,
+                timeout=8,
+            )
+            if resp.status_code == 429:
+                if not explicit_creds:
+                    _ALPACA_5M_COOLDOWN_UNTIL = time.time() + 60.0
+                logger.warning("[Alpaca] %s 5m bars 触发限流 (429)，冷却 60s 并切换备用源", sym)
+                return None
+            if resp.status_code == 401:
+                if not explicit_creds:
+                    _ALPACA_5M_COOLDOWN_UNTIL = time.time() + 1800.0
+                logger.warning("[Alpaca] API 凭证认证失败 (401)，冷却 30m 并切换备用源")
+                return None
+            if resp.status_code != 200:
+                logger.debug("[Alpaca] %s 5m bars HTTP %s", sym, resp.status_code)
+                return None
+            payload = resp.json() or {}
+            chunk = payload.get("bars") or []
+            if isinstance(chunk, list):
+                bars.extend(b for b in chunk if isinstance(b, dict))
+            page_token = payload.get("next_page_token")
+            if not page_token:
+                break
+
         if not bars:
             return None
         rows = []

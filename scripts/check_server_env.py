@@ -519,6 +519,15 @@ def check_runtime(values: Dict[str, str], report: Report) -> None:
         )
         if values.get("AGENT_ARCH", "").strip().lower() == "multi":
             report.add("INFO", "AGENT_ARCH", "multi 需要更长时间与更多 LLM 调用", "首轮用 single 更容易定位瓶颈。")
+    else:
+        skills_list = [s for s in split_list(values.get("AGENT_SKILLS", "")) if s.lower() != "all"]
+        if skills_list:
+            report.add(
+                "WARN",
+                "AGENT_SKILLS",
+                f"AGENT_MODE=false 但配置了具体策略（{', '.join(skills_list)}），运行时仍会自动强制启用 Agent 模式",
+                "想走快速、强数值校验的标准分析链，请把 AGENT_SKILLS= 留空。",
+            )
 
     windows = values.get("BACKTEST_EXTRA_WINDOWS", "").strip()
     if windows:

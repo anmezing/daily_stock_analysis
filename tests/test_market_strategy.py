@@ -86,6 +86,51 @@ class TestMarketAnalyzerStrategyPrompt(unittest.TestCase):
         self.assertIn("港股跨市场联动复盘策略", prompt)
         self.assertIn("港股暂无统一涨跌家数统计", prompt)
 
+    def test_us_premarket_zh_prompt_and_index_table_injection(self):
+        from types import SimpleNamespace
+        from src.market_analyzer import MarketIndex
+
+        analyzer = MarketAnalyzer(region="us")
+        analyzer.config = SimpleNamespace(report_language="zh")
+        overview = MarketOverview(
+            date="2026-12-18",
+            session="pre_market",
+            indices=[MarketIndex(code="SPX", name="标普500", current=6050.0, change_pct=0.82)],
+            us_extended_context={
+                "indices": {"SPY": {"price": 606.5, "change_pct": 0.45, "is_premarket": True, "above_vwap": True}},
+                "fear_greed": {"score": 68.0, "label_zh": "偏向贪婪"},
+                "macro_calendar": {"warning_banner": "⚠️ 【今日重磅宏观日】14:00 ET 美联储 FOMC 利率决议"},
+            },
+        )
+        prompt = analyzer._build_review_prompt(overview, [])
+        self.assertIn("简体中文", prompt)
+        self.assertIn("美股盘前大盘风向与宏观排雷晨报", prompt)
+        self.assertIn("SPY $606.5 (+0.45%) [盘前] 站上VWAP", prompt)
+        self.assertIn("68.0/100 (偏向贪婪)", prompt)
+        self.assertIn("美联储 FOMC 利率决议", prompt)
+
+        injected = analyzer._inject_data_into_review(
+            "## 2026-12-18 美股盘前大盘风向与宏观排雷晨报\n\n### 一、市场总结\n盘前偏暖。\n\n### 二、指数点评\n纳指领跑。\n\n### 三、资金动向\n美债平稳。",
+            overview,
+        )
+        self.assertIn("| 标普500 | 6050.00 | + +0.82% |", injected)
+
+        # English mode also injects index table under "### 2. Index Commentary"
+        analyzer.config = SimpleNamespace(report_language="en")
+        prompt_en = analyzer._build_review_prompt(overview, [])
+        self.assertIn("US Pre-Market Briefing", prompt_en)
+        injected_en = analyzer._inject_data_into_review(
+            "## 2026-12-18 US Pre-Market Briefing\n\n### 1. Market Summary\nFirm.\n\n### 📈 2. Index Commentary\nSPX steady.\n\n### 3. Fund Flows\nCalm.",
+            overview,
+        )
+        self.assertIn("| 标普500 | 6050.00 | + +0.82% |", injected_en)
+
+        # LLM-unavailable fallback template in pre_market must NOT claim today's market already closed
+        tpl = analyzer._generate_template_review(overview, [])
+        self.assertIn("美股盘前大盘风向晨报", tpl)
+        self.assertIn("上一交易日美股收盘", tpl)
+        self.assertIn("SPY $606.5 (+0.45%) [盘前]", tpl)
+
 
 class TestMarketReviewRegionResolution(unittest.TestCase):
     def test_compute_effective_region_supports_hk(self):

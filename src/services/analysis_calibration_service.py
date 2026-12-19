@@ -18,7 +18,7 @@ import logging
 import math
 import time
 from dataclasses import asdict, dataclass
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from sqlalchemy import desc, select
 
@@ -807,17 +807,18 @@ class AnalysisCalibrationService:
             ),
         )
 
-        # 横截面中位数作为"市场基准"的替代：同一信号日所有标的的收益中位数。
-        # 用它做超额收益标签，可以抵掉大盘涨跌，避免牛市里几乎全是 buy。
-        returns_by_date: Dict[str, List[float]] = {}
+        # 横截面中位数作为"市场基准"的替代：同一信号日、同一时段（盘前[T..T+9] vs 盘后[T+1..T+10]）所有标的的收益中位数。
+        # 用它做超额收益标签，可以抵掉大盘涨跌，避免牛市里几乎全是 buy，也避免盘前/盘后错位一天互相污染基准。
+        returns_by_cohort: Dict[Tuple[str, bool], List[float]] = {}
         for row in ordered_rows:
             day = str(row.get("analysis_date") or "")
             ret = row.get("stock_return_pct")
             if day and ret is not None:
-                returns_by_date.setdefault(day, []).append(float(ret))
-        median_by_date = {
-            day: _median(values)
-            for day, values in returns_by_date.items()
+                cohort_key = (day, bool(row.get("is_premarket")))
+                returns_by_cohort.setdefault(cohort_key, []).append(float(ret))
+        median_by_date: Dict[Any, float] = {
+            cohort_key: _median(values)
+            for cohort_key, values in returns_by_cohort.items()
             if len(values) >= 3
         }
 
@@ -855,9 +856,9 @@ class AnalysisCalibrationService:
         self,
         row: Dict[str, Any],
         *,
-        median_by_date: Optional[Dict[str, float]] = None,
+        median_by_date: Optional[Dict[Any, float]] = None,
     ) -> Optional[str]:
-        """标签用**超额收益**（个股收益 − 同日横截面中位数）。
+        """标签用**超额收益**（个股收益 − 同日同时段横截面中位数）。
 
         直接用绝对收益会在趋势市里把绝大多数样本判成 buy，
         基线准确率被抬高、模型学不到任何东西。
@@ -867,7 +868,9 @@ class AnalysisCalibrationService:
             excess = float(stock_return_pct)
             if median_by_date:
                 day = str(row.get("analysis_date") or "")
-                benchmark = median_by_date.get(day)
+                benchmark = median_by_date.get((day, bool(row.get("is_premarket"))))
+                if benchmark is None:
+                    benchmark = median_by_date.get(day)
                 if benchmark is not None:
                     excess -= float(benchmark)
             if excess >= self.learning_label_band_pct:
@@ -1486,6 +1489,7 @@ class AnalysisCalibrationService:
                     ),
                     "window_days": int(backtest_row.eval_window_days or 0),
                     "evaluated_at_ts": backtest_row.evaluated_at.timestamp() if backtest_row.evaluated_at else 0.0,
+                    "is_premarket": bool(is_premarket),
                     "context_payload": context_payload,
                 }
             )

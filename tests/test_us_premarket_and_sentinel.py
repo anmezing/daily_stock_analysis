@@ -1894,6 +1894,535 @@ class TestPositionTrackerSentinelAndTelegramClosedLoop(unittest.TestCase):
              patch("src.core.trading_calendar.is_market_open", side_effect=lambda m, dt: dt.weekday() < 5):
             self.assertEqual(svc_ultra._resolve_market_news_window_days("us"), 2)
 
+    def test_intraday_audit_fixes_finnhub_code_query_cleanup_news_dedup_and_postmarket(self) -> None:
+        from data_provider.realtime_types import RealtimeSource, UnifiedRealtimeQuote
+        from scripts.check_server_env import Report as EnvReport, check_schedule
+        from src.analyzer import AnalysisResult, GeminiAnalyzer
+        from src.core.pipeline import StockAnalysisPipeline
+        from src.search_service import (
+            FinnhubNewsProvider,
+            SearchResponse,
+            SearchResult,
+            SearchService,
+            _clean_stock_name_for_search,
+        )
+        from src.services.intraday_sentinel_service import _matches_breaking_keyword
+        from src.services.system_config_service import SystemConfigService
+        from src.stock_analyzer import StockTrendAnalyzer
+
+        # 1) Broker share-class / ADR / '-C' suffix sanitization
+        self.assertEqual(_clean_stock_name_for_search("META PLATFORMS INC-CLASS A"), "META PLATFORMS")
+        self.assertEqual(_clean_stock_name_for_search("TAIWAN SEMICONDUCTOR-SP ADR"), "TAIWAN SEMICONDUCTOR")
+        self.assertEqual(_clean_stock_name_for_search("ASML HOLDING NV-NY REG SHS"), "ASML HOLDING")
+        self.assertEqual(_clean_stock_name_for_search("DELL TECHNOLOGIES -C"), "DELL TECHNOLOGIES")
+        self.assertEqual(_clean_stock_name_for_search("COCA-COLA CO"), "COCA-COLA")
+
+        # 2) search_stock_news forwards stock_code to FinnhubNewsProvider & skips Finnhub on 'market' / A-share
+        svc_free = SearchService(
+            finnhub_keys=["fh-test-key"],
+            rss_news_enabled=True,
+            searxng_public_instances_enabled=False,
+            news_max_age_days=1,
+            news_strategy_profile="ultra_short",
+        )
+        today_us = date(2026, 12, 18)
+        # 2026-12-18 15:00 UTC = 10:00 ET
+        ts_10am_et = int(datetime(2026, 12, 18, 15, 0, tzinfo=ZoneInfo("UTC")).timestamp())
+        fh_payload = [
+            {
+                "datetime": ts_10am_et,
+                "headline": "Dell Technologies announces new AI server contract",
+                "summary": "Enterprise order book expands",
+                "url": "https://example.com/dell-ai",
+                "source": "Reuters",
+            }
+        ]
+        mock_fh_resp = MagicMock(status_code=200)
+        mock_fh_resp.json.return_value = fh_payload
+        mock_fh_resp.raise_for_status.return_value = None
+
+        with patch("src.search_service.requests.get", return_value=mock_fh_resp) as mock_get, \
+             patch("src.core.trading_calendar.get_market_today", return_value=today_us):
+            dell_news = svc_free.search_stock_news("DELL", "DELL TECHNOLOGIES -C", max_results=2)
+            self.assertTrue(dell_news.success)
+            self.assertEqual(dell_news.provider, "FinnhubNews")
+            self.assertEqual(len(dell_news.results), 1)
+            self.assertEqual(dell_news.results[0].published_ts, float(ts_10am_et))
+            self.assertNotIn(" -C", dell_news.query)
+            # Only Finnhub was called; GoogleNewsRSS was NOT hit!
+            self.assertEqual(mock_get.call_count, 1)
+            self.assertEqual(mock_get.call_args.kwargs["params"]["symbol"], "DELL")
+
+        self.assertIsNone(FinnhubNewsProvider._to_finnhub_symbol("market"))
+        self.assertIsNone(FinnhubNewsProvider._to_finnhub_symbol("600519"))
+
+        # 3) Word-boundary breaking-news matcher & full-batch / pre-report dedup
+        self.assertFalse(_matches_breaking_keyword("Morgan Stanley Bank reiterates neutral view on memory"))
+        self.assertFalse(_matches_breaking_keyword("Federal highway broadband commission upbeat on demand"))
+        self.assertTrue(_matches_breaking_keyword("US Commerce Dept imposes new chip export ban"))
+        self.assertTrue(_matches_breaking_keyword("Micron misses Q2 guidance in 8-K filing"))
+
+        res_mu = AnalysisResult(
+            code="MU",
+            name="MICRON TECHNOLOGY INC",
+            sentiment_score=45,
+            trend_prediction="震荡偏空",
+            operation_advice="观望",
+            decision_type="hold",
+            dashboard={"battle_plan": {"intraday_watch": {"playbook_mode": "wait_watch", "breakout_buy": 819.0}}},
+            success=True,
+        )
+        self.sentinel.register_analysis_watch(
+            "MU",
+            "MICRON TECHNOLOGY INC",
+            res_mu,
+            trading_day="2026-12-18",
+            known_headlines=["Pre-market MU guidance recap already in morning report"],
+        )
+        state = self.sentinel._load_state(trading_day="2026-12-18")
+        reg_ts = float(state["watches"]["MU"]["registered_ts"])
+
+        batch_resp = SearchResponse(
+            query="MU stock latest news",
+            results=[
+                SearchResult(
+                    title="Pre-market MU guidance recap already in morning report",
+                    snippet="guidance",
+                    url="https://a.com/1",
+                    source="Yahoo",
+                    published_date="2026-12-18",
+                    published_ts=reg_ts + 10.0,
+                ),
+                SearchResult(
+                    title="Earlier morning MU upgrade published before report",
+                    snippet="upgrade",
+                    url="https://a.com/2",
+                    source="CNBC",
+                    published_date="2026-12-18",
+                    published_ts=reg_ts - 600.0,
+                ),
+                SearchResult(
+                    title="Fresh intraday MU 8-K contract announcement #1",
+                    snippet="contract",
+                    url="https://a.com/3",
+                    source="Reuters",
+                    published_date="2026-12-18",
+                    published_ts=reg_ts + 300.0,
+                ),
+                SearchResult(
+                    title="Same-batch syndicated MU contract story #2",
+                    snippet="contract",
+                    url="https://a.com/4",
+                    source="Bloomberg",
+                    published_date="2026-12-18",
+                    published_ts=reg_ts + 305.0,
+                ),
+            ],
+            provider="FinnhubNews",
+            success=True,
+        )
+        real_cfg = Config(stock_list=["MU"], finnhub_api_keys=["fh-key"])
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=real_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=today_us), \
+             patch("src.search_service.SearchService.search_stock_news", return_value=batch_resp):
+            first_hit = self.sentinel._check_breaking_headline(
+                "MU", "MICRON TECHNOLOGY INC", state, allow_quota_search=False
+            )
+            self.assertIsNotNone(first_hit)
+            self.assertIn("Fresh intraday MU 8-K contract announcement #1", first_hit)
+            # Second call on the same batch returns None (no drip-feeding of story #2!)
+            second_hit = self.sentinel._check_breaking_headline(
+                "MU", "MICRON TECHNOLOGY INC", state, allow_quota_search=False
+            )
+            self.assertIsNone(second_hit)
+
+        # 4) Post-market (16:20 ET) Alpaca IEX quote must NOT overwrite settled SIP full-day volume,
+        #    and post-market prompt renders 收盘价 + 盘后最新价 vs regular close
+        pipe = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+        pipe.config = Config(stock_list=["NVDA"], enable_realtime_technical_indicators=True)
+        pipe.search_service = None
+        pipe.fetcher_manager = MagicMock()
+        settled_df = pd.DataFrame(
+            [
+                {
+                    "code": "NVDA",
+                    "date": date(2026, 11, 20) + timedelta(days=i),
+                    "open": 135.0,
+                    "high": 138.0,
+                    "low": 134.0,
+                    "close": 136.0,
+                    "volume": 40_000_000,
+                    "amount": 5_440_000_000.0,
+                    "pct_chg": 0.5,
+                }
+                for i in range(28)
+            ]
+            + [
+                {
+                    "code": "NVDA",
+                    "date": today_us,
+                    "open": 136.0,
+                    "high": 141.0,
+                    "low": 135.5,
+                    "close": 140.0,
+                    "volume": 48_000_000,
+                    "amount": 6_720_000_000.0,
+                    "pct_chg": 2.94,
+                }
+            ]
+        )
+        alpaca_iex_quote = UnifiedRealtimeQuote(
+            code="NVDA",
+            name="NVIDIA",
+            source=RealtimeSource.ALPACA,
+            price=140.0,
+            open_price=136.0,
+            high=141.0,
+            low=135.5,
+            pre_close=136.0,
+            change_pct=2.94,
+            volume=1_100_000,  # ~2.3% IEX-only share
+            amount=154_000_000.0,
+        )
+        with patch("src.core.pipeline.get_market_now", return_value=datetime(2026, 12, 18, 16, 20, tzinfo=ZoneInfo("America/New_York"))), \
+             patch("src.core.pipeline.is_market_open", return_value=True):
+            aug_df = pipe._augment_historical_with_realtime(settled_df, alpaca_iex_quote, "NVDA")
+            self.assertEqual(int(aug_df.iloc[-1]["volume"]), 48_000_000)
+            trend_res = StockTrendAnalyzer().analyze(aug_df, "NVDA")
+            ext_post = {
+                "status": "ok",
+                "prev_regular_close": 136.0,
+                "has_regular": True,
+                "regular_price": 140.0,
+                "intraday_vwap": 138.8,
+                "above_intraday_vwap": True,
+                "intraday_rvol": 1.2,
+                "has_postmarket": True,
+                "postmarket_price": 142.8,
+                "postmarket_last_time_et": "16:20",
+                "postmarket_change_pct": 5.0,  # vs yesterday 136.0, whereas vs regular 140.0 is +2.00%
+            }
+            enhanced_post = pipe._enhance_context(
+                {
+                    "code": "NVDA",
+                    "date": "2026-12-18",
+                    "today": settled_df.iloc[-1].to_dict(),
+                    "yesterday": settled_df.iloc[-2].to_dict(),
+                    "history": settled_df.to_dict("records"),
+                },
+                alpaca_iex_quote,
+                None,
+                trend_res,
+                "NVIDIA",
+                extended_session=ext_post,
+                position_context={"symbol": "NVDA", "status": "flat", "has_position": False},
+                market_session="post_market",
+                before_regular_open=False,
+            )
+        self.assertEqual(int(enhanced_post["today"]["volume"]), 48_000_000)
+        self.assertAlmostEqual(float(enhanced_post["volume_change_ratio"]), 1.2, places=2)
+
+        analyzer_inst = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        post_prompt = analyzer_inst._format_prompt(enhanced_post, "NVIDIA")
+        self.assertIn("| 收盘价 | 140.00 美元 |", post_prompt)
+        self.assertNotIn("最新价（分析时点快照，非收盘价）", post_prompt)
+        self.assertIn("今日常规盘收盘价", post_prompt)
+        self.assertIn("142.80 美元（较今日收盘 +2.00%）", post_prompt)
+
+        # 5) Multi-time SCHEDULE_TIME validation in check_server_env & SystemConfigService
+        rep_ok = EnvReport()
+        check_schedule({"SCHEDULE_ENABLED": "false", "SCHEDULE_TIME": "08:45,16:20"}, rep_ok)
+        self.assertEqual(rep_ok.by_level("ERROR"), [])
+
+        rep_bad = EnvReport()
+        check_schedule({"SCHEDULE_ENABLED": "false", "SCHEDULE_TIME": "08:45,25:70"}, rep_bad)
+        self.assertEqual(len(rep_bad.by_level("ERROR")), 1)
+
+        issues_ok = SystemConfigService._validate_value(
+            "SCHEDULE_TIME",
+            "08:45,16:20",
+            {"data_type": "time", "validation": {"pattern": r"^([01]\d|2[0-3]):[0-5]\d(\s*[,，]\s*([01]\d|2[0-3]):[0-5]\d)*$"}},
+        )
+        self.assertEqual(issues_ok, [])
+        # Generic single-time schema without multi-time validation.pattern rejects comma-separated values
+        issues_single = SystemConfigService._validate_value(
+            "OTHER_TIME",
+            "08:45,16:20",
+            {"data_type": "time", "validation": {}},
+        )
+        self.assertEqual(len(issues_single), 1)
+
+    def test_adversarial_audit_postmarket_and_search_edge_cases(self):
+        """Regression tests for zero-bias adversarial audit findings (P0-1/P0-2/P1-1..P1-9/P2-1..P2-4)."""
+        from datetime import date, datetime, timedelta
+        from zoneinfo import ZoneInfo
+        import pandas as pd
+        from data_provider.realtime_types import RealtimeSource, UnifiedRealtimeQuote
+        from src.config import Config
+        from src.core.pipeline import StockAnalysisPipeline
+        from src.core.trade_plan import build_trade_plan
+        from src.repositories.backtest_repo import BacktestRepository
+        from src.search_service import (
+            FinnhubNewsProvider,
+            SearchResponse,
+            SearchResult,
+            SearchService,
+            _clean_stock_name_for_search,
+        )
+        from src.services.intraday_sentinel_service import _matches_breaking_keyword
+
+        # 1) P1-3 & P1-4: Slash/ampersand/HKEX name cleaning & Finnhub symbol edge cases
+        self.assertEqual(_clean_stock_name_for_search("RE/MAX HOLDINGS INC"), "RE/MAX HOLDINGS")
+        self.assertEqual(_clean_stock_name_for_search("NOVO NORDISK A/S-SPONS ADR"), "NOVO NORDISK")
+        self.assertEqual(_clean_stock_name_for_search("JPMORGAN CHASE & CO"), "JPMORGAN CHASE")
+        self.assertEqual(_clean_stock_name_for_search("MERCK & CO INC"), "MERCK")
+        self.assertEqual(_clean_stock_name_for_search("AT&T INC"), "AT&T")
+        self.assertEqual(_clean_stock_name_for_search("WALT DISNEY CO/THE"), "WALT DISNEY")
+        self.assertEqual(_clean_stock_name_for_search("BAIDU INC/CAYMAN ISL-A"), "BAIDU")
+        self.assertEqual(_clean_stock_name_for_search("美团-W"), "美团")
+        self.assertEqual(_clean_stock_name_for_search("阿里巴巴-SW"), "阿里巴巴")
+
+        self.assertEqual(FinnhubNewsProvider._to_finnhub_symbol("BRK-B"), "BRK.B")
+        self.assertEqual(FinnhubNewsProvider._to_finnhub_symbol("00700.HK"), "0700.HK")
+        self.assertEqual(FinnhubNewsProvider._to_finnhub_symbol("HKD"), "HKD")
+        self.assertIsNone(FinnhubNewsProvider._to_finnhub_symbol("^GSPC"))
+        self.assertIsNone(FinnhubNewsProvider._to_finnhub_symbol("SPX"))
+        self.assertIsNone(FinnhubNewsProvider._to_finnhub_symbol("SS600519"))
+        self.assertIsNone(FinnhubNewsProvider._to_finnhub_symbol("NASDAQ:NVDA"))
+        self.assertTrue(SearchService._is_foreign_stock("BRK-B"))
+        self.assertTrue(SearchService._is_foreign_stock("0700.HK"))
+
+        # 2) P1-2: FinnhubNewsProvider (supports_stock_lookup=True) skipped in search_stock_events
+        svc = SearchService(
+            finnhub_keys=["fh-test"],
+            rss_news_enabled=True,
+            searxng_public_instances_enabled=False,
+        )
+        with patch.object(FinnhubNewsProvider, "search") as mock_fh_events, \
+             patch("src.search_service.RSSNewsProvider.search", return_value=SearchResponse(
+                 query="NVDA (earnings report)",
+                 results=[SearchResult(title="NVDA earnings", snippet="Q4", url="https://x.com/e", source="RSS")],
+                 provider="GoogleNewsRSS",
+                 success=True,
+             )):
+            ev_resp = svc.search_stock_events("NVDA", "NVIDIA CORP")
+            self.assertTrue(ev_resp.success)
+            self.assertEqual(ev_resp.provider, "GoogleNewsRSS")
+            mock_fh_events.assert_not_called()
+
+        # 3) P2-3: Clickbait / boilerplate breaking-keyword exclusions
+        self.assertFalse(_matches_breaking_keyword("Don't Miss These 3 AI Stocks"))
+        self.assertFalse(_matches_breaking_keyword("Unusual options contracts volume in NVDA"))
+        self.assertFalse(_matches_breaking_keyword("Company expands cloud product offerings"))
+        self.assertTrue(_matches_breaking_keyword("Company announces $500M secondary offering"))
+        self.assertTrue(_matches_breaking_keyword("NVDA Q4 EPS missed consensus"))
+
+        # 4) P0-2: build_trade_plan at 16:20 ET post_market must NOT resurrect 08:45 ET morning premarket_high gap_and_go!
+        hist_rows = [
+            {
+                "date": (date(2026, 11, 20) + timedelta(days=i)).isoformat(),
+                "open": 100.0,
+                "high": 102.0,
+                "low": 98.0,
+                "close": 100.0,
+                "volume": 10_000_000,
+            }
+            for i in range(25)
+        ]
+        stale_pm_ext = {
+            "status": "ok",
+            "session_date": "2026-12-18",
+            "prev_regular_close": 100.0,
+            "has_premarket": True,
+            "premarket_price": 106.0,
+            "premarket_high": 107.0,
+            "premarket_low": 104.5,
+            "premarket_change_pct": 6.0,
+            "has_regular": True,
+            "regular_price": 99.0,  # Faded during regular hours!
+            "has_postmarket": True,
+            "postmarket_price": 99.2,
+            "effective_price": 99.2,
+        }
+        plan_post = build_trade_plan(
+            {
+                "code": "NVDA",
+                "market": "us",
+                "market_session": "post_market",
+                "before_regular_open": False,
+                "today": {"close": 99.0, "high": 106.5, "low": 98.5},
+                "history": hist_rows,
+                "extended_session": stale_pm_ext,
+                "position_context": {"status": "flat", "has_position": False},
+            }
+        )
+        self.assertNotEqual(
+            (plan_post.get("intraday_watch_rules") or {}).get("playbook_mode"),
+            "gap_and_go",
+        )
+        self.assertNotAlmostEqual(
+            float((plan_post.get("intraday_watch_rules") or {}).get("breakout_buy") or 0.0),
+            107.16,
+            places=1,
+        )
+
+        # 5) P0-1 & P1-1: Unsettled T-1 daily table at 16:20 ET with Alpaca IEX quote must NOT score fake SHRINK_VOLUME_DOWN!
+        today_us = date(2026, 12, 18)
+        t_minus_1_df = pd.DataFrame(
+            [
+                {
+                    "code": "NVDA",
+                    "date": date(2026, 11, 18) + timedelta(days=i),
+                    "open": 135.0,
+                    "high": 138.0,
+                    "low": 134.0,
+                    "close": 136.0,
+                    "volume": 45_000_000,
+                    "amount": 6_120_000_000.0,
+                    "pct_chg": 0.4,
+                }
+                for i in range(25)
+            ]
+        )  # Last row is 2026-12-12 (< 2026-12-18, simulating unsettled T-1 DB)
+        alpaca_pullback_q = UnifiedRealtimeQuote(
+            code="NVDA",
+            name="NVIDIA",
+            source=RealtimeSource.ALPACA,
+            price=134.5,  # Down today
+            open_price=136.2,
+            high=136.8,
+            low=134.0,
+            pre_close=136.0,
+            change_pct=-1.10,
+            volume=950_000,  # Tiny ~2.1% IEX-only volume!
+            amount=127_000_000.0,
+        )
+        from src.enums import ReportType
+        from src.stock_analyzer import StockTrendAnalyzer
+
+        pipe = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+        pipe.config = Config(stock_list=["NVDA"], enable_realtime_technical_indicators=True, enable_realtime_quote=True)
+        pipe.fetcher_manager = MagicMock()
+        pipe.db = MagicMock()
+        pipe.trend_analyzer = StockTrendAnalyzer()
+        pipe.search_service = None
+        pipe.benchmark_service = MagicMock()
+        pipe.benchmark_service.snapshot.return_value = {}
+        pipe.calibration_service = None
+        pipe.analyzer = MagicMock()
+        pipe.analyzer.is_available.return_value = False
+        pipe.fetcher_manager.get_realtime_quote.return_value = alpaca_pullback_q
+        pipe.fetcher_manager.get_chip_distribution.return_value = None
+        pipe.fetcher_manager.get_fundamental_context.return_value = {}
+        pipe.fetcher_manager.get_us_extended_session.return_value = {"status": "unavailable"}
+        pipe.fetcher_manager.get_us_options_positioning.return_value = {}
+        pipe.fetcher_manager.get_us_macro_and_index_context.return_value = {}
+        pipe.fetcher_manager.get_us_institutional_signals.return_value = {}
+        pipe.fetcher_manager.get_us_social_sentiment.return_value = {}
+        fake_bars = [SimpleNamespace(to_dict=lambda row=r: dict(row)) for r in t_minus_1_df.to_dict("records")]
+        pipe.db.get_data_range.return_value = fake_bars
+        pipe.db.get_analysis_context.return_value = {
+            "code": "NVDA",
+            "date": "2026-12-12",
+            "today": t_minus_1_df.iloc[-1].to_dict(),
+            "yesterday": t_minus_1_df.iloc[-2].to_dict(),
+            "history": t_minus_1_df.to_dict("records"),
+        }
+
+        captured_trend = {}
+        orig_analyze = pipe.trend_analyzer.analyze
+
+        def _spy_trend(df_arg, code_arg, *a, **kw):
+            res = orig_analyze(df_arg, code_arg, *a, **kw)
+            captured_trend["intraday"] = kw.get("intraday")
+            captured_trend["result"] = res
+            return res
+
+        pipe.trend_analyzer.analyze = _spy_trend
+
+        with patch("src.core.pipeline.get_market_now", return_value=datetime(2026, 12, 18, 16, 20, tzinfo=ZoneInfo("America/New_York"))), \
+             patch("src.core.pipeline.get_market_today", return_value=today_us), \
+             patch("src.core.pipeline.get_market_session", return_value="post_market"), \
+             patch("src.core.pipeline.is_market_open", return_value=True):
+            aug_unsettled = pipe._augment_historical_with_realtime(t_minus_1_df, alpaca_pullback_q, "NVDA")
+            self.assertEqual(int(aug_unsettled.iloc[-1]["volume"]), 0)
+            pipe.analyze_stock("NVDA", ReportType.SIMPLE, "q-audit-1")
+            self.assertTrue(captured_trend.get("intraday"))
+            self.assertNotEqual(captured_trend["result"].volume_status.value, "缩量下跌")
+
+        # 6) P1-5: Routine news suppression does NOT blind price-spike catalyst lookup, AND post-market watches carry over to next trading day
+        mock_res = SimpleNamespace(
+            name="NVIDIA",
+            decision_type="buy",
+            operation_advice="买入",
+            sentiment_score=76,
+            trend_prediction="看多",
+            analysis_summary="Strong setup",
+            current_price=140.0,
+            dashboard={
+                "core_conclusion": {"one_sentence": "Hold/buy"},
+                "battle_plan": {
+                    "intraday_watch": {
+                        "playbook_mode": "pullback_or_breakout",
+                        "pullback_buy_low": 137.0,
+                        "pullback_buy_high": 138.5,
+                        "hard_stop": 134.0,
+                        "take_profit_1": 146.0,
+                    }
+                },
+            },
+        )
+        with patch("src.services.intraday_sentinel_service.datetime") as mock_dt, \
+             patch("src.services.intraday_sentinel_service.is_market_open", return_value=True):
+            mock_dt.now.return_value = datetime(2026, 12, 18, 16, 22, tzinfo=ZoneInfo("America/New_York"))
+            reg_entry = self.sentinel.register_analysis_watch(
+                "NVDA",
+                "NVIDIA",
+                mock_res,
+                trading_day="2026-12-18",
+                known_headlines=["NVDA raises Q1 guidance above consensus"],
+            )
+            self.assertTrue(reg_entry["for_next_session"])
+
+        # Next trading day rollover carries the 16:22 ET watch forward!
+        next_day_state = self.sentinel._load_state(trading_day="2026-12-21")
+        self.assertIn("NVDA", next_day_state["watches"])
+        self.assertFalse(next_day_state["watches"]["NVDA"]["for_next_session"])
+
+        # And on the same day, routine sweep ignores the seeded headline, while allow_quota_search=True (price spike) CAN still cite it!
+        same_day_state = self.sentinel._load_state(trading_day="2026-12-18")
+        seeded_resp = SearchResponse(
+            query="NVDA stock latest news",
+            results=[
+                SearchResult(
+                    title="NVDA raises Q1 guidance above consensus",
+                    snippet="guidance",
+                    url="https://cnbc.com/nvda",
+                    source="CNBC",
+                    published_date="2026-12-18",
+                )
+            ],
+            provider="FinnhubNews",
+            success=True,
+        )
+        cfg_fh = Config(stock_list=["NVDA"], finnhub_api_keys=["fh-key"])
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=cfg_fh), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=today_us), \
+             patch("src.search_service.SearchService.search_stock_news", return_value=seeded_resp):
+            self.assertIsNone(
+                self.sentinel._check_breaking_headline("NVDA", "NVIDIA", same_day_state, allow_quota_search=False)
+            )
+            spike_hl = self.sentinel._check_breaking_headline("NVDA", "NVIDIA", same_day_state, allow_quota_search=True)
+            self.assertIsNotNone(spike_hl)
+            self.assertIn("NVDA raises Q1 guidance above consensus", spike_hl)
+
+        # 7) P1-9: Post-market reference price extraction for after-hours earnings gap backtests
+        snap_json = '{"enhanced_context": {"market_session": "post_market", "extended_session": {"has_postmarket": true, "postmarket_price": 152.4, "regular_price": 140.0}}}'
+        self.assertAlmostEqual(
+            BacktestRepository.parse_postmarket_reference_price(snap_json),
+            152.4,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

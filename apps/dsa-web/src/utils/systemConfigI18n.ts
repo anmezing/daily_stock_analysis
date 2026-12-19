@@ -102,7 +102,7 @@ const fieldDescriptionMap: Record<string, string> = {
   DINGTALK_APP_SECRET: '钉钉应用模式 App Secret。',
   PUSHPLUS_TOKEN: 'PushPlus 推送令牌。',
   REPORT_SUMMARY_ONLY: '仅推送分析结果摘要，不包含个股详情。多股时适合快速浏览。',
-  SCHEDULE_TIME: '每日定时任务执行时间，格式为 HH:MM。',
+  SCHEDULE_TIME: '每日定时任务执行时间，格式为 HH:MM；支持逗号分隔多个时间点（如 08:45,16:20 盘前+盘后）。',
   HTTP_PROXY: '网络代理地址，可留空。',
   LOG_LEVEL: '设置日志输出级别。',
   WEBUI_PORT: 'Web 页面服务监听端口。',

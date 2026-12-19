@@ -195,7 +195,7 @@ journalctl -u stock-analyzer -f
 | Config Item | Default | Description |
 |--------|--------|------|
 | `SCHEDULE_ENABLED` | `false` | Enable scheduled tasks |
-| `SCHEDULE_TIME` | `18:00` | Daily execution time |
+| `SCHEDULE_TIME` | `18:00` | Daily execution time(s) (`HH:MM`, comma-separated for multiple runs e.g. `08:45,16:20`) |
 | `MARKET_REVIEW_ENABLED` | `true` | Enable market review |
 | `TAVILY_API_KEYS` | - | News search (optional) |
 | `MINIMAX_API_KEYS` | - | MiniMax search (optional) |

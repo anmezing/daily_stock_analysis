@@ -48,18 +48,51 @@ def load_last_run_date() -> Optional[str]:
         return None
 
 
-def mark_run_completed(run_date: Optional[str] = None) -> None:
+def load_last_run_at() -> Optional[str]:
+    """读取上次成功执行的完整时间戳（ISO 格式）；缺失/损坏时返回 None。"""
+    try:
+        raw = _state_file_path().read_text(encoding="utf-8")
+        payload = json.loads(raw)
+        value = str(payload.get("last_run_at") or payload.get("updated_at") or "").strip()
+        return value or None
+    except Exception:
+        return None
+
+
+def mark_run_completed(run_date: Optional[str] = None, completed_at: Optional[datetime] = None) -> None:
     """记录一次成功执行；失败不影响主流程。"""
-    target = run_date or datetime.now().date().isoformat()
+    now_dt = completed_at or datetime.now()
+    target = run_date or now_dt.date().isoformat()
+    ts_iso = now_dt.isoformat()
     try:
         path = _state_file_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
-            json.dumps({"last_run_date": target, "updated_at": datetime.now().isoformat()}, ensure_ascii=False),
+            json.dumps(
+                {"last_run_date": target, "last_run_at": ts_iso, "updated_at": ts_iso},
+                ensure_ascii=False,
+            ),
             encoding="utf-8",
         )
     except Exception as exc:  # pragma: no cover - 磁盘异常不阻断分析
         logger.warning("[Scheduler] 记录执行状态失败: %s", exc)
+
+
+def parse_schedule_times(schedule_time: str) -> List[str]:
+    """解析单个或多个逗号分隔的 HH:MM 时间点（去重保序）；任一片段非法则返回空列表。"""
+    raw = (schedule_time or "").replace("，", ",").strip()
+    if not raw:
+        return []
+    parts = [part.strip() for part in raw.split(",")]
+    if any(not part for part in parts):
+        return []
+    parsed: List[str] = []
+    for part in parts:
+        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", part):
+            return []
+        if part not in parsed:
+            parsed.append(part)
+    return parsed
 
 
 def should_catch_up(
@@ -67,18 +100,43 @@ def should_catch_up(
     schedule_time: str,
     last_run_date: Optional[str],
     window_hours: int = CATCH_UP_WINDOW_HOURS,
+    *,
+    last_run_at: Optional[str] = None,
 ) -> bool:
-    """判断启动时是否需要补跑当天错过的那一轮。"""
-    if last_run_date == now.date().isoformat():
+    """判断启动时是否需要补跑当天错过的最近一轮计划任务（支持逗号分隔多时间点，如 08:45,16:20）。"""
+    times = parse_schedule_times(schedule_time)
+    if not times:
         return False
-    match = re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", (schedule_time or "").strip())
-    if not match:
+
+    due_slots: List[datetime] = []
+    for day_offset in (0, 1):
+        base_day = now - timedelta(days=day_offset)
+        for slot_str in times:
+            hour, minute = (int(part) for part in slot_str.split(":"))
+            scheduled = base_day.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if scheduled <= now and (now - scheduled) <= timedelta(hours=window_hours):
+                due_slots.append(scheduled)
+
+    if not due_slots:
         return False
-    hour, minute = (int(part) for part in schedule_time.strip().split(":"))
-    scheduled = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if now < scheduled:
+
+    latest_due = max(due_slots)
+    if last_run_at:
+        try:
+            parsed_last = datetime.fromisoformat(last_run_at.replace("Z", "+00:00"))
+            if parsed_last.tzinfo is not None and now.tzinfo is not None:
+                parsed_last = parsed_last.astimezone(now.tzinfo)
+            elif parsed_last.tzinfo is not None and now.tzinfo is None:
+                parsed_last = parsed_last.astimezone().replace(tzinfo=None)
+            elif parsed_last.tzinfo is None and now.tzinfo is not None:
+                parsed_last = parsed_last.replace(tzinfo=now.tzinfo)
+            return parsed_last < latest_due
+        except ValueError:
+            pass
+
+    if last_run_date == latest_due.date().isoformat():
         return False
-    return now - scheduled <= timedelta(hours=window_hours)
+    return True
 
 
 class GracefulShutdown:
@@ -144,6 +202,7 @@ class Scheduler:
         self.shutdown_handler = GracefulShutdown()
         self._task_callback: Optional[Callable] = None
         self._daily_job: Optional[Any] = None
+        self._daily_jobs: List[Any] = []
         self._running = False
         
     def set_daily_task(self, task: Callable, run_immediately: bool = True):
@@ -161,33 +220,38 @@ class Scheduler:
         if run_immediately:
             logger.info("立即执行一次任务...")
             self._safe_run_task()
+            # Re-anchor daily jobs after the immediate/catch-up run so any HH:MM slot
+            # that ticked past during execution rolls to tomorrow instead of double-firing.
+            self._configure_daily_task(self.schedule_time)
 
     @staticmethod
     def _is_valid_schedule_time(schedule_time: str) -> bool:
-        """Validate time string in HH:MM 24-hour format."""
-        candidate = (schedule_time or "").strip()
-        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", candidate):
-            return False
-        return True
+        """Validate single or comma-separated HH:MM 24-hour time string(s)."""
+        return bool(parse_schedule_times(schedule_time))
 
     def _cancel_daily_job(self) -> None:
-        """Remove the currently registered daily job if one exists."""
-        if self._daily_job is None:
+        """Remove all currently registered daily jobs if any exist."""
+        active_jobs = list(self._daily_jobs)
+        if self._daily_job is not None and self._daily_job not in active_jobs:
+            active_jobs.append(self._daily_job)
+        if not active_jobs:
             return
 
-        if hasattr(self.schedule, "cancel_job"):
-            self.schedule.cancel_job(self._daily_job)
-        else:  # pragma: no cover - compatibility fallback
-            jobs = getattr(self.schedule, "jobs", None)
-            if isinstance(jobs, list) and self._daily_job in jobs:
-                jobs.remove(self._daily_job)
+        for job in active_jobs:
+            if hasattr(self.schedule, "cancel_job"):
+                self.schedule.cancel_job(job)
+            else:  # pragma: no cover - compatibility fallback
+                jobs = getattr(self.schedule, "jobs", None)
+                if isinstance(jobs, list) and job in jobs:
+                    jobs.remove(job)
 
+        self._daily_jobs = []
         self._daily_job = None
 
     def _configure_daily_task(self, schedule_time: str) -> bool:
-        """(Re)register the daily job at the requested time."""
-        candidate = (schedule_time or "").strip()
-        if not self._is_valid_schedule_time(candidate):
+        """(Re)register the daily job(s) at the requested time(s)."""
+        times = parse_schedule_times(schedule_time)
+        if not times:
             logger.warning(
                 "检测到无效的定时执行时间 %r，继续沿用当前时间 %s",
                 schedule_time,
@@ -195,17 +259,23 @@ class Scheduler:
             )
             return False
 
-        previous_time = self.schedule_time
+        normalized = ",".join(times)
+        previous_times = parse_schedule_times(self.schedule_time)
+        previous_norm = ",".join(previous_times) if previous_times else (self.schedule_time or "").strip()
         self._cancel_daily_job()
-        self._daily_job = self.schedule.every().day.at(candidate).do(self._safe_run_task)
-        self.schedule_time = candidate
+        self._daily_jobs = [
+            self.schedule.every().day.at(slot).do(self._safe_run_task)
+            for slot in times
+        ]
+        self._daily_job = self._daily_jobs[0] if self._daily_jobs else None
+        self.schedule_time = normalized
 
-        if previous_time == candidate:
+        if previous_norm == normalized:
             logger.info("已设置每日定时任务，执行时间: %s", self.schedule_time)
         else:
             logger.info(
                 "检测到 SCHEDULE_TIME 变更，已将每日定时任务从 %s 更新为 %s",
-                previous_time,
+                previous_norm or self.schedule_time,
                 self.schedule_time,
             )
         return True
@@ -221,7 +291,11 @@ class Scheduler:
             logger.warning("读取最新 SCHEDULE_TIME 失败，继续沿用 %s: %s", self.schedule_time, exc)
             return
 
-        if not latest_schedule_time or latest_schedule_time == self.schedule_time:
+        if not latest_schedule_time:
+            return
+        parsed_latest = parse_schedule_times(latest_schedule_time)
+        normalized_latest = ",".join(parsed_latest) if parsed_latest else latest_schedule_time
+        if normalized_latest == self.schedule_time:
             return
 
         if self._configure_daily_task(latest_schedule_time):
@@ -312,12 +386,16 @@ def run_with_schedule(
     catch_up = False
     if not run_immediately:
         last_run = load_last_run_date()
-        catch_up = should_catch_up(datetime.now(), schedule_time, last_run)
+        last_run_at = load_last_run_at()
+        if last_run_at is not None:
+            catch_up = should_catch_up(datetime.now(), schedule_time, last_run, last_run_at=last_run_at)
+        else:
+            catch_up = should_catch_up(datetime.now(), schedule_time, last_run)
         if catch_up:
             logger.warning(
                 "[Scheduler] 检测到今天 %s 的计划任务尚未执行（上次成功: %s），立即补跑一次",
                 schedule_time,
-                last_run or "无记录",
+                last_run_at or last_run or "无记录",
             )
 
     scheduler.set_daily_task(_task_with_state, run_immediately=run_immediately or catch_up)

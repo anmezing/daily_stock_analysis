@@ -184,10 +184,11 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
             self.config = Config._load_from_env()
         self.pipeline = StockAnalysisPipeline(config=self.config)
 
+    @patch("src.core.pipeline.get_market_session", return_value="closed")
     @patch("src.core.pipeline.get_market_now")
     @patch("src.core.pipeline.get_market_for_stock", return_value="cn")
     def test_today_overridden_when_realtime_and_trend_exist(
-        self, _mock_market, mock_now
+        self, _mock_market, mock_now, _mock_session
     ) -> None:
         today = date.today()
         # Pin market clock so _enhance_context sets enhanced['date'] == date.today().isoformat()

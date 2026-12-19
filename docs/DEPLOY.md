@@ -207,7 +207,7 @@ journalctl -u stock-analyzer -f
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
 | `SCHEDULE_ENABLED` | `false` | 是否启用定时任务 |
-| `SCHEDULE_TIME` | `18:00` | 每日执行时间 |
+| `SCHEDULE_TIME` | `18:00` | 每日执行时间（`HH:MM`，支持逗号分隔多时间点如 `08:45,16:20`） |
 | `MARKET_REVIEW_ENABLED` | `true` | 是否启用大盘复盘 |
 | `TAVILY_API_KEYS` | - | 新闻搜索（可选） |
 | `MINIMAX_API_KEYS` | - | MiniMax 搜索（可选） |
@@ -866,7 +866,7 @@ pg_dump -U dsa -d dsa -Fc > /backup/dsa-$(date +%F).dump
   如果系统已启用 ufw，则改用 `ufw allow 80,443/tcp`，不要两套规则混用。
 - **ARM 构建**：`node:20-slim` / `python:3.11-slim-bookworm` 都有 arm64 镜像；Dockerfile 已把 `wkhtmltopdf` 改为可选，ARM 上缺失时图片推送自动回退文本，不影响构建。
 - **PostgreSQL**：Ubuntu 24.04 是 16、22.04 是 14，配置路径 `/etc/postgresql/<版本>/main/`；`psycopg2-binary` 已有 arm64 wheel。
-- **时区/调度**：`analyzer` 容器固定 `TZ=America/New_York`，在 `.env` 默认设 `SCHEDULE_TIME=08:45` 即美股盘前黄金窗口（`08:30 ET` 宏观数据公布后、开盘前 45 分钟），开盘后由 `INTRADAY_SENTINEL_ENABLED=true` 每 5 分钟自动盯盘；若仅需收盘复盘可改为 `16:30`。
+- **时区/调度**：`analyzer` 容器固定 `TZ=America/New_York`，在 `.env` 默认设 `SCHEDULE_TIME=08:45,16:20` 即可每天盘前（`08:45 ET`，`08:30 ET` 宏观数据公布后）与收盘后（`16:20 ET`，完整 SIP 日线结算后）各执行一轮完整分析，盘中由 `INTRADAY_SENTINEL_ENABLED=true` 每 5 分钟自动盯盘。
 
 ### 9. 后续从 Supabase 迁移
 

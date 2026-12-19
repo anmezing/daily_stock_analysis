@@ -260,10 +260,23 @@ def build_trade_plan(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if not trend_status and ma20 is None:
         bullish = False
 
+    sess_tag = str(context.get("market_session") or "").strip().lower()
+    is_premarket_window = (
+        sess_tag == "pre_market"
+        or (
+            sess_tag not in ("trading", "post_market", "closed")
+            and not extended.get("has_regular")
+            and not extended.get("has_postmarket")
+        )
+    )
+
     # Pre-market momentum / Gap & Go detection: strong overnight gap holding above
     # pre-market VWAP with active pre-market RVOL should NOT force waiting for MA10.
+    # Strictly gated to the pre-market window so 16:20 ET post-market / midday runs
+    # never resurrect 7-hour-old pre-market gap levels after regular trading has progressed.
     is_gap_and_go = bool(
         market == "us"
+        and is_premarket_window
         and extended.get("has_premarket")
         and pm_price is not None
         and pm_gap_pct is not None
@@ -311,7 +324,7 @@ def build_trade_plan(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             # collapses to a few cents.  Widen it downward toward support.
             entry_low = entry_high - MIN_ENTRY_ZONE_ATR * atr
         breakout_level = resistance if resistance else close + atr
-        if pm_high and pm_high > close * 1.003 and pm_high < breakout_level:
+        if is_premarket_window and pm_high and pm_high > close * 1.003 and pm_high < breakout_level:
             breakout_level = pm_high
         # The breakout path enters at breakout_level, so it needs its own
         # stop/target: the pullback target_1 below can sit under the trigger.

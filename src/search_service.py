@@ -76,6 +76,77 @@ def _clean_news_text(value: Any) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+_HKEX_STAR_SUFFIX_RE = re.compile(
+    r"\s*[\-–—]\s*(?:SW|W|B|S|U|WD|WR|R)\b$",
+    re.IGNORECASE,
+)
+
+_SECURITY_TAIL_PATTERNS = (
+    # ADR / NY Registry / Registered Shares suffixes (e.g. "-SP ADR", "-SPONS ADR", "-NY REG SHS")
+    re.compile(
+        r"(?:[\s\-–—]+)(?:(?:SP(?:ONS(?:ORED)?)?|UNSPON(?:SORED)?)\s+)?ADR(?:\s+SH(?:ARE)?S)?\.?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:[\s\-–—]+)(?:NY\s+)?REG(?:ISTERED)?(?:\s+SH(?:ARE)?S)?\.?$",
+        re.IGNORECASE,
+    ),
+    # Share class / series suffixes (e.g. "-CLASS A", "-CL A", " - CLASS C SHARES", "-SER A")
+    re.compile(
+        r"(?:[\s\-–—]+)(?:CLASS|CL|SER(?:IES)?)\.?\s*[A-Z0-9]+(?:\s+SH(?:ARE)?S)?\.?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:[\s\-–—]+)(?:ORD(?:INARY)?|COMMON)(?:\s+SH(?:ARE)?S)?\.?$",
+        re.IGNORECASE,
+    ),
+    # HKEX / STAR listing suffixes (e.g. "-SW", "-W", "-U", "-WD")
+    _HKEX_STAR_SUFFIX_RE,
+    # Trailing slash jurisdiction / filer suffixes (e.g. "/CAYMAN ISL-A", "/DE", "/NEW", "/THE"),
+    # restricted to known jurisdiction/filer tokens so "RE/MAX" and "A/S" remain intact
+    re.compile(
+        r"/(?:DE|MD|NV|NEW|THE|NY|PA|OH|CA|TX|FL|IL|MA|NJ|VA|WA|GA|CO|MN|WI|IN|MO|TN|AZ|OR|CT|"
+        r"KY|LA|AL|SC|OK|IA|UT|AR|KS|MS|NE|NM|WV|ID|HI|NH|ME|MT|RI|SD|ND|AK|VT|WY|DC|"
+        r"CAYMAN(?:\s+ISL(?:ANDS)?)?|BERMUDA|CANADA|UK|PLC|ADR|BVI|LUXEMBOURG|IRELAND)"
+        r"(?:\b[\s.\-A-Za-z0-9]*)?$",
+        re.IGNORECASE,
+    ),
+    # Trailing hyphen + single class letter (e.g. "DELL TECHNOLOGIES -C", "VISA INC-A"), preserving "COCA-COLA"
+    re.compile(r"\s*[\-–—]\s*[A-Za-z]$"),
+    # Trailing corporate legal designators (including "& CO"), preserving internal "&" like "AT&T"
+    re.compile(
+        r"(?:,?\s+)(?:(?:&|AND)\s+)?\b(?:INC|CORP|CORPORATION|LTD|LIMITED|PLC|N\.?V|S\.?A|A/S|A\.S|AG|SE|CO|COMPANY|L\.?P|LLC)\.?$",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _clean_stock_name_for_search(stock_name: Any) -> str:
+    """Strip broker share-class/ADR/legal suffixes and stray '-token' search exclusions."""
+    raw = re.sub(r"\s+", " ", str(stock_name or "")).strip()
+    if not raw:
+        return ""
+    if re.search(r"[\u4e00-\u9fff]", raw):
+        cjk_cleaned = _HKEX_STAR_SUFFIX_RE.sub("", raw)
+        cjk_cleaned = re.sub(r"(?<=\s)-+(?=\w)", " ", cjk_cleaned)
+        return re.sub(r"\s+", " ", cjk_cleaned).strip(" ,.-–—") or raw.lstrip("-")
+
+    cleaned = raw
+    for _ in range(4):
+        prev = cleaned
+        for pat in _SECURITY_TAIL_PATTERNS:
+            candidate = pat.sub("", cleaned).strip(" ,.-–—&")
+            if candidate:
+                cleaned = candidate
+        if cleaned == prev:
+            break
+
+    # Defuse any remaining whitespace-preceded '-token' so Google/RSS never treats it as boolean NOT
+    cleaned = re.sub(r"(?<=\s)-+(?=\w)", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.-–—&")
+    return cleaned or raw.lstrip("-")
+
+
 def _is_generic_quote_portal_url(url: Any) -> bool:
     raw = str(url or "").strip()
     if not raw:
@@ -189,6 +260,7 @@ class SearchResult:
     url: str
     source: str  # 来源网站
     published_date: Optional[str] = None
+    published_ts: Optional[float] = None
     
     def to_text(self) -> str:
         """转换为文本格式"""
@@ -1797,21 +1869,37 @@ class FinnhubNewsProvider(BaseSearchProvider):
 
     @staticmethod
     def _to_finnhub_symbol(stock_code: Optional[str]) -> Optional[str]:
-        """把内部代码转成 Finnhub 认识的 symbol（港股需要 0700.HK 形式）。"""
+        """把内部代码转成 Finnhub 认识的 symbol（港股需要 0700.HK 形式；A股、指数及大盘占位符跳过）。"""
         if not stock_code:
             return None
         code = str(stock_code).strip().upper()
-        if not code:
+        if (
+            not code
+            or code in {"MARKET", "US", "CN", "HK", "ALL"}
+            or ":" in code
+            or code.startswith("^")
+            or is_us_index_code(code)
+        ):
+            return None
+        if code.endswith((".SS", ".SH", ".SZ", ".BJ")) or re.match(r"^(?:SH|SZ|BJ|SS)?\d{6}$", code):
             return None
         if code.endswith(".HK"):
-            return code
-        if code.startswith("HK"):
+            base = code[:-3].strip()
+            if base.isdigit():
+                digits = base.lstrip("0") or "0"
+                return f"{digits.zfill(4)}.HK"
+            return code if base else None
+        if code.startswith("HK") and code[2:].isdigit():
             digits = code[2:].lstrip("0") or "0"
             return f"{digits.zfill(4)}.HK"
         if code.isdigit() and len(code) <= 5:
             digits = code.lstrip("0") or "0"
             return f"{digits.zfill(4)}.HK"
-        return code
+        if re.match(r"^[A-Z]{1,5}-[A-Z]$", code):
+            return code.replace("-", ".")
+        if re.match(r"^[A-Z]{1,5}(\.[A-Z])?$", code):
+            return code
+        return None
 
     def _do_search(
         self,
@@ -1831,7 +1919,7 @@ class FinnhubNewsProvider(BaseSearchProvider):
                 error_message="缺少股票代码，跳过 Finnhub 公司新闻",
             )
 
-        end = datetime.now()
+        end = datetime.now(timezone.utc)
         # 多取几天，最终窗口由上层按 news_max_age_days 过滤
         start = end - timedelta(days=max(int(days or 7), 1) + 7)
         params = {
@@ -1873,8 +1961,10 @@ class FinnhubNewsProvider(BaseSearchProvider):
             if not headline or not url:
                 continue
             published_date = None
+            published_ts: Optional[float] = None
             timestamp = item.get("datetime")
-            if isinstance(timestamp, (int, float)) and timestamp > 0:
+            if isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool) and timestamp > 0:
+                published_ts = float(timestamp)
                 published_date = datetime.fromtimestamp(
                     timestamp, tz=timezone.utc
                 ).strftime("%Y-%m-%d")
@@ -1885,6 +1975,7 @@ class FinnhubNewsProvider(BaseSearchProvider):
                     url=url,
                     source=str(item.get("source") or "Finnhub").strip(),
                     published_date=published_date,
+                    published_ts=published_ts,
                 )
             )
             if len(results) >= max_results:
@@ -1956,13 +2047,15 @@ class RSSNewsProvider(BaseSearchProvider):
                 continue
             source_el = item.find("source")
             source = html.unescape((source_el.text or "").strip()) if source_el is not None else "Google News"
+            pub_date_str, pub_ts = self._parse_pub_date_and_ts(item.findtext("pubDate"))
             results.append(
                 SearchResult(
                     title=title,
                     snippet=self._clean_description(item.findtext("description")),
                     url=link,
                     source=source or "Google News",
-                    published_date=self._parse_pub_date(item.findtext("pubDate")),
+                    published_date=pub_date_str,
+                    published_ts=pub_ts,
                 )
             )
             if len(results) >= max_results:
@@ -1970,15 +2063,22 @@ class RSSNewsProvider(BaseSearchProvider):
 
         return SearchResponse(query=query, results=results, provider=self._name, success=True)
 
-    @staticmethod
-    def _parse_pub_date(value: Optional[str]) -> Optional[str]:
-        """RSS 的 RFC822 时间转成 YYYY-MM-DD。"""
+    @classmethod
+    def _parse_pub_date_and_ts(cls, value: Optional[str]) -> Tuple[Optional[str], Optional[float]]:
+        """解析 RSS RFC822 时间为 (YYYY-MM-DD, UTC epoch seconds)。"""
         if not value:
-            return None
+            return None, None
         try:
-            return parsedate_to_datetime(value.strip()).strftime("%Y-%m-%d")
+            dt = parsedate_to_datetime(value.strip())
+            ts = (dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)).timestamp()
+            return dt.strftime("%Y-%m-%d"), float(ts)
         except Exception:  # noqa: BLE001
-            return None
+            return None, None
+
+    @classmethod
+    def _parse_pub_date(cls, value: Optional[str]) -> Optional[str]:
+        """RSS 的 RFC822 时间转成 YYYY-MM-DD。"""
+        return cls._parse_pub_date_and_ts(value)[0]
 
     @staticmethod
     def _clean_description(value: Optional[str]) -> str:
@@ -2589,6 +2689,8 @@ class SearchService:
             searxng_public_instances_enabled
             and not searxng_base_urls
             and not self._providers
+            and not anspire_keys
+            and not self._finnhub_keys
         )
         searxng_provider = SearXNGSearchProvider(
             searxng_base_urls,
@@ -2639,16 +2741,15 @@ class SearchService:
     @staticmethod
     def _is_foreign_stock(stock_code: str) -> bool:
         """判断是否为港股或美股"""
-        import re
         code = stock_code.strip()
-        # 美股：1-5个大写字母，可能包含点（如 BRK.B）
-        if re.match(r'^[A-Za-z]{1,5}(\.[A-Za-z])?$', code):
+        # 美股：1-5个字母，可能包含点或连字符（如 BRK.B / BRK-B）
+        if re.match(r'^[A-Za-z]{1,5}([.\-][A-Za-z])?$', code):
             return True
-        # 港股：带 hk 前缀或 5位纯数字
+        # 港股：带 hk 前缀 / .HK 后缀或 4-5位纯数字
         lower = code.lower()
-        if lower.startswith('hk'):
+        if lower.endswith('.hk') or (lower.startswith('hk') and code[2:].isdigit()):
             return True
-        if code.isdigit() and len(code) == 5:
+        if code.isdigit() and len(code) in (4, 5):
             return True
         return False
 
@@ -2979,7 +3080,14 @@ class SearchService:
         max_results: int = 3,
         stock_code: Optional[str] = None,
     ) -> Tuple[SearchResponse, int]:
-        available_providers = [p for p in self._providers if p.is_available]
+        available_providers = [
+            p for p in self._providers
+            if p.is_available
+            and not (
+                getattr(p, "supports_stock_lookup", False) is True
+                and FinnhubNewsProvider._to_finnhub_symbol(stock_code) is None
+            )
+        ]
         if not available_providers:
             return self._build_failed_response(query, "None", "未配置搜索引擎 API Key"), provider_index
 
@@ -3011,7 +3119,10 @@ class SearchService:
         所以只有声明 supports_stock_lookup 或 accepts_stock_code 的引擎才传入该参数。
         """
         kwargs: Dict[str, Any] = {"max_results": max_results, "days": days, **extra_kwargs}
-        if getattr(provider, "supports_stock_lookup", False) or getattr(provider, "accepts_stock_code", False):
+        if (
+            getattr(provider, "supports_stock_lookup", False) is True
+            or getattr(provider, "accepts_stock_code", False) is True
+        ):
             kwargs["stock_code"] = stock_code
         return provider.search(query, **kwargs)
 
@@ -3367,6 +3478,9 @@ class SearchService:
                     return unpriced_span_days
                 if self.news_strategy_profile == "ultra_short" and self.news_max_age_days >= 2:
                     return unpriced_span_days
+            elif us_session in ("trading", "post_market") and self.news_strategy_profile == "short":
+                # 盘中与盘后复盘（如 16:20 ET）收敛至近 2 个日历日（昨夜盘后 + 今日全天），剔除 T-2 已定价旧闻
+                return min(base_days, 2)
         return base_days
 
     @classmethod
@@ -3545,8 +3659,19 @@ class SearchService:
             if not clean_title or "META_TITLE_QUOTE" in clean_title.upper():
                 continue
             clean_snippet = _clean_news_text(item.snippet)
+            raw_pub_ts = getattr(item, "published_ts", None)
+            valid_pub_ts = (
+                float(raw_pub_ts)
+                if isinstance(raw_pub_ts, (int, float)) and not isinstance(raw_pub_ts, bool) and raw_pub_ts > 0
+                else None
+            )
+            date_input: Any = (
+                datetime.fromtimestamp(valid_pub_ts, tz=timezone.utc)
+                if (valid_pub_ts is not None and market)
+                else item.published_date
+            )
             published = self._normalize_news_publish_date(
-                item.published_date,
+                date_input,
                 target_tz=target_tz if market else None,
             )
             if published is None:
@@ -3566,6 +3691,7 @@ class SearchService:
                     url=item.url,
                     source=item.source,
                     published_date=published.isoformat(),
+                    published_ts=valid_pub_ts,
                 )
             )
             if len(filtered) >= max_results:
@@ -3622,8 +3748,19 @@ class SearchService:
             if not clean_title or "META_TITLE_QUOTE" in clean_title.upper():
                 continue
             clean_snippet = _clean_news_text(item.snippet)
+            raw_pub_ts = getattr(item, "published_ts", None)
+            valid_pub_ts = (
+                float(raw_pub_ts)
+                if isinstance(raw_pub_ts, (int, float)) and not isinstance(raw_pub_ts, bool) and raw_pub_ts > 0
+                else None
+            )
+            date_input = (
+                datetime.fromtimestamp(valid_pub_ts, tz=timezone.utc)
+                if (valid_pub_ts is not None and market)
+                else item.published_date
+            )
             normalized_date = self._normalize_news_publish_date(
-                item.published_date,
+                date_input,
                 target_tz=target_tz if market else None,
             )
             if normalized_date is not None:
@@ -3640,6 +3777,7 @@ class SearchService:
                     published_date=(
                         normalized_date.isoformat() if normalized_date is not None else item.published_date
                     ),
+                    published_ts=valid_pub_ts,
                 )
             )
             if len(normalized_results) >= max_results:
@@ -3675,24 +3813,35 @@ class SearchService:
         """
         # 策略窗口优先：ultra_short/short/medium/long = 1/3/7/30 天，
         # 并统一受 NEWS_MAX_AGE_DAYS 上限约束。
-        inferred_market = get_market_for_stock(stock_code) or ("us" if stock_name == "US market" else None)
+        inferred_market = get_market_for_stock(stock_code) or {
+            "US market": "us",
+            "A股大盘": "cn",
+            "港股大盘": "hk",
+        }.get(stock_name)
         search_days = self._resolve_market_news_window_days(inferred_market)
         provider_max_results = self._provider_request_size(max_results)
 
-        # 构建搜索查询（优化搜索效果）
+        # 构建搜索查询（优化搜索效果，清洗券商证券类别后缀如 -CLASS A / -SP ADR / -C）
         is_foreign = self._is_foreign_stock(stock_code)
+        clean_name = _clean_stock_name_for_search(stock_name)
+        code_clean = (stock_code or "").strip()
         if focus_keywords:
             # 如果提供了关键词，直接使用关键词作为查询
             query = " ".join(focus_keywords)
         elif is_foreign:
             # 港股/美股使用英文搜索关键词；美股若映射了中文译名（如"英伟达"），用纯英文代码避免污染英文检索
-            if get_market_for_stock(stock_code) == "us" and re.search(r"[\u4e00-\u9fff]", stock_name or ""):
-                query = f"{stock_code} stock latest news"
+            if get_market_for_stock(code_clean) == "us" and re.search(r"[\u4e00-\u9fff]", stock_name or ""):
+                query = f"{code_clean} stock latest news"
+            elif not clean_name or clean_name.upper() == code_clean.upper():
+                query = f"{code_clean} stock latest news"
+            elif code_clean and re.search(rf"\b{re.escape(code_clean)}\b", clean_name, flags=re.IGNORECASE):
+                query = f"{clean_name} stock latest news"
             else:
-                query = f"{stock_name} {stock_code} stock latest news"
+                query = f"{clean_name} {code_clean} stock latest news"
         else:
             # 默认主查询：股票名称 + 核心关键词
-            query = f"{stock_name} {stock_code} 股票 最新消息"
+            subj = clean_name if (clean_name and clean_name != code_clean) else (stock_name or code_clean)
+            query = f"{subj} {code_clean} 股票 最新消息".strip()
 
         logger.info(
             (
@@ -3716,17 +3865,31 @@ class SearchService:
             logger.info(f"使用缓存搜索结果: {stock_name}({stock_code})")
             return cached
 
+        lookup_code = None if focus_keywords and code_clean.lower() == "market" else stock_code
+
         # 依次尝试各个搜索引擎（若过滤后为空，继续尝试下一引擎）
         had_provider_success = False
         for provider in self._providers:
             if not provider.is_available:
+                continue
+            if (
+                getattr(provider, "supports_stock_lookup", False) is True
+                and FinnhubNewsProvider._to_finnhub_symbol(lookup_code) is None
+            ):
                 continue
 
             search_kwargs: Dict[str, Any] = {}
             if isinstance(provider, TavilySearchProvider):
                 search_kwargs["topic"] = "news"
 
-            response = provider.search(query, provider_max_results, days=search_days, **search_kwargs)
+            response = self._provider_search(
+                provider,
+                query,
+                max_results=provider_max_results,
+                days=search_days,
+                stock_code=lookup_code,
+                **search_kwargs,
+            )
             filtered_response = self._filter_news_response(
                 response,
                 search_days=search_days,
@@ -3797,17 +3960,26 @@ class SearchService:
                 event_types = ["年报预告", "减持公告", "业绩快报"]
         
         # 构建针对性查询
+        clean_name = _clean_stock_name_for_search(stock_name) or stock_name
         event_query = " OR ".join(event_types)
-        query = f"{stock_name} ({event_query})"
+        query = f"{clean_name} ({event_query})"
         
         logger.info(f"搜索股票事件: {stock_name}({stock_code}) - {event_types}")
         
-        # 依次尝试各个搜索引擎
+        # 依次尝试各个搜索引擎（跳过仅按 symbol 拉全量公司新闻、忽略事件过滤词的引擎）
         for provider in self._providers:
             if not provider.is_available:
                 continue
-            
-            response = provider.search(query, max_results=5)
+            if getattr(provider, "supports_stock_lookup", False) is True:
+                continue
+
+            response = self._provider_search(
+                provider,
+                query,
+                max_results=5,
+                days=self.news_max_age_days,
+                stock_code=stock_code,
+            )
             
             if response.success:
                 return response
@@ -3960,17 +4132,25 @@ class SearchService:
                     deferred_fallbacks.append(dim)
 
         # --- Phase 2: search-engine dimensions (with strict_freshness / tavily_topic) ---
+        clean_name = _clean_stock_name_for_search(stock_name) or (stock_name or "").strip()
+        code_clean = (stock_code or "").strip()
         if is_foreign:
             has_cjk_name = bool(re.search(r"[\u4e00-\u9fff]", stock_name or ""))
             if market == "us" and has_cjk_name:
-                subject_with_code = f"{stock_code} stock"
-                subject_primary = f"{stock_code} stock"
+                subject_with_code = f"{code_clean} stock"
+                subject_primary = f"{code_clean} stock"
+            elif not clean_name or clean_name.upper() == code_clean.upper():
+                subject_with_code = f"{code_clean} stock"
+                subject_primary = f"{code_clean} stock"
             else:
-                subject_with_code = f"{stock_name} {stock_code}".strip()
+                code_in_clean = bool(
+                    code_clean and re.search(rf"\b{re.escape(code_clean)}\b", clean_name, flags=re.IGNORECASE)
+                )
+                subject_with_code = clean_name if code_in_clean else f"{clean_name} {code_clean}".strip()
                 subject_primary = (
-                    f"{stock_name} {stock_code}".strip()
-                    if (market == "us" and stock_code and stock_code.upper() not in (stock_name or "").upper())
-                    else stock_name
+                    subject_with_code
+                    if (market == "us" and code_clean and not code_in_clean)
+                    else clean_name
                 )
             search_dimensions = [
                 {
@@ -4152,8 +4332,15 @@ class SearchService:
             else:
                 shared_key = None
 
-            # 选择搜索引擎（轮流使用；全市场/板块检索跳过仅按个股代码查新闻的源）
-            available_providers = [p for p in self._providers if p.is_available]
+            # 选择搜索引擎（轮流使用；全市场/板块检索或非支持代码自动跳过仅按个股代码查新闻的源）
+            available_providers = [
+                p for p in self._providers
+                if p.is_available
+                and not (
+                    getattr(p, "supports_stock_lookup", False) is True
+                    and FinnhubNewsProvider._to_finnhub_symbol(stock_code) is None
+                )
+            ]
             fast_web_names = ("Tavily", "Brave", "Bocha", "Anspire", "MiniMax", "SearXNG")
             has_fast_web_engine = any(
                 p.name in fast_web_names
@@ -4536,19 +4723,28 @@ class SearchService:
         
         # 使用多个关键词模板搜索
         is_foreign = self._is_foreign_stock(stock_code)
+        clean_name = _clean_stock_name_for_search(stock_name) or stock_name
         keywords = self.ENHANCED_SEARCH_KEYWORDS_EN if is_foreign else self.ENHANCED_SEARCH_KEYWORDS
         for i, keyword_template in enumerate(keywords[:max_attempts]):
-            query = keyword_template.format(name=stock_name, code=stock_code)
+            query = keyword_template.format(name=clean_name, code=stock_code)
             
             logger.info(f"[增强搜索] 第 {i+1}/{max_attempts} 次搜索: {query}")
             
-            # 依次尝试各个搜索引擎
+            # 依次尝试各个搜索引擎（股价兜底检索需走支持 query 的搜索引擎，跳过仅返回公司新闻的源）
             for provider in self._providers:
                 if not provider.is_available:
                     continue
+                if getattr(provider, "supports_stock_lookup", False) is True:
+                    continue
                 
                 try:
-                    response = provider.search(query, max_results=3)
+                    response = self._provider_search(
+                        provider,
+                        query,
+                        max_results=3,
+                        days=self.news_max_age_days,
+                        stock_code=stock_code,
+                    )
                     
                     if response.success and response.results:
                         # 去重并添加结果
@@ -4692,6 +4888,7 @@ def get_search_service() -> SearchService:
             xai_search_model=config.xai_search_model,
             searxng_base_urls=config.searxng_base_urls,
             searxng_public_instances_enabled=config.searxng_public_instances_enabled,
+            finnhub_keys=getattr(config, "finnhub_api_keys", None) or None,
             news_max_age_days=config.news_max_age_days,
             news_strategy_profile=getattr(config, "news_strategy_profile", "short"),
         )

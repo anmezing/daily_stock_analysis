@@ -68,9 +68,9 @@ services:
     env_file:
       - ../.env
     environment:
-      # US market schedule: SCHEDULE_TIME is interpreted in this timezone.
-      # Default SCHEDULE_TIME=08:45 in .env runs at 08:45 ET (pre-market after 08:30 macro releases),
-      # followed by 5-minute IntradaySentinel checks during 09:30–16:00 ET; DST handled by tzdata.
+      # US market schedule: SCHEDULE_TIME is interpreted in this timezone (supports comma-separated HH:MM).
+      # Default SCHEDULE_TIME=08:45,16:20 in .env runs at 08:45 ET (pre-market battle plan) and 16:20 ET (post-market close review),
+      # with 5-minute IntradaySentinel checks during 09:30–16:00 ET and 16:05–17:30 ET; DST handled by tzdata.
       - TZ=America/New_York
       # analyzer 只跑分析与盘中盯盘，绝不能再起一份 Web 服务：.env 里 WEBUI_ENABLED=true
       # 是给 server 容器用的，这里显式关掉，避免裸跑 `main.py` 被隐式拉成 API 服务。

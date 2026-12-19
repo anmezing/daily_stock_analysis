@@ -1964,6 +1964,7 @@ class Config:
             or self.tavily_api_keys
             or self.brave_api_keys
             or self.serpapi_keys
+            or self.finnhub_api_keys
             or self.xai_api_keys
             or self.searxng_base_urls
             or self.searxng_public_instances_enabled

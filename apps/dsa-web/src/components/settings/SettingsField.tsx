@@ -177,13 +177,20 @@ function renderFieldControl(
     );
   }
 
-  const inputType = controlType === 'number' ? 'number' : controlType === 'time' ? 'time' : 'text';
+  const allowsMultiTime = item.key === 'SCHEDULE_TIME' || value.includes(',') || value.includes('，');
+  const inputType =
+    controlType === 'number'
+      ? 'number'
+      : controlType === 'time' && !allowsMultiTime
+        ? 'time'
+        : 'text';
 
   return (
     <input
       type={inputType}
       className={commonClass}
       value={value}
+      placeholder={allowsMultiTime ? 'HH:MM 或 08:45,16:20' : undefined}
       disabled={disabled || !schema?.isEditable}
       onChange={(event) => onChange(event.target.value)}
     />

@@ -388,3 +388,34 @@ class BacktestRepository:
             except (TypeError, ValueError):
                 continue
         return None
+
+    @staticmethod
+    def parse_postmarket_reference_price(
+        context_snapshot: Optional[str],
+    ) -> Optional[float]:
+        """Return live post-market price if the analysis ran during US post-market with an after-hours quote."""
+        if not context_snapshot:
+            return None
+        try:
+            payload = json.loads(context_snapshot)
+        except (TypeError, json.JSONDecodeError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        enhanced = payload.get("enhanced_context") if isinstance(payload.get("enhanced_context"), dict) else {}
+        sess = str(enhanced.get("market_session") or payload.get("market_session") or "").strip().lower()
+        if sess != "post_market":
+            return None
+        ext = enhanced.get("extended_session") or payload.get("extended_session")
+        if not isinstance(ext, dict) or not ext.get("has_postmarket"):
+            return None
+        for val in (ext.get("postmarket_price"), ext.get("effective_price")):
+            if val is None or isinstance(val, bool):
+                continue
+            try:
+                num = float(val)
+                if num > 0 and num == num and num not in (float("inf"), float("-inf")):
+                    return num
+            except (TypeError, ValueError):
+                continue
+        return None

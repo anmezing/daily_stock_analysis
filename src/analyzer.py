@@ -2407,10 +2407,11 @@ class GeminiAnalyzer:
         market = self._resolve_market_context(context).get("market", "cn")
         currency = {"cn": "元", "hk": "港元", "us": "美元"}.get(market, "元")
 
-        # 盘中/盘前注入的是最新成交价，不是收盘价。标错会直接改变"突破了没有"的判断。
+        # 盘中/盘前注入的是最新成交价，不是收盘价；收盘后（post_market/closed）常规盘已确认收盘，保持“收盘价”标注。
         quote_injected = bool(context.get('quote_injected'))
         is_intraday = bool(context.get('is_intraday'))
-        price_label = "最新价（分析时点快照，非收盘价）" if quote_injected else "收盘价"
+        is_post_close = self._is_post_close_context(context)
+        price_label = "最新价（分析时点快照，非收盘价）" if (quote_injected and not is_post_close) else "收盘价"
         volume_label = "成交量（盘中累计，非全天）" if is_intraday else "成交量"
         
         # ========== 构建决策仪表盘格式的输入 ==========
@@ -2980,6 +2981,14 @@ class GeminiAnalyzer:
         )
         return "\n".join(lines)
 
+    @staticmethod
+    def _is_post_close_context(context: Dict[str, Any]) -> bool:
+        return (
+            context.get("market_session") in ("post_market", "closed")
+            and not bool(context.get("is_intraday"))
+            and not bool(context.get("before_regular_open"))
+        )
+
     def _build_position_context_block(self, context: Dict[str, Any]) -> str:
         """Render user's live portfolio position, sector concentration, & risk sizing."""
         pos = context.get("position_context")
@@ -3006,6 +3015,15 @@ class GeminiAnalyzer:
                 f"{sec_warn}\n"
                 "- 决策要求：请直接站在该持仓成本上给出唯一行动指引（继续持有并上移阶梯移动止盈 / 趁强势加仓 / 分批止盈减仓 / 跌破防守位止损），"
                 "并在 `battle_plan.intraday_watch.hard_stop` 与 `take_profit_1` 中填好盘中自动盯盘触发价。"
+            )
+        is_post_close = self._is_post_close_context(context)
+        if is_post_close:
+            return (
+                "## 用户当前真实持仓（决策必须以此为准）\n"
+                f"- 持仓状态：**空仓待买**"
+                f"{sec_warn}{risk_note}\n"
+                "- 决策要求：重点复盘今日完整收盘K线、全天量价承接与盘后异动，评估下一交易日是否存在高胜率高赔率（盈亏比≥1.8）的开仓机会；"
+                "明确选择“右侧突破跟进”“回踩支撑低吸”或“继续观望等待”，并在 `battle_plan.intraday_watch` 中给出下一交易日盘中自动盯盘触发价。"
             )
         return (
             "## 用户当前真实持仓（决策必须以此为准）\n"
@@ -3065,13 +3083,19 @@ class GeminiAnalyzer:
                 header_body = ("- " + " | ".join(m_lines) + selloff_note) if m_lines else ""
                 sections.append("## 美股宏观与大盘即时水位\n" + (header_body + cal_line).lstrip("\n"))
 
-        # 2. Pre-market / Intraday 5m Session Block
-        if ext.get("status") == "ok" and (ext.get("has_premarket") or ext.get("has_regular")):
+        # 2. Pre-market / Intraday / Post-market 5m Session Block
+        is_post_close = self._is_post_close_context(context)
+        ext_sess_date = str(ext.get("session_date") or "")[:10]
+        ctx_analysis_date = str(context.get("analysis_date") or context.get("date") or "")[:10]
+        ext_is_same_day = not (ext_sess_date and ctx_analysis_date and ext_sess_date != ctx_analysis_date)
+        if ext.get("status") == "ok" and (
+            ext.get("has_premarket") or ext.get("has_regular") or ext.get("has_postmarket")
+        ):
             s_rows: List[str] = []
             prev_c = ext.get("prev_regular_close")
             if prev_c is not None:
                 s_rows.append(f"| 前一常规交易日收盘价 | {float(prev_c):.2f} 美元 |")
-            if ext.get("has_premarket") and ext.get("premarket_price") is not None:
+            if not is_post_close and ext.get("has_premarket") and ext.get("premarket_price") is not None:
                 gap = ext.get("premarket_gap_pct")
                 gap_str = f"{float(gap):+.2f}%" if gap is not None else "N/A"
                 pm_rvol = ext.get("premarket_rvol")
@@ -3090,23 +3114,62 @@ class GeminiAnalyzer:
                 s_rows.append(f"| 盘前同刻量比（Pre-market RVOL） | {pm_rvol_str} |")
             if ext.get("has_regular") and ext.get("regular_price") is not None:
                 reg_rvol = ext.get("intraday_rvol")
-                reg_rvol_str = f"{float(reg_rvol):.2f}x（对比历史同刻累计量）" if reg_rvol is not None else "N/A"
+                reg_rvol_str = (
+                    f"{float(reg_rvol):.2f}x（对比近10日常规盘全天均量）"
+                    if (reg_rvol is not None and is_post_close)
+                    else (f"{float(reg_rvol):.2f}x（对比历史同刻累计量）" if reg_rvol is not None else "N/A")
+                )
                 reg_vwap = ext.get("intraday_vwap")
                 reg_vwap_pos = (
-                    "位于日内VWAP上方（买方占优）"
-                    if ext.get("above_intraday_vwap") is True
-                    else ("受制于日内VWAP下方（卖方占优）" if ext.get("above_intraday_vwap") is False else "")
+                    "收于日内VWAP上方（全天买方占优）"
+                    if (ext.get("above_intraday_vwap") is True and is_post_close)
+                    else (
+                        "位于日内VWAP上方（买方占优）"
+                        if ext.get("above_intraday_vwap") is True
+                        else (
+                            "收于日内VWAP下方（全天卖方占优）"
+                            if (ext.get("above_intraday_vwap") is False and is_post_close)
+                            else ("受制于日内VWAP下方（卖方占优）" if ext.get("above_intraday_vwap") is False else "")
+                        )
+                    )
                 )
-                s_rows.append(f"| 盘中最新价 | {float(ext['regular_price']):.2f} 美元 |")
+                reg_price_label = (
+                    ("今日常规盘收盘价" if ext_is_same_day else f"最近常规盘收盘价（{ext_sess_date}）")
+                    if is_post_close
+                    else "盘中最新价"
+                )
+                reg_rvol_label = (
+                    ("今日全天量比（Full-Session RVOL）" if ext_is_same_day else "最近交易日全天量比（Full-Session RVOL）")
+                    if is_post_close
+                    else "盘中同刻量比（Intraday RVOL）"
+                )
+                s_rows.append(f"| {reg_price_label} | {float(ext['regular_price']):.2f} 美元 |")
                 if reg_vwap is not None:
                     s_rows.append(f"| 日内 VWAP（分时均价线） | {float(reg_vwap):.2f} 美元 {reg_vwap_pos} |")
                 if ext.get("orb_high") is not None and ext.get("orb_low") is not None:
                     s_rows.append(f"| 开盘15分钟区间（ORB 高 / 低） | {float(ext['orb_high']):.2f} / {float(ext['orb_low']):.2f} 美元 |")
-                s_rows.append(f"| 盘中同刻量比（Intraday RVOL） | {reg_rvol_str} |")
+                s_rows.append(f"| {reg_rvol_label} | {reg_rvol_str} |")
+            if ext.get("has_postmarket") and ext.get("postmarket_price") is not None:
+                post_p = float(ext["postmarket_price"])
+                reg_c = ext.get("regular_price")
+                if reg_c is not None and float(reg_c) > 0:
+                    ah_delta = (post_p - float(reg_c)) / float(reg_c) * 100.0
+                    ah_note = f"（较今日收盘 {ah_delta:+.2f}%）"
+                elif ext.get("postmarket_change_pct") is not None:
+                    ah_note = f"（较昨收 {float(ext['postmarket_change_pct']):+.2f}%）"
+                else:
+                    ah_note = ""
+                s_rows.append(
+                    f"| 盘后最新价（美东 {ext.get('postmarket_last_time_et') or '最新'}） | {post_p:.2f} 美元{ah_note} |"
+                )
             if s_rows:
+                sec_title = (
+                    "## 收盘与盘后分时量价快照（复盘全天资金承接与盘后异动，制定下一交易日计划）"
+                    if is_post_close
+                    else "## 盘前与盘中分时量价快照（判断今日开盘方向与资金承接真伪）"
+                )
                 sections.append(
-                    "## 盘前与盘中分时量价快照（判断今日开盘方向与资金承接真伪）\n"
-                    "| 指标 | 数值 |\n|------|------|\n" + "\n".join(s_rows)
+                    f"{sec_title}\n| 指标 | 数值 |\n|------|------|\n" + "\n".join(s_rows)
                 )
 
         # 3. Buying vs Selling Money Flow & Options Positioning

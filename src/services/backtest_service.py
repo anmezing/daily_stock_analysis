@@ -300,6 +300,7 @@ class BacktestService:
                     continue
 
                 signal_start_price = float(start_daily.close)
+                used_postmarket_gap_anchor = False
                 if is_premarket:
                     premarket_ref = self.repo.parse_signal_reference_price(
                         getattr(analysis, "context_snapshot", None),
@@ -310,10 +311,20 @@ class BacktestService:
                         and abs(premarket_ref - signal_start_price) / signal_start_price <= 0.45
                     ):
                         signal_start_price = premarket_ref
+                else:
+                    postmarket_ref = self.repo.parse_postmarket_reference_price(
+                        getattr(analysis, "context_snapshot", None),
+                    )
+                    if (
+                        postmarket_ref is not None
+                        and 0.01 < abs(postmarket_ref - signal_start_price) / signal_start_price <= 0.45
+                    ):
+                        signal_start_price = postmarket_ref
+                        used_postmarket_gap_anchor = True
 
                 effective_eval_config = (
                     _dc_replace(eval_config, entry_mode="next_open")
-                    if (is_premarket and eval_config.entry_mode == "analysis_close")
+                    if ((is_premarket or used_postmarket_gap_anchor) and eval_config.entry_mode == "analysis_close")
                     else eval_config
                 )
                 evaluation = BacktestEngine.evaluate_single(

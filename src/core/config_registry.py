@@ -1148,7 +1148,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "SCHEDULE_TIME": {
         "title": "Schedule Time",
-        "description": "Daily schedule time in HH:MM format.",
+        "description": "Daily schedule time(s) in HH:MM format; separate multiple times with commas (e.g. 08:45,16:20).",
         "category": "system",
         "data_type": "time",
         "ui_control": "time",
@@ -1157,7 +1157,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "is_editable": True,
         "default_value": "18:00",
         "options": [],
-        "validation": {"pattern": r"^([01]\d|2[0-3]):[0-5]\d$"},
+        "validation": {"pattern": r"^([01]\d|2[0-3]):[0-5]\d(\s*[,，]\s*([01]\d|2[0-3]):[0-5]\d)*$"},
         "display_order": 10,
     },
     "HTTP_PROXY": {

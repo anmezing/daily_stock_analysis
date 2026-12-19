@@ -471,15 +471,21 @@ class SystemConfigService:
                 )
 
         elif data_type == "time":
-            pattern = validation.get("pattern") or r"^([01]\d|2[0-3]):[0-5]\d$"
-            if not re.match(pattern, value.strip()):
+            explicit_pattern = validation.get("pattern")
+            pattern = explicit_pattern or r"^([01]\d|2[0-3]):[0-5]\d$"
+            allows_multi = bool(explicit_pattern and "[,，]" in explicit_pattern)
+            if not re.fullmatch(pattern, value.strip()):
                 issues.append(
                     {
                         "key": key,
                         "code": "invalid_format",
-                        "message": "Value must be in HH:MM format",
+                        "message": (
+                            "Value must be in HH:MM format (comma-separated for multiple times, e.g. 08:45,16:20)"
+                            if allows_multi
+                            else "Value must be in HH:MM format"
+                        ),
                         "severity": "error",
-                        "expected": "HH:MM",
+                        "expected": "HH:MM[,HH:MM]" if allows_multi else "HH:MM",
                         "actual": value,
                     }
                 )

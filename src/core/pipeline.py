@@ -114,6 +114,7 @@ class StockAnalysisPipeline:
                 xai_search_model=self.config.xai_search_model,
                 searxng_base_urls=self.config.searxng_base_urls,
                 searxng_public_instances_enabled=self.config.searxng_public_instances_enabled,
+                finnhub_keys=getattr(self.config, "finnhub_api_keys", None) or None,
                 news_max_age_days=self.config.news_max_age_days,
                 news_strategy_profile=self.config.news_strategy_profile,
             )
@@ -270,6 +271,21 @@ class StockAnalysisPipeline:
             if df is None or df.empty:
                 return False, "获取数据为空"
 
+            # 盘前/盘中拉取的日线可能带有一根当日尚未收盘的半截 K 线（仅几分钟/几小时成交量）。
+            # 绝不将未收盘半截日线提前写入 stock_daily，否则收盘后 16:20 ET 的 has_today_data
+            # 会误以为今日完整日线已落库而跳过刷新（盘中实时 K 线已在内存由 _augment_historical_with_realtime 动态合成）。
+            if (
+                isinstance(df, pd.DataFrame)
+                and "date" in df.columns
+                and get_market_session(market) in ("pre_market", "trading")
+            ):
+                try:
+                    settled_only = df[pd.to_datetime(df["date"]).dt.date < today]
+                    if not settled_only.empty:
+                        df = settled_only.reset_index(drop=True)
+                except Exception:
+                    pass
+
             # 保存到数据库
             saved_count = self.db.save_daily_data(df, code, source_name)
             logger.info(f"{stock_name}({code}) 数据保存成功（来源: {source_name}，新增 {saved_count} 条）")
@@ -385,6 +401,19 @@ class StockAnalysisPipeline:
                                 stock_name,
                                 code,
                                 extended_session.get("regular_price"),
+                                extended_session.get("intraday_vwap"),
+                                extended_session.get("intraday_rvol"),
+                                extended_session.get("source") or extended_session.get("data_source") or "5m",
+                            )
+                        elif market_session == "post_market" and (
+                            extended_session.get("has_regular") or extended_session.get("has_postmarket")
+                        ):
+                            logger.info(
+                                "%s(%s) 美股盘后扩展快照: 收盘=%s, 盘后价=%s, 日内VWAP=%s, 全天量比=%s (来源: %s)",
+                                stock_name,
+                                code,
+                                extended_session.get("regular_price"),
+                                extended_session.get("postmarket_price"),
                                 extended_session.get("intraday_vwap"),
                                 extended_session.get("intraday_rvol"),
                                 extended_session.get("source") or extended_session.get("data_source") or "5m",
@@ -531,13 +560,14 @@ class StockAnalysisPipeline:
                     prev_bar_dict = historical_bars[-2].to_dict() if len(historical_bars) >= 2 else None
                     last_bar_iso = str((last_bar_dict or {}).get("date") or "")[:10]
                     allow_augment = bool(self.config.enable_realtime_quote and realtime_quote)
+                    is_new_day_for_trend = bool(last_bar_iso and last_bar_iso < end_date.isoformat())
                     if allow_augment:
                         allow_augment = self._can_inject_realtime_as_today(
                             market=market,
                             market_today_date=end_date,
                             market_session=market_session,
                             before_regular_open=before_regular_open,
-                            is_new_trading_day=bool(last_bar_iso and last_bar_iso < end_date.isoformat()),
+                            is_new_trading_day=is_new_day_for_trend,
                             realtime_quote=realtime_quote,
                             extended_session=extended_session,
                             orig_today=last_bar_dict,
@@ -545,7 +575,14 @@ class StockAnalysisPipeline:
                         )
                     if allow_augment:
                         df = self._augment_historical_with_realtime(df, realtime_quote, code)
-                    intraday_bar = self._is_intraday_bar(df, code, market_session)
+                    # When DB still ends at T-1 and realtime_quote comes from Alpaca single-venue IEX (~2.5% share),
+                    # never compare unsettled single-venue volume against 5-day consolidated SIP history.
+                    has_unsettled_iex_vol = bool(
+                        allow_augment
+                        and is_new_day_for_trend
+                        and getattr(realtime_quote, "source", None) == RealtimeSource.ALPACA
+                    )
+                    intraday_bar = self._is_intraday_bar(df, code, market_session) or has_unsettled_iex_vol
                     trend_result = self.trend_analyzer.analyze(
                         df, code, stock_name, intraday=intraday_bar
                     )
@@ -776,7 +813,13 @@ class StockAnalysisPipeline:
                         result.risk_warning = f"{result.risk_warning} {note}".strip()
                 except Exception as e:
                     logger.warning(f"{stock_name}({code}) 保存分析历史失败: {e}")
-                self._maybe_register_intraday_watch(code, stock_name, result, market)
+                self._maybe_register_intraday_watch(
+                    code,
+                    stock_name,
+                    result,
+                    market,
+                    intel_results=intel_results,
+                )
 
             return result
 
@@ -946,8 +989,24 @@ class StockAnalysisPipeline:
                 anchors = [float(price)] + ([float(open_p)] if (open_p is not None and open_p > 0) else [])
                 high_p = max([float(raw_high)] + anchors) if (raw_high is not None and raw_high > 0) else max(anchors)
                 low_p = min([float(raw_low)] + anchors) if (raw_low is not None and raw_low > 0) else min(anchors)
+                is_alpaca_iex_quote = (
+                    getattr(effective_realtime_quote, 'source', None) == RealtimeSource.ALPACA
+                )
                 vol = getattr(effective_realtime_quote, 'volume', None)
                 amt = getattr(effective_realtime_quote, 'amount', None)
+                if is_alpaca_iex_quote:
+                    if not is_new_trading_day:
+                        # Settled daily bar in DB comes from consolidated SIP / full-market feed;
+                        # never overwrite it with Alpaca snapshot's single-venue IEX (~2.5% share) volume.
+                        if orig_today.get('volume') is not None and float(orig_today.get('volume') or 0) > 0:
+                            vol = orig_today.get('volume')
+                        if orig_today.get('amount') is not None and float(orig_today.get('amount') or 0) > 0:
+                            amt = orig_today.get('amount')
+                    elif eff_session_for_today != "pre_market":
+                        # DB has not settled today's SIP daily bar yet; omit 2.5%-share IEX volume
+                        # rather than misrepresenting it as full-market daily volume.
+                        vol = None
+                        amt = None
                 pct = getattr(effective_realtime_quote, 'change_pct', None)
                 if pct is None and yesterday_close is not None:
                     try:
@@ -993,10 +1052,12 @@ class StockAnalysisPipeline:
                             )
                     except (TypeError, ValueError):
                         pass
-                # Full-day volume_change_ratio is only meaningful after regular close;
-                # during pre_market / trading, same-time RVOL is used instead so we don't feed "0.0x" noise.
+                # Full-day volume_change_ratio is only meaningful after regular close when both
+                # today and yesterday volumes share the same consolidated market venue (skip when
+                # an unsettled Alpaca IEX quote would divide ~2.5% IEX volume by 100% SIP volume).
                 if (
                     vol is not None
+                    and not (is_new_trading_day and is_alpaca_iex_quote)
                     and eff_session_for_today not in ("pre_market", "trading")
                     and enhanced.get('yesterday')
                 ):
@@ -1603,24 +1664,25 @@ class StockAnalysisPipeline:
             resolved_stock_name = result.name if result and result.name else resolved_stock_name
 
             # 兼容旧路径：若本轮未预取情报，则至少持久化一轮新闻搜索结果。
+            agent_news_response = None
             if not intel_results and self.search_service and self.search_service.is_available:
                 try:
-                    news_response = self.search_service.search_stock_news(
+                    agent_news_response = self.search_service.search_stock_news(
                         stock_code=code,
                         stock_name=resolved_stock_name,
                         max_results=5
                     )
-                    if news_response.success and news_response.results:
+                    if agent_news_response.success and agent_news_response.results:
                         query_context = self._build_query_context(query_id=query_id)
                         self.db.save_news_intel(
                             code=code,
                             name=resolved_stock_name,
                             dimension="latest_news",
-                            query=news_response.query,
-                            response=news_response,
+                            query=agent_news_response.query,
+                            response=agent_news_response,
                             query_context=query_context
                         )
-                        logger.info(f"[{code}] Agent 模式: 新闻情报已保存 {len(news_response.results)} 条")
+                        logger.info(f"[{code}] Agent 模式: 新闻情报已保存 {len(agent_news_response.results)} 条")
                 except Exception as e:
                     logger.warning(f"[{code}] Agent 模式保存新闻情报失败: {e}")
 
@@ -1652,6 +1714,8 @@ class StockAnalysisPipeline:
                     resolved_stock_name,
                     result,
                     get_market_for_stock(code) or "cn",
+                    intel_results=intel_results,
+                    news_response=agent_news_response,
                 )
 
             return result
@@ -1954,7 +2018,7 @@ class StockAnalysisPipeline:
                     turnover_rate=pm_turnover,
                     pre_close=float(prev_c) if (prev_c and float(prev_c) > 0) else base_quote.pre_close,
                 )
-        elif market_session == "trading" and extended_session.get("has_regular"):
+        elif market_session in ("trading", "post_market") and extended_session.get("has_regular"):
             reg_rvol = extended_session.get("intraday_rvol")
             if isinstance(realtime_quote, UnifiedRealtimeQuote) and reg_rvol is not None:
                 return dataclass_replace(realtime_quote, volume_ratio=reg_rvol)
@@ -1966,13 +2030,34 @@ class StockAnalysisPipeline:
         stock_name: str,
         result: Optional[AnalysisResult],
         market: str,
+        *,
+        intel_results: Optional[Dict[str, Any]] = None,
+        news_response: Any = None,
     ) -> None:
         if market != "us" or result is None or not getattr(result, "success", False):
             return
         try:
             from src.services.intraday_sentinel_service import get_intraday_sentinel
 
-            get_intraday_sentinel().register_analysis_watch(code=code, stock_name=stock_name, result=result)
+            known_headlines: List[str] = []
+            if isinstance(intel_results, dict):
+                for resp in intel_results.values():
+                    for item in (getattr(resp, "results", None) or []):
+                        title = str(getattr(item, "title", "") or "").strip()
+                        if title:
+                            known_headlines.append(title)
+            if news_response is not None:
+                for item in (getattr(news_response, "results", None) or []):
+                    title = str(getattr(item, "title", "") or "").strip()
+                    if title:
+                        known_headlines.append(title)
+
+            get_intraday_sentinel().register_analysis_watch(
+                code=code,
+                stock_name=stock_name,
+                result=result,
+                known_headlines=known_headlines or None,
+            )
         except Exception as exc:
             logger.debug("[%s] 注册盘中盯盘规则跳过: %s", code, exc)
 
@@ -2036,6 +2121,7 @@ class StockAnalysisPipeline:
         amt = getattr(realtime_quote, 'amount', None)
         pct = getattr(realtime_quote, 'change_pct', None)
 
+        is_alpaca_iex_quote = getattr(realtime_quote, 'source', None) == RealtimeSource.ALPACA
         if last_date >= market_today:
             # Update last row with realtime close (copy to avoid mutating caller's df)
             df = df.copy()
@@ -2047,14 +2133,20 @@ class StockAnalysisPipeline:
                 df.loc[idx, 'high'] = high_p
             if low_p is not None:
                 df.loc[idx, 'low'] = low_p
-            if vol:
+            existing_vol = df.loc[idx, 'volume'] if 'volume' in df.columns else None
+            has_settled_vol = bool(
+                existing_vol is not None and pd.notna(existing_vol) and float(existing_vol) > 0
+            )
+            if vol and not (is_alpaca_iex_quote and has_settled_vol):
                 df.loc[idx, 'volume'] = vol
-            if amt is not None:
+            if amt is not None and not (is_alpaca_iex_quote and has_settled_vol):
                 df.loc[idx, 'amount'] = amt
             if pct is not None:
                 df.loc[idx, 'pct_chg'] = pct
         else:
-            # Append virtual today row
+            # Append virtual today row (avoid mixing ~2.5% Alpaca IEX volume into consolidated SIP history)
+            virtual_vol = 0 if is_alpaca_iex_quote else vol
+            virtual_amt = 0 if (is_alpaca_iex_quote or amt is None) else amt
             new_row = {
                 'code': code,
                 'date': market_today,
@@ -2062,8 +2154,8 @@ class StockAnalysisPipeline:
                 'high': high_p,
                 'low': low_p,
                 'close': price,
-                'volume': vol,
-                'amount': amt if amt is not None else 0,
+                'volume': virtual_vol,
+                'amount': virtual_amt,
                 'pct_chg': pct if pct is not None else 0,
             }
             new_df = pd.DataFrame([new_row])

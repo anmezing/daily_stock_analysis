@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from datetime import date, datetime
@@ -62,6 +63,50 @@ _BREAKING_KEYWORDS = (
     "contract", "acquire", "merger", "beat", "miss", "fed", "cpi",
     "指引", "上调", "下调", "关税", "管制", "调查", "收购", "大单", "财报",
 )
+
+_BREAKING_EN_PATTERN = re.compile(
+    r"(?:"
+    r"\b8-k\b|"
+    r"\bguidance\b|"
+    r"\bupgrades?d?\b|"
+    r"\bdowngrades?d?\b|"
+    r"\btariffs?\b|"
+    r"\bexports?\b|"
+    r"\bbans?\b|\bbanned\b|"
+    r"\bprobes?d?\b|"
+    r"\binvestigations?\b|"
+    r"\blawsuits?\b|"
+    r"\bhalt(?:s|ed)?\b|"
+    r"\b(?:secondary|share|stock|equity|public|convertible|debt|follow-on)\s+offerings?\b|"
+    r"\bbuybacks?\b|"
+    r"(?<!option\s)(?<!options\s)(?<!futures\s)\bcontracts?\b|"
+    r"\bacquires?d?\b|\bacquisitions?\b|"
+    r"\bmergers?\b|"
+    r"\bbeats?\b|"
+    r"(?<!don't\s)(?<!dont\s)(?<!not\s)(?<!never\s)(?<!to\s)\bmiss(?:ed|es)?\b|"
+    r"\bfed\b|\bfomc\b|\bcpi\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_BREAKING_ZH_KEYWORDS = (
+    "指引", "上调", "下调", "关税", "管制", "调查", "诉讼",
+    "停牌", "增发", "回购", "收购", "并购", "大单", "超预期", "不及预期", "财报",
+)
+
+
+def _matches_breaking_keyword(text: str) -> bool:
+    """Match English breaking catalysts on word boundaries (avoiding bank/federal/commission/upbeat) plus CJK terms."""
+    if not text:
+        return False
+    if _BREAKING_EN_PATTERN.search(text):
+        return True
+    return any(kw in text for kw in _BREAKING_ZH_KEYWORDS)
+
+
+def _make_seen_news_key(sym: str, title: Any) -> str:
+    norm_title = re.sub(r"\s+", " ", str(title or "")).strip().lower()[:90]
+    return f"{sym}:{norm_title}" if norm_title else ""
 
 INTRADAY_EMERGENCY_SYSTEM_PROMPT = (
     "你是一位华尔街美股盘中首席交易员。请根据给定的盘中15分钟异动量价、日内VWAP、"
@@ -190,6 +235,7 @@ class IntradaySentinelService:
             "alerts_sent": {},
             "anomaly_cooldowns": {},
             "seen_news_keys": [],
+            "seen_spike_news_keys": [],
             "position_trails": {},
         }
         try:
@@ -202,6 +248,19 @@ class IntradaySentinelService:
                 # Carry multi-day trailing stop high-water marks across trading sessions!
                 if isinstance(raw.get("position_trails"), dict):
                     default_state["position_trails"] = dict(raw["position_trails"])
+                # Carry post-market (e.g. 16:20 ET) watch plans into the next trading morning
+                # so intraday guarding remains active even if a morning pre-market run is skipped or fails.
+                raw_watches = raw.get("watches")
+                if isinstance(raw_watches, dict):
+                    now_ts = time.time()
+                    for sym_key, prev_w in raw_watches.items():
+                        if not isinstance(prev_w, dict) or not prev_w.get("for_next_session"):
+                            continue
+                        reg_ts = _safe_float(prev_w.get("registered_ts"))
+                        if reg_ts is not None and (now_ts - reg_ts) <= 5 * 86400:
+                            carried = dict(prev_w)
+                            carried["for_next_session"] = False
+                            default_state["watches"][sym_key] = carried
                 return default_state
             for key, fallback in default_state.items():
                 if not isinstance(raw.get(key), type(fallback)):
@@ -238,6 +297,7 @@ class IntradaySentinelService:
         stock_name: str,
         result: Any,
         trading_day: Optional[str] = None,
+        known_headlines: Optional[List[str]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Extract and persist intraday watch thresholds from an AnalysisResult."""
         sym = canonical_stock_code(code)
@@ -263,6 +323,13 @@ class IntradaySentinelService:
         ):
             raw_mode = "wait_watch"
 
+        now_ny = datetime.now(_NY_TZ)
+        is_post_close_registration = bool(
+            now_ny.hour >= 16
+            and (trading_day is None or trading_day == now_ny.date().isoformat())
+            and now_ny.weekday() < 5
+            and is_market_open("us", now_ny.date())
+        )
         entry: Dict[str, Any] = {
             "symbol": sym,
             "name": stock_name or getattr(result, "name", sym) or sym,
@@ -280,11 +347,21 @@ class IntradaySentinelService:
             "take_profit_1": _safe_float(watch.get("take_profit_1") or trade_plan.get("target_1")),
             "take_profit_2": _safe_float(watch.get("take_profit_2") or trade_plan.get("target_2")),
             "min_rvol": _safe_float(watch.get("min_rvol")) or 1.3,
-            "updated_at": datetime.now(_NY_TZ).isoformat(),
+            "for_next_session": is_post_close_registration,
+            "registered_ts": round(time.time(), 3),
+            "updated_at": now_ny.isoformat(),
         }
 
         with _SENTINEL_LOCK:
             state = self._load_state(trading_day=trading_day)
+            if known_headlines:
+                seen_list: List[str] = state.setdefault("seen_news_keys", [])
+                for raw_hl in known_headlines:
+                    hl_key = _make_seen_news_key(sym, raw_hl)
+                    if hl_key and hl_key not in seen_list:
+                        seen_list.append(hl_key)
+                if len(seen_list) > 1000:
+                    del seen_list[:-750]
             prev_watch = state["watches"].get(sym)
             pos_now = self.tracker.get_position(sym)
             cur_price = _safe_float(getattr(result, "current_price", None))
@@ -1159,8 +1236,14 @@ class IntradaySentinelService:
     def _get_news_search_service(self, config: Any, *, allow_quota_search: bool) -> Any:
         from src.search_service import SearchService
 
+        cfg_fh_keys = list(getattr(config, "finnhub_api_keys", None) or [])
+        if not cfg_fh_keys and getattr(config, "finnhub_api_key", None):
+            cfg_fh_keys = [str(config.finnhub_api_key).strip()]
+        resolved_fh_keys = cfg_fh_keys if cfg_fh_keys else None
+        resolved_rss = getattr(config, "news_rss_enabled", None)
+
         if allow_quota_search:
-            if self._full_news_svc is None:
+            if self._full_news_svc is None or (not self._full_news_svc.is_available and resolved_fh_keys):
                 self._full_news_svc = SearchService(
                     bocha_keys=getattr(config, "bocha_api_keys", None),
                     tavily_keys=getattr(config, "tavily_api_keys", None),
@@ -1173,21 +1256,27 @@ class IntradaySentinelService:
                     searxng_public_instances_enabled=getattr(config, "searxng_public_instances_enabled", True),
                     xai_keys=getattr(config, "xai_api_keys", None),
                     xai_search_model=getattr(config, "xai_search_model", "grok-4-1-fast-reasoning"),
+                    finnhub_keys=resolved_fh_keys,
+                    rss_news_enabled=resolved_rss,
                     news_max_age_days=1,
                     news_strategy_profile="ultra_short",
                 )
+                self._full_news_svc._cache_ttl = 60
             return self._full_news_svc
 
         # Routine 15m background sweep: ONLY use zero-monthly-cap free feeds
         # (Finnhub Company News 60/min free + Google News RSS free + self-hosted SearXNG)
         # so Tavily (1000/mo) / SerpAPI (100/mo) quotas are never drained in the background!
-        if self._free_news_svc is None:
+        if self._free_news_svc is None or (not self._free_news_svc.is_available and resolved_fh_keys):
             self._free_news_svc = SearchService(
                 searxng_base_urls=getattr(config, "searxng_base_urls", None),
                 searxng_public_instances_enabled=False,
+                finnhub_keys=resolved_fh_keys,
+                rss_news_enabled=resolved_rss,
                 news_max_age_days=1,
                 news_strategy_profile="ultra_short",
             )
+            self._free_news_svc._cache_ttl = 120
         return self._free_news_svc
 
     def _check_breaking_headline(
@@ -1206,23 +1295,55 @@ class IntradaySentinelService:
             svc = self._get_news_search_service(config, allow_quota_search=allow_quota_search)
             if not svc.is_available:
                 return None
-            resp = svc.search_stock_news(sym, name, max_results=2)
+            resp = svc.search_stock_news(sym, name, max_results=4)
             if not resp.success or not resp.results:
                 return None
-            seen: List[str] = state["seen_news_keys"]
+            # Separate routine news-only sweep dedup (seeded with morning/post-market report headlines)
+            # from price-spike / after-hours shock context lookup so real >=3% moves can still cite today's catalyst.
+            seen_slot = "seen_spike_news_keys" if allow_quota_search else "seen_news_keys"
+            seen: List[str] = state.setdefault(seen_slot, [])
+            routine_seen: List[str] = state.setdefault("seen_news_keys", [])
             today_iso = get_market_today("us").isoformat()
+            watch_entry = (state.get("watches") or {}).get(sym) if isinstance(state.get("watches"), dict) else None
+            watch_reg_ts = _safe_float(watch_entry.get("registered_ts")) if isinstance(watch_entry, dict) else None
+            matched_headline: Optional[str] = None
             for item in resp.results:
-                key = f"{sym}:{(item.title or '').strip()[:80]}"
-                if key in seen:
+                raw_title = str(getattr(item, "title", "") or "").strip()
+                if not raw_title:
+                    continue
+                key = _make_seen_news_key(sym, raw_title)
+                legacy_key = f"{sym}:{raw_title[:80]}"
+                if key in seen or legacy_key in seen:
                     continue
                 seen.append(key)
-                if len(seen) > 300:
-                    del seen[:100]
-                if item.published_date and str(item.published_date)[:10] < today_iso:
+                if len(seen) > 1000:
+                    del seen[:-750]
+                pub_date_val = getattr(item, "published_date", None)
+                if pub_date_val and str(pub_date_val)[:10] < today_iso:
                     continue
-                combined = f"{item.title} {item.snippet}".lower()
-                if any(kw in combined for kw in _BREAKING_KEYWORDS):
-                    return f"{item.title} ({item.source})"
+                raw_pub_ts = getattr(item, "published_ts", None)
+                pub_ts = (
+                    float(raw_pub_ts)
+                    if isinstance(raw_pub_ts, (int, float)) and not isinstance(raw_pub_ts, bool) and raw_pub_ts > 0
+                    else None
+                )
+                # Suppress routine news-only re-alerts for articles already published before the morning/latest report
+                if (
+                    not allow_quota_search
+                    and pub_ts is not None
+                    and watch_reg_ts is not None
+                    and pub_ts < (watch_reg_ts - 60.0)
+                ):
+                    continue
+                if matched_headline is None:
+                    combined = f"{raw_title} {getattr(item, 'snippet', '') or ''}"
+                    if _matches_breaking_keyword(combined):
+                        matched_headline = f"{raw_title} ({getattr(item, 'source', '') or 'News'})"
+                        if allow_quota_search and key not in routine_seen:
+                            routine_seen.append(key)
+                            if len(routine_seen) > 1000:
+                                del routine_seen[:-750]
+            return matched_headline
         except Exception as exc:
             logger.debug("[IntradaySentinel] Breaking news check skipped for %s: %s", sym, exc)
         return None
@@ -1422,10 +1543,25 @@ class IntradaySentinelService:
         try:
             notifier = self.notifier
             sent_tg = False
+            sent_other = False
             if keyboard and hasattr(notifier, "send_telegram_with_keyboard") and notifier._is_telegram_configured():
                 sent_tg = bool(notifier.send_telegram_with_keyboard(msg, keyboard))
             if not sent_tg:
-                notifier.send(msg)
+                sent_other = bool(notifier.send(msg))
+            if sent_tg or sent_other:
+                logger.info(
+                    "[IntradaySentinel] 已推送盘中提醒: symbol=%s kind=%s price=%s telegram_inline=%s",
+                    event.get("symbol"),
+                    event.get("kind"),
+                    event.get("price"),
+                    sent_tg,
+                )
+            else:
+                logger.debug(
+                    "[IntradaySentinel] 盘中提醒未发出（未配置可用通知渠道或发送失败）: symbol=%s kind=%s",
+                    event.get("symbol"),
+                    event.get("kind"),
+                )
         except Exception as exc:
             logger.warning("[IntradaySentinel] Alert send failed for %s: %s", event.get("symbol"), exc)
 

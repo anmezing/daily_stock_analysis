@@ -125,7 +125,8 @@ class TestTavilySearchProvider(unittest.TestCase):
     def test_search_stock_news_keeps_tavily_results_with_supported_date_fields(self) -> None:
         published_dt = datetime.now(timezone.utc).replace(microsecond=0)
         published_text = published_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-        expected_date = published_dt.astimezone().date().isoformat()
+        from zoneinfo import ZoneInfo
+        expected_date = published_dt.astimezone(ZoneInfo("America/New_York")).date().isoformat()
 
         for field_name in ("published_date", "publishedDate"):
             with self.subTest(field_name=field_name):

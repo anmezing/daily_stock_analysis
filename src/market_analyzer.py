@@ -366,11 +366,18 @@ class MarketAnalyzer:
             try:
                 from src.core.trading_calendar import get_market_session
 
-                if get_market_session("us") == "pre_market":
+                us_sess = get_market_session("us")
+                if us_sess == "pre_market":
                     search_queries = [
                         "US stock market premarket futures today news",
                         "Wall Street S&P 500 Nasdaq overnight earnings macro news",
                         "美股 盘前 期指 华尔街 最新消息",
+                    ]
+                elif us_sess == "post_market":
+                    search_queries = [
+                        "US stock market close today Wall Street S&P 500 Nasdaq wrap",
+                        "US stocks after hours earnings movers market recap today",
+                        "美股 收盘 复盘 华尔街 今日行情",
                     ]
             except Exception:
                 pass

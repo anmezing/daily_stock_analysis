@@ -441,8 +441,16 @@ def check_schedule(values: Dict[str, str], report: Report) -> None:
             "server 容器用 --serve-only、analyzer 容器用 --schedule；设成 true 会让 server 进入定时模式，网页打不开。",
         )
     schedule_time = values.get("SCHEDULE_TIME", "").strip()
-    if schedule_time and not re.fullmatch(r"(?:[01]?\d|2[0-3]):[0-5]\d", schedule_time):
-        report.add("ERROR", "SCHEDULE_TIME", f"格式不是 HH:MM：{schedule_time}", "例如 10:00。")
+    if schedule_time and not re.fullmatch(
+        r"(?:[01]\d|2[0-3]):[0-5]\d(?:\s*[,，]\s*(?:[01]\d|2[0-3]):[0-5]\d)*",
+        schedule_time,
+    ):
+        report.add(
+            "ERROR",
+            "SCHEDULE_TIME",
+            f"格式不是 HH:MM（或多时间点逗号分隔）：{schedule_time}",
+            "例如 08:45 或 08:45,16:20（需补齐前导零）。",
+        )
     for key in ("SCHEDULE_RUN_IMMEDIATELY", "RUN_IMMEDIATELY"):
         if values.get(key, "").strip().lower() == "true":
             report.add(

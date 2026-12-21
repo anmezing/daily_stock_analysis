@@ -631,7 +631,13 @@ def run_full_analysis(
                     f"评分 {r.sentiment_score} | {r.trend_prediction}"
                 )
             if not args.no_notify and os.getenv("GITHUB_ACTIONS") != "true":
-                _maybe_send_telegram_quick_panel(config, pipeline.notifier, results)
+                _maybe_send_telegram_quick_panel(
+                    config,
+                    pipeline.notifier,
+                    results,
+                    requested_codes=stock_codes,
+                    include_unlisted_holdings=not bool(getattr(args, "stocks", None)),
+                )
 
         logger.info("\n任务执行完成")
 
@@ -844,7 +850,19 @@ def _build_recent_backtest_panel_lines(escape_fn: Any) -> List[str]:
         return []
 
 
-def _maybe_send_telegram_quick_panel(config: Config, notifier: Any, results: List[Any]) -> None:
+# Telegram InlineKeyboardMarkup supports up to 100 buttons total per message;
+# 45 stock rows * 2 buttons + 1 top utility row (3 buttons) = 93 buttons (safely < 100).
+_MAX_QUICK_PANEL_BUTTON_ROWS = 45
+
+
+def _maybe_send_telegram_quick_panel(
+    config: Config,
+    notifier: Any,
+    results: List[Any],
+    *,
+    requested_codes: Optional[List[str]] = None,
+    include_unlisted_holdings: bool = True,
+) -> None:
     """在服务器推送完盘前/日常报告后，附送一张 Telegram 快捷记账与盯盘状态面板。"""
     try:
         polling_mode = str(getattr(config, "telegram_bot_polling", "auto") or "auto").strip().lower()
@@ -856,40 +874,144 @@ def _maybe_send_telegram_quick_panel(config: Config, notifier: Any, results: Lis
         from src.notification_sender.telegram_sender import escape_telegram_markdown_v1
         from src.services.position_tracker_service import get_position_tracker
 
-        us_results = [
-            r for r in (results or [])
-            if getattr(r, "success", False) and get_market_for_stock(getattr(r, "code", "")) == "us"
+        # Collect all US analysis results keyed by canonical symbol (preserving first/successful entry)
+        result_by_sym: Dict[str, Any] = {}
+        result_order: List[str] = []
+        for r in (results or []):
+            raw_code = getattr(r, "code", "")
+            if get_market_for_stock(raw_code) != "us":
+                continue
+            sym = canonical_stock_code(raw_code)
+            if not sym:
+                continue
+            if sym not in result_by_sym:
+                result_by_sym[sym] = r
+                result_order.append(sym)
+            elif getattr(r, "success", False) and not getattr(result_by_sym[sym], "success", False):
+                result_by_sym[sym] = r
+
+        requested_us = [
+            canonical_stock_code(c)
+            for c in (requested_codes or [])
+            if c and get_market_for_stock(c) == "us" and canonical_stock_code(c)
         ]
-        if not us_results:
+
+        # Skip US panel on pure CN/HK runs where no US stocks were requested or analyzed
+        if not result_by_sym and not requested_us:
             return
 
         positions = get_position_tracker().list_positions()
+        held_us_syms = [
+            sym
+            for sym, p in sorted(positions.items())
+            if p and p.get("avg_cost") and get_market_for_stock(sym) == "us"
+        ]
+
+        # Build deterministic order: configured STOCK_LIST order (not random thread completion order!),
+        # plus any analyzed US symbols and (on full runs) active US holdings monitored by IntradaySentinel.
+        ordered_candidates = list(
+            dict.fromkeys(
+                requested_us
+                + result_order
+                + (held_us_syms if include_unlisted_holdings else [])
+            )
+        )
+        if not ordered_candidates:
+            return
+
+        # Prioritize active holdings at the top, followed by flat watchlist stocks in STOCK_LIST order
+        held_set = {
+            sym for sym in ordered_candidates
+            if positions.get(sym) and positions[sym].get("avg_cost")
+        }
+        ordered_syms = (
+            [s for s in ordered_candidates if s in held_set]
+            + [s for s in ordered_candidates if s not in held_set]
+        )
+
+        ok_count = sum(
+            1 for s in ordered_syms
+            if s in result_by_sym and getattr(result_by_sym[s], "success", False)
+        )
+        requested_us_set = set(requested_us)
+        degraded_count = sum(
+            1 for s in ordered_syms
+            if (s in result_by_sym and not getattr(result_by_sym[s], "success", False))
+            or (s not in result_by_sym and (s not in held_set or s in requested_us_set))
+        )
+        count_badge = (
+            f"共 {len(ordered_syms)} 只｜AI完成 {ok_count} 只"
+            if degraded_count > 0
+            else f"共 {len(ordered_syms)} 只"
+        )
+
         keyboard: List[List[Dict[str, str]]] = [
             [
-                {"text": "📊 查看当前持仓 & 防守线", "callback_data": "pos:list"},
-                {"text": "📈 本周复盘周报", "callback_data": "pos:weekly"},
+                {"text": "📊 当前持仓", "callback_data": "pos:list"},
+                {"text": "🎯 盯盘点位", "callback_data": "pos:watch"},
+                {"text": "📈 本周周报", "callback_data": "pos:weekly"},
             ]
         ]
-        lines = ["🎯 *今日美股盘中自动盯盘单已就绪*（点击按钮可随时同步你的成交记录）："]
-        for r in us_results[:6]:
-            sym = canonical_stock_code(r.code)
+        lines = [f"🎯 *今日美股盘中自动盯盘单已就绪（{count_badge}）*（点击按钮可随时同步你的成交记录）："]
+        stock_rows_added = 0
+
+        for sym in ordered_syms:
+            r = result_by_sym.get(sym)
             safe_sym = escape_telegram_markdown_v1(sym)
-            price_val = float(getattr(r, "current_price", 0) or 0)
+            price_val = float(getattr(r, "current_price", 0) or 0) if r is not None else 0.0
             pos = positions.get(sym)
-            safe_advice = escape_telegram_markdown_v1(getattr(r, "operation_advice", "") or "")
+            is_ok = bool(r is not None and getattr(r, "success", False))
+            safe_advice = (
+                escape_telegram_markdown_v1(getattr(r, "operation_advice", "") or "观望")
+                if is_ok
+                else ""
+            )
+
             if pos and pos.get("avg_cost"):
-                lines.append(f"• {safe_sym}（已持仓｜成本 *${float(pos['avg_cost']):.2f}*）：{safe_advice}")
-                if price_val > 0:
-                    keyboard.append([
-                        {"text": f"🟠 {sym} 减半仓(${price_val:.2f})", "callback_data": f"pos:half:{sym}:{price_val:.2f}"},
-                        {"text": f"🔴 {sym} 已清仓", "callback_data": f"pos:clear:{sym}"},
-                    ])
+                cost_val = float(pos["avg_cost"])
+                if is_ok:
+                    status_txt = safe_advice
+                elif r is None and sym not in requested_us:
+                    status_txt = "盘中持仓护航中"
+                else:
+                    status_txt = "⚠️ 本轮AI未完成（盘中按成本护航，可点重分析）"
+                lines.append(f"• {safe_sym}（已持仓｜成本 *${cost_val:.2f}*）：{status_txt}")
+                if stock_rows_added < _MAX_QUICK_PANEL_BUTTON_ROWS and ":" not in sym:
+                    if price_val > 0:
+                        half_cb = f"pos:half:{sym}:{price_val:.2f}"
+                        clear_cb = f"pos:clear:{sym}"
+                        if len(half_cb.encode("utf-8")) <= 64 and len(clear_cb.encode("utf-8")) <= 64:
+                            keyboard.append([
+                                {"text": f"🟠 {sym} 减半仓(${price_val:.2f})", "callback_data": half_cb},
+                                {"text": f"🔴 {sym} 已清仓", "callback_data": clear_cb},
+                            ])
+                            stock_rows_added += 1
+                    else:
+                        ana_cb = f"pos:analyze:{sym}"
+                        clear_cb = f"pos:clear:{sym}"
+                        if len(ana_cb.encode("utf-8")) <= 64 and len(clear_cb.encode("utf-8")) <= 64:
+                            keyboard.append([
+                                {"text": f"🔍 重分析 {sym}", "callback_data": ana_cb},
+                                {"text": f"🔴 {sym} 已清仓", "callback_data": clear_cb},
+                            ])
+                            stock_rows_added += 1
             else:
-                lines.append(f"• {safe_sym}（空仓观察）：{safe_advice}")
-                keyboard.append([
-                    {"text": f"✏️ 记买入 {sym}", "callback_data": f"pos:askbuy:{sym}"},
-                    {"text": f"🔍 重分析 {sym}", "callback_data": f"pos:analyze:{sym}"},
-                ])
+                status_txt = safe_advice if is_ok else "⚠️ 本轮AI未完成（盘中按规则盯盘，可点重分析）"
+                lines.append(f"• {safe_sym}（空仓观察）：{status_txt}")
+                if stock_rows_added < _MAX_QUICK_PANEL_BUTTON_ROWS and ":" not in sym:
+                    buy_cb = f"pos:askbuy:{sym}"
+                    ana_cb = f"pos:analyze:{sym}"
+                    if len(buy_cb.encode("utf-8")) <= 64 and len(ana_cb.encode("utf-8")) <= 64:
+                        keyboard.append([
+                            {"text": f"✏️ 记买入 {sym}", "callback_data": buy_cb},
+                            {"text": f"🔍 重分析 {sym}", "callback_data": ana_cb},
+                        ])
+                        stock_rows_added += 1
+
+        if len(ordered_syms) > _MAX_QUICK_PANEL_BUTTON_ROWS:
+            lines.append(
+                f"💡 快捷按钮仅展示前 {_MAX_QUICK_PANEL_BUTTON_ROWS} 只，其余标的可直接发 `买 代码 价格` 或 `分析 代码`"
+            )
         if getattr(config, "backtest_enabled", False):
             lines.extend(_build_recent_backtest_panel_lines(escape_telegram_markdown_v1))
         notifier.send_telegram_with_keyboard("\n".join(lines), keyboard)

@@ -1778,7 +1778,7 @@ class GeminiAnalyzer:
                         if isinstance(choices[0], dict)
                         else getattr(choices[0], "finish_reason", None)
                     )
-                    if finish_reason == "length" and response_meta is not None:
+                    if str(finish_reason or "").strip().lower() in {"length", "max_tokens", "incomplete"} and response_meta is not None:
                         response_meta["truncated"] = True
 
                 delta_text = self._extract_stream_text(chunk)
@@ -1861,6 +1861,14 @@ class GeminiAnalyzer:
             while True:
                 try:
                     model_short = model.split("/")[-1] if "/" in model else model
+                    effective_max_tokens = max_tokens
+                    if (
+                        model_short.lower().startswith(("gemini-2.5", "gemini-3"))
+                        and max_tokens >= 8192
+                    ):
+                        # Gemini 2.5/3 (native or OpenRouter/OpenAI-compatible relay) shares maxOutputTokens
+                        # between internal thoughts and visible text; give 16384 budget so visible output isn't cut off.
+                        effective_max_tokens = max(max_tokens, 16384)
                     effective_system_prompt = self.SYSTEM_PROMPT if system_prompt is None else system_prompt
                     messages = [{"role": "user", "content": prompt}]
                     if effective_system_prompt:
@@ -1869,7 +1877,7 @@ class GeminiAnalyzer:
                         "model": model,
                         "messages": messages,
                         "temperature": temperature,
-                        "max_tokens": max_tokens,
+                        "max_tokens": effective_max_tokens,
                     }
                     extra = get_thinking_extra_body(model_short)
                     if extra:
@@ -1877,6 +1885,8 @@ class GeminiAnalyzer:
 
                     # --- Stream path (try first, fallback to non-stream on error) ---
                     if stream:
+                        if response_meta is not None:
+                            response_meta.pop("truncated", None)
                         try:
                             stream_response = self._dispatch_litellm_completion(
                                 model,
@@ -1914,6 +1924,8 @@ class GeminiAnalyzer:
                             last_error = exc
 
                     # --- Non-stream path ---
+                    if response_meta is not None:
+                        response_meta.pop("truncated", None)
                     response = self._dispatch_litellm_completion(
                         model,
                         call_kwargs,
@@ -1925,7 +1937,7 @@ class GeminiAnalyzer:
                     if response and response.choices and response.choices[0].message.content:
                         usage = self._normalize_usage(getattr(response, "usage", None))
                         finish_reason = getattr(response.choices[0], "finish_reason", None)
-                        if finish_reason == "length" and response_meta is not None:
+                        if str(finish_reason or "").strip().lower() in {"length", "max_tokens", "incomplete"} and response_meta is not None:
                             response_meta["truncated"] = True
                         return (response.choices[0].message.content, model, usage)
                     raise ValueError("LLM returned empty response")

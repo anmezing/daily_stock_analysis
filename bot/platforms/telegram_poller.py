@@ -293,6 +293,8 @@ class TelegramBotPoller:
         action = parts[1]
         if action == "list":
             return self._render_positions_summary()
+        if action == "watch":
+            return self._render_watch_summary(), None
         if action == "weekly":
             return self._render_weekly_review(), None
 
@@ -563,17 +565,21 @@ class TelegramBotPoller:
             tp_p = watch.get("take_profit_1")
             stop_txt = f"${float(stop_p):.2f}" if stop_p else "待盘前生成"
             tp_txt = f"${float(tp_p):.2f}" if tp_p else "待盘前生成"
+            safe_sym = escape_telegram_markdown_v1(sym)
             lines.append(
-                f"\n• *{sym}*：{qty:g} 股｜成本 *${avg_cost:.2f}*\n"
+                f"\n• *{safe_sym}*：{qty:g} 股｜成本 *${avg_cost:.2f}*\n"
                 f"  防守止损：`{stop_txt}` ｜ 第一止盈：`{tp_txt}`"
             )
-            if len(buttons) < 5:
-                buttons.append(
-                    [
-                        {"text": f"🔍 分析 {sym}", "callback_data": f"pos:analyze:{sym}"},
-                        {"text": f"🔴 清仓 {sym}", "callback_data": f"pos:clear:{sym}"},
-                    ]
-                )
+            if len(buttons) < 45 and ":" not in sym:
+                ana_cb = f"pos:analyze:{sym}"
+                clr_cb = f"pos:clear:{sym}"
+                if len(ana_cb.encode("utf-8")) <= 64 and len(clr_cb.encode("utf-8")) <= 64:
+                    buttons.append(
+                        [
+                            {"text": f"🔍 分析 {sym}", "callback_data": ana_cb},
+                            {"text": f"🔴 清仓 {sym}", "callback_data": clr_cb},
+                        ]
+                    )
         return "\n".join(lines), (buttons or None)
 
     def _get_current_watchlist(self, cfg: Config) -> List[str]:
@@ -599,11 +605,12 @@ class TelegramBotPoller:
 
         lines = ["🎯 *今日盘中盯盘点位总览*"]
         for sym in all_syms:
+            safe_sym = escape_telegram_markdown_v1(sym)
             w = self.sentinel.get_watch_for_symbol(sym)
             pos = positions.get(sym)
             tag = f"已持仓(成本${pos['avg_cost']:.2f})" if pos else "空仓等买点"
             if not w:
-                lines.append(f"• *{sym}* [{tag}]：待下一次盘前分析或盘中首轮扫描自动生成")
+                lines.append(f"• *{safe_sym}* [{tag}]：待下一次盘前分析或盘中首轮扫描自动生成")
                 continue
             bo = f"${w['breakout_buy']:.2f}" if w.get("breakout_buy") else "—"
             pb = (
@@ -614,7 +621,7 @@ class TelegramBotPoller:
             st = f"${w['hard_stop']:.2f}" if w.get("hard_stop") else "—"
             tp = f"${w['take_profit_1']:.2f}" if w.get("take_profit_1") else "—"
             lines.append(
-                f"• *{sym}* [{tag}]\n"
+                f"• *{safe_sym}* [{tag}]\n"
                 f"  突破买 `{bo}` | 低吸 `{pb}` | 止损 `{st}` | 止盈 `{tp}`"
             )
         return "\n".join(lines)
@@ -633,7 +640,7 @@ class TelegramBotPoller:
         )
         rows: List[List[Dict[str, str]]] = []
         row: List[Dict[str, str]] = []
-        for sym in codes[:6]:
+        for sym in codes[:80]:
             cb = f"pos:analyze:{sym}"
             if ":" in sym or len(cb.encode("utf-8")) > 64:
                 continue

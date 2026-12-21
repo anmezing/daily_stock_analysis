@@ -426,23 +426,272 @@ class MarketAnalyzer:
         
         # 构建 Prompt
         prompt = self._build_review_prompt(overview, news)
-        
+        llm_temp = get_config().llm_temperature
+
         logger.info("[大盘] 调用大模型生成复盘报告...")
         # Use the public generate_text() entry point — never access private analyzer attributes.
         review = self.analyzer.generate_text(
             prompt,
             max_tokens=8192,
-            temperature=get_config().llm_temperature,
+            temperature=llm_temp,
             system_prompt=MARKET_REVIEW_SYSTEM_PROMPT,
         )
 
         if review:
+            if self._is_review_incomplete(review):
+                review = self._continue_incomplete_review(
+                    base_prompt=prompt,
+                    partial_review=review,
+                    temperature=llm_temp,
+                )
             logger.info("[大盘] 复盘报告生成成功，长度: %d 字符", len(review))
             # Inject structured data tables into LLM prose sections
             return self._inject_data_into_review(review, overview)
         else:
             logger.warning("[大盘] 大模型返回为空，使用模板报告")
             return self._generate_template_review(overview, news)
+
+    @classmethod
+    def _extract_section_number(cls, heading_line: str) -> Optional[int]:
+        """Extract canonical section index 1..7 from a ## / ### section heading line."""
+        import re
+
+        m = re.match(
+            r'^#{2,3}(?!#)\s*(?:[^\w\u4e00-\u9fff\r\n]{0,6}\s*)?'
+            r'(?:第?\s*([一二三四五六七])\s*[章节、.．:：\s]|(?<!\d)([1-7])\s*[.．、):：]\s*\S)',
+            heading_line.strip(),
+        )
+        if not m:
+            return None
+        zh_map = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7}
+        if m.group(1):
+            return zh_map.get(m.group(1))
+        if m.group(2):
+            return int(m.group(2))
+        return None
+
+    @classmethod
+    def _find_section_spans(cls, text: str) -> List[Any]:
+        """Return [(section_num, start_idx, end_of_heading_line), ...] for all numbered ##/### headings."""
+        import re
+
+        spans = []
+        for m in re.finditer(r'(?:^|\n)(#{2,3}(?!#)[^\r\n]*)', text):
+            line_str = m.group(1)
+            sec_num = cls._extract_section_number(line_str)
+            if sec_num is not None:
+                spans.append((sec_num, m.start(1), m.end(1)))
+        return spans
+
+    @classmethod
+    def _is_review_incomplete(cls, review: str) -> bool:
+        """Detect if a structured 7-section market review was cut off mid-generation.
+
+        Short unit-test stub outputs without template section headings return False so
+        mocked single-call assertions remain unaffected.
+        """
+        import re
+
+        if not review or not review.strip():
+            return False
+        text = review.strip()
+        spans = cls._find_section_spans(text)
+        # Only enforce 7-section completeness when the output actually follows the numbered section template
+        if not spans:
+            return False
+
+        sec7_spans = [sp for sp in spans if sp[0] == 7]
+        if not sec7_spans:
+            return True
+
+        sec7_end_heading = sec7_spans[-1][2]
+        sec7_body = text[sec7_end_heading:].strip()
+        # Strip optional trailing markdown horizontal rule(s)
+        sec7_body = re.sub(r'(?:\n|\s)*-{3,}\s*$', '', sec7_body).strip()
+        if len(sec7_body) < 12:
+            return True
+
+        terminal_chars = set("。！？.!?”\"'’）)]】」》%*_~`")
+        if sec7_body[-1] in terminal_chars:
+            return False
+
+        # Accept standard closing disclaimers without a trailing period
+        low_tail = sec7_body[-80:].lower()
+        closing_phrases = (
+            "不构成投资建议",
+            "投资需谨慎",
+            "入市需谨慎",
+            "仅供参考",
+            "not investment advice",
+            "not financial advice",
+            "informational purposes only",
+        )
+        if any(low_tail.endswith(p) for p in closing_phrases):
+            return False
+
+        # Accept complete Markdown bullet-list endings (e.g. "- **Invalidation**: QQQ below $520 VWAP")
+        last_line = sec7_body.splitlines()[-1].strip()
+        if re.match(r'^(?:[-*•]|\d+[.)])\s+\S', last_line) and len(last_line) >= 12:
+            dangling_tail = re.search(
+                r'(?:[,:;，：；、/\-—~]|'
+                r'\b(?:and|or|to|of|in|on|at|by|for|with|from|the|a|an|is|are|if|when|below|above|near)\s*)$',
+                last_line,
+                flags=re.IGNORECASE,
+            )
+            if not dangling_tail:
+                return False
+
+        return True
+
+    @classmethod
+    def _stitch_review_continuation(cls, prefix: str, continuation: str) -> str:
+        """Seamlessly stitch an LLM continuation onto a truncated market review."""
+        import re
+
+        if not continuation or not continuation.strip():
+            return prefix
+
+        raw_cont = continuation
+        # Strip accidental outer markdown fences if the model wrapped the continuation
+        stripped_fence = raw_cont.strip()
+        if stripped_fence.startswith("```"):
+            raw_cont = re.sub(r'^\s*```[a-zA-Z]*\r?\n?', '', raw_cont)
+            raw_cont = re.sub(r'\r?\n?```\s*$', '', raw_cont)
+
+        cont_clean = raw_cont.strip()
+        if not cont_clean:
+            return prefix
+
+        had_boundary_space = bool(
+            (prefix and prefix[-1] in " \t\r\n")
+            or (raw_cont and raw_cont[0] in " \t\r\n")
+        )
+
+        # 1) Model regenerated the ENTIRE report (must contain both Section 1 AND Section 7 cleanly)
+        cont_spans = cls._find_section_spans(cont_clean)
+        cont_sec_nums = {sp[0] for sp in cont_spans}
+        if 1 in cont_sec_nums and 7 in cont_sec_nums and not cls._is_review_incomplete(cont_clean):
+            return cont_clean
+
+        prefix_r = prefix.rstrip()
+
+        # Strip a dangling unfinished heading line at the very tail of prefix when continuation starts with '#'
+        if cont_clean.startswith("#"):
+            prefix_r = re.sub(r'(?:^|\n)#{1,4}\s*[^\r\n]{0,12}$', '', prefix_r).rstrip()
+
+        # 2) Model restarted from an already-opened numbered section heading in prefix (check from latest backwards)
+        first_cont_line = cont_clean.splitlines()[0]
+        cont_first_sec = cls._extract_section_number(first_cont_line)
+        if cont_first_sec is not None:
+            prefix_spans = cls._find_section_spans(prefix_r)
+            for sec_num, start_idx, _ in reversed(prefix_spans):
+                if sec_num == cont_first_sec:
+                    head = prefix_r[:start_idx].rstrip()
+                    return f"{head}\n\n{cont_clean}" if head else cont_clean
+
+        # 3) Continuation starts directly at the next section heading
+        if cont_clean.startswith("#"):
+            return f"{prefix_r}\n\n{cont_clean}" if prefix_r else cont_clean
+
+        # 4) Exact suffix-prefix overlap deduplication (e.g. "...面临通" + "面临通胀考验..." or 1-char CJK "通胀...")
+        max_k = min(len(prefix_r), len(cont_clean), 160)
+        for k in range(max_k, 1, -1):
+            if prefix_r.endswith(cont_clean[:k]):
+                return prefix_r + cont_clean[k:]
+        if (
+            prefix_r
+            and cont_clean
+            and prefix_r[-1] == cont_clean[0]
+            and "\u4e00" <= cont_clean[0] <= "\u9fff"
+            and (len(cont_clean) == 1 or cont_clean[1] != cont_clean[0])
+            and (len(prefix_r) == 1 or prefix_r[-2] != prefix_r[-1])
+        ):
+            return prefix_r + cont_clean[1:]
+
+        # 5) Direct character join: preserve word space ONLY when boundary originally had whitespace,
+        # never breaking mid-word ASCII/ticker continuations like "inflat" + "ionary" or "VW" + "AP"
+        if (
+            had_boundary_space
+            and prefix_r
+            and prefix_r[-1].isascii()
+            and prefix_r[-1].isalnum()
+            and cont_clean[0].isascii()
+            and cont_clean[0].isalnum()
+        ):
+            return f"{prefix_r} {cont_clean}"
+        return prefix_r + cont_clean
+
+    def _continue_incomplete_review(
+        self,
+        *,
+        base_prompt: str,
+        partial_review: str,
+        temperature: float,
+    ) -> str:
+        """Request seamless continuation (up to 2 hops, plus 1 concise fallback) when truncated."""
+        current = partial_review
+        cfg_obj = getattr(self, "config", None) or get_config()
+        is_en = self.region == "us" and str(getattr(cfg_obj, "report_language", "zh") or "zh").strip().lower() == "en"
+
+        for attempt in range(1, 3):
+            tail_anchor = current.rstrip()[-36:]
+            logger.warning(
+                "[大盘] 检测到复盘报告未完整收尾（长度 %d 字符，末尾: %r），正在执行第 %d 次自动续写...",
+                len(current),
+                tail_anchor,
+                attempt,
+            )
+            if is_en:
+                cont_prompt = (
+                    f"{base_prompt}\n\n---\n\n"
+                    f"# Partial Output Generated So Far (truncated)\n{current.rstrip()}\n\n---\n\n"
+                    f"[Continuation Instruction]\n"
+                    f"Your previous output was cut off right at `{tail_anchor}`. "
+                    f"Continue IMMEDIATELY from the exact cutoff character to finish the incomplete sentence "
+                    f"and all remaining sections through `### 7. Strategy Plan`. "
+                    f"Do NOT repeat earlier sections and do NOT add meta commentary."
+                )
+            else:
+                cont_prompt = (
+                    f"{base_prompt}\n\n---\n\n"
+                    f"# 已生成的前半部分报告（在此处中断）\n{current.rstrip()}\n\n---\n\n"
+                    f"【无缝续写指令】\n"
+                    f"上一轮输出在「{tail_anchor}」处被截断。请**紧接在截断处最后一个字之后**直接续写，"
+                    f"先补完当前未写完的句子，再依次输出后续所有尚未输出的章节，直至「### 七、策略计划」完整收尾。"
+                    f"严禁重写前面已输出的章节，严禁输出“好的/以下是续写”等说明文字，每节保持精炼（2-3句话）。"
+                )
+
+            piece = self.analyzer.generate_text(
+                cont_prompt,
+                max_tokens=8192,
+                temperature=temperature,
+                system_prompt=MARKET_REVIEW_SYSTEM_PROMPT,
+            )
+            if not piece:
+                break
+            current = self._stitch_review_continuation(current, piece)
+            if not self._is_review_incomplete(current):
+                logger.info("[大盘] 复盘报告自动续写完成，完整长度: %d 字符", len(current))
+                return current
+
+        # Final fallback: if still missing Section 7, ask for a compact full report in one shot
+        if self._is_review_incomplete(current):
+            logger.warning("[大盘] 续写后报告仍未完整覆盖全部章节，尝试精简版全量重生成...")
+            compact_suffix = (
+                "\n\n[CRITICAL LENGTH LIMIT] Keep every section to strictly 1-2 concise sentences (under 600 words total) so all 7 sections complete without truncation."
+                if is_en
+                else "\n\n【强制精简要求】上一轮输出过长导致截断。本次请将一至七节每节严格压缩在 2 句话以内（全文不超过 900 字），确保第一至第七节全部完整输出并正常句号收尾！"
+            )
+            compact = self.analyzer.generate_text(
+                base_prompt + compact_suffix,
+                max_tokens=8192,
+                temperature=temperature,
+                system_prompt=MARKET_REVIEW_SYSTEM_PROMPT,
+            )
+            if compact and not self._is_review_incomplete(compact):
+                return compact
+
+        return current
     
     def _inject_data_into_review(self, review: str, overview: MarketOverview) -> str:
         """Inject structured data tables into the corresponding LLM prose sections."""
@@ -661,7 +910,8 @@ Lagging: {bottom_sectors_text if bottom_sectors_text else "N/A"}"""
 - Output pure Markdown only
 - No JSON
 - No code blocks
-- Use emoji sparingly in headings (at most one per heading){premarket_note_en}
+- Use emoji sparingly in headings (at most one per heading)
+- Keep each section concise and high-signal (2-4 sentences per section) so all 7 sections finish completely{premarket_note_en}
 
 ---
 
@@ -737,6 +987,7 @@ Output the report content directly, no extra commentary.
 - 必须全程使用**简体中文**输出纯 Markdown 文本（除 SPY/QQQ/SMH/VIX/FOMC/CPI 等专有代码缩写外，严禁输出整段英文）
 - 禁止输出 JSON 格式或代码块
 - emoji 仅在标题处少量使用（每个标题最多1个）
+- 篇幅精炼高密度：每个小节控制在 2-4 句话（全文约 1000-1500 字），确保一至七节全部完整收尾，严禁半途截断
 {us_timeliness_rule}
 
 ---
@@ -798,6 +1049,7 @@ Output the report content directly, no extra commentary.
 - 禁止输出 JSON 格式
 - 禁止输出代码块
 - emoji 仅在标题处少量使用（每个标题最多1个）
+- 篇幅精炼高密度：每个小节控制在 2-4 句话（全文约 1000-1500 字），确保一至七节全部完整收尾，严禁半途截断
 
 ---
 

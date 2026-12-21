@@ -80,10 +80,10 @@ class TelegramSender:
             # Telegram API 端点
             api_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
             
-            # Telegram 消息最大长度 4096 字符
+            # Telegram 消息最大长度 4096 UTF-16 字符单元
             max_length = 4096
             
-            if len(content) <= max_length:
+            if self._fits_telegram_limit(content, max_length):
                 # 单条消息发送
                 return self._send_telegram_message(api_url, chat_id, content, message_thread_id)
             else:
@@ -116,7 +116,7 @@ class TelegramSender:
         try:
             api_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
             max_length = 4096
-            if len(content) <= max_length:
+            if self._fits_telegram_limit(content, max_length):
                 return self._send_telegram_message(
                     api_url, chat_id, content, message_thread_id, reply_markup=reply_markup
                 )
@@ -248,6 +248,107 @@ class TelegramSender:
 
         return False
     
+    @staticmethod
+    def _telegram_utf16_len(text: str) -> int:
+        """Telegram enforces 4096 UTF-16 code units (surrogate-pair emojis count as 2)."""
+        return len((text or "").encode("utf-16-le", errors="surrogatepass")) // 2
+
+    def _has_visible_telegram_text(self, text: str) -> bool:
+        """Return True only if text remains non-empty after whitespace and Telegram Markdown stripping."""
+        if not text or not text.strip():
+            return False
+        return bool(self._convert_to_telegram_markdown(text).strip())
+
+    def _fits_telegram_limit(self, text: str, max_length: int = 4096) -> bool:
+        """Check whether both raw text and converted Telegram Markdown fit within max_length UTF-16 units."""
+        if self._telegram_utf16_len(text) > max_length:
+            return False
+        converted = self._convert_to_telegram_markdown(text)
+        return self._telegram_utf16_len(converted) <= max_length
+
+    def _split_oversized_section(self, section: str, max_length: int) -> List[str]:
+        """Recursively split a single section that exceeds max_length (e.g. market review without \\n---\\n)."""
+        if not self._has_visible_telegram_text(section):
+            return []
+        if self._fits_telegram_limit(section, max_length):
+            return [section]
+
+        # Try hierarchical semantic boundaries: ## headings -> ### headings -> blank lines -> single lines
+        for pattern, restore_prefix in (
+            ("\n## ", "## "),
+            ("\n### ", "### "),
+            ("\n\n", ""),
+            ("\n", ""),
+        ):
+            if pattern not in section:
+                continue
+            raw_parts = section.split(pattern)
+            joiner = "\n\n" if restore_prefix else pattern
+            pieces = [raw_parts[0]] + [f"{restore_prefix}{p}" for p in raw_parts[1:]]
+            pieces = [p for p in pieces if self._has_visible_telegram_text(p)]
+            if len(pieces) <= 1:
+                continue
+
+            packed: List[str] = []
+            buf: List[str] = []
+            for piece in pieces:
+                candidate = joiner.join(buf + [piece]) if buf else piece
+                if self._fits_telegram_limit(candidate, max_length):
+                    buf.append(piece)
+                else:
+                    if buf:
+                        packed.append(joiner.join(buf))
+                        buf = []
+                    if self._fits_telegram_limit(piece, max_length):
+                        buf = [piece]
+                    else:
+                        packed.extend(self._split_oversized_section(piece, max_length))
+            if buf:
+                packed.append(joiner.join(buf))
+            return [c for c in packed if self._has_visible_telegram_text(c)]
+
+        # Last-resort hard character slice (accounting for surrogate pairs / bracket escaping headroom)
+        slices: List[str] = []
+        step = max(1, max_length // 2)
+        start = 0
+        while start < len(section):
+            end = min(len(section), start + max_length)
+            while end > start + 1 and not self._fits_telegram_limit(section[start:end], max_length):
+                end = max(start + 1, end - max(1, (end - start) // 4) if (end - start) > 32 else end - 1)
+            if end <= start:
+                end = min(len(section), start + step)
+            seg = section[start:end]
+            if self._has_visible_telegram_text(seg):
+                slices.append(seg)
+            start = end
+        return slices
+
+    def _split_telegram_chunks(self, content: str, max_length: int = 4096) -> List[str]:
+        """Split long Telegram content into <= max_length chunks without dropping oversized sections."""
+        sections = [s for s in content.split("\n---\n") if self._has_visible_telegram_text(s)]
+        chunks: List[str] = []
+        current_chunk: List[str] = []
+
+        for section in sections:
+            candidate = "\n---\n".join(current_chunk + [section]) if current_chunk else section
+            if self._fits_telegram_limit(candidate, max_length):
+                current_chunk.append(section)
+                continue
+
+            if current_chunk:
+                chunks.append("\n---\n".join(current_chunk))
+                current_chunk = []
+
+            if self._fits_telegram_limit(section, max_length):
+                current_chunk = [section]
+            else:
+                chunks.extend(self._split_oversized_section(section, max_length))
+
+        if current_chunk:
+            chunks.append("\n---\n".join(current_chunk))
+
+        return [c for c in chunks if self._has_visible_telegram_text(c)]
+
     def _send_telegram_chunked(
         self,
         api_url: str,
@@ -258,42 +359,25 @@ class TelegramSender:
         reply_markup: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """分段发送长 Telegram 消息"""
-        # 按段落分割
-        sections = content.split("\n---\n")
-        
-        current_chunk = []
-        current_length = 0
+        chunks = self._split_telegram_chunks(content, max_length)
+        if not chunks:
+            logger.warning("Telegram 待发送消息为空，跳过发送")
+            return False
         all_success = True
-        chunk_index = 1
-        
-        for section in sections:
-            section_length = len(section) + 5  # +5 for "\n---\n"
-            
-            if current_length + section_length > max_length:
-                # 发送当前块
-                if current_chunk:
-                    chunk_content = "\n---\n".join(current_chunk)
-                    logger.info(f"发送 Telegram 消息块 {chunk_index}...")
-                    if not self._send_telegram_message(api_url, chat_id, chunk_content, message_thread_id):
-                        all_success = False
-                    chunk_index += 1
-                
-                # 重置
-                current_chunk = [section]
-                current_length = section_length
-            else:
-                current_chunk.append(section)
-                current_length += section_length
-        
-        # 发送最后一块（按钮附在最后一块底部）
-        if current_chunk:
-            chunk_content = "\n---\n".join(current_chunk)
-            logger.info(f"发送 Telegram 消息块 {chunk_index}...")
+        total_chunks = len(chunks)
+
+        for chunk_index, chunk_content in enumerate(chunks, 1):
+            is_last = chunk_index == total_chunks
+            logger.info(f"发送 Telegram 消息块 {chunk_index}/{total_chunks}...")
             if not self._send_telegram_message(
-                api_url, chat_id, chunk_content, message_thread_id, reply_markup=reply_markup
+                api_url,
+                chat_id,
+                chunk_content,
+                message_thread_id,
+                reply_markup=reply_markup if is_last else None,
             ):
                 all_success = False
-                
+
         return all_success
 
     def _send_telegram_photo(self, image_bytes: bytes) -> bool:

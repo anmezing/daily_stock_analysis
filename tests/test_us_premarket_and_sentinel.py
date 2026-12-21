@@ -2423,6 +2423,254 @@ class TestPositionTrackerSentinelAndTelegramClosedLoop(unittest.TestCase):
             152.4,
         )
 
+    def test_market_review_truncation_continuation_telegram_chunking_and_full_quick_panel(self) -> None:
+        import main as main_mod
+        from src.core.market_profile import US_PROFILE
+        from src.core.market_strategy import get_market_strategy_blueprint
+        from src.market_analyzer import MarketAnalyzer, MarketIndex, MarketOverview
+
+        # 1) Reproduce exact mid-word cutoff ("...面临通") and verify seamless continuation + overlap dedup
+        partial_part = (
+            "## 2026-12-21 美股盘前大盘风向与宏观排雷晨报\n\n"
+            "### 一、市场总结\n隔夜美股三大指数窄幅震荡，盘前期指微涨。\n\n"
+            "### 二、指数点评\n标普500与纳指维持均线支撑。\n\n"
+            "### 三、资金动向\n10Y美债收益率平稳，VIX回落。\n\n"
+            "### 四、热点解读 🔍\n"
+            "由于年关将至，华尔街的传统“圣诞老人行情”（Santa Claus Rally）面临通"
+        )
+        continuation_part = (
+            "面临通胀黏性与美联储政策路径演变的双重考验。\n\n"
+            "### 五、后市展望\n重点观察开盘后前15分钟 QQQ 能否站稳盘前 VWAP。\n\n"
+            "### 六、风险提示\n圣诞节前流动性缩量可能放大期权调仓波动。\n\n"
+            "### 七、策略计划 (Strategy Plan)\n"
+            "维持均衡 Neutral 姿态，总仓位控制在 50% 以内；若 QQQ 放量跌破盘前低点则转入防守。"
+            "建议仅供参考，不构成投资建议。"
+        )
+        self.assertTrue(MarketAnalyzer._is_review_incomplete(partial_part))
+
+        mock_llm = MagicMock()
+        mock_llm.is_available.return_value = True
+        mock_llm.generate_text.side_effect = [partial_part, continuation_part]
+
+        ma = MarketAnalyzer.__new__(MarketAnalyzer)
+        ma.config = Config(report_language="zh", llm_temperature=0.3)
+        ma.analyzer = mock_llm
+        ma.profile = US_PROFILE
+        ma.strategy = get_market_strategy_blueprint("us")
+        ma.region = "us"
+
+        overview = MarketOverview(
+            date="2026-12-21",
+            session="pre_market",
+            indices=[MarketIndex(code="SPX", name="标普500", current=5950.0, change=12.0, change_pct=0.2)],
+        )
+        with patch("src.market_analyzer.get_config", return_value=ma.config):
+            full_review = ma.generate_market_review(overview, [])
+
+        self.assertEqual(mock_llm.generate_text.call_count, 2)
+        self.assertIn("面临通胀黏性与美联储政策路径演变", full_review)
+        self.assertNotIn("面临通面临通", full_review)
+        self.assertIn("### 七、策略计划", full_review)
+        self.assertFalse(MarketAnalyzer._is_review_incomplete(full_review))
+
+        # Same-heading restart in continuation replaces the truncated section cleanly without duplicating heading
+        restarted_sec4 = (
+            "### 四、热点解读 🔍\n完整重写后的第四节内容。\n\n"
+            "### 五、后市展望\n观望开盘量能。\n\n"
+            "### 六、风险提示\n流动性偏低。\n\n"
+            "### 七、策略计划\n控制仓位。建议仅供参考，不构成投资建议。"
+        )
+        stitched_restart = MarketAnalyzer._stitch_review_continuation(partial_part, restarted_sec4)
+        self.assertEqual(stitched_restart.count("热点解读"), 1)
+        self.assertNotIn("面临通", stitched_restart)
+
+        # 2) Gemini 2.5/3 gets 16384 effective max_tokens in _call_litellm while DeepSeek keeps 8192
+        gem_analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        gem_analyzer._router = None
+        seen_max_tokens = {}
+
+        def _capture_completion(**kwargs):
+            seen_max_tokens[kwargs["model"]] = kwargs["max_tokens"]
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="ok"), finish_reason="MAX_TOKENS")],
+                usage=None,
+            )
+
+        for test_model in ("gemini/gemini-3-flash-preview", "deepseek/deepseek-chat"):
+            t_cfg = MagicMock()
+            t_cfg.litellm_model = test_model
+            t_cfg.litellm_fallback_models = []
+            t_cfg.llm_model_list = []
+            t_cfg.gemini_max_retries = 0
+            t_cfg.gemini_retry_delay = 0.0
+            meta_check: dict = {}
+            with patch("src.analyzer.get_config", return_value=t_cfg), \
+                 patch("src.analyzer.get_api_keys_for_model", return_value=["sk-test"]), \
+                 patch("src.analyzer.extra_litellm_params", return_value={}), \
+                 patch("src.analyzer.get_configured_llm_models", return_value=[]), \
+                 patch("src.analyzer.get_thinking_extra_body", return_value=None), \
+                 patch("src.analyzer.get_llm_rate_limiter"), \
+                 patch("src.analyzer.litellm.completion", side_effect=_capture_completion):
+                gem_analyzer._call_litellm(
+                    "prompt",
+                    generation_config={"max_tokens": 8192, "temperature": 0.3},
+                    response_meta=meta_check,
+                )
+            self.assertTrue(meta_check.get("truncated"))
+
+        self.assertEqual(seen_max_tokens["gemini/gemini-3-flash-preview"], 16384)
+        self.assertEqual(seen_max_tokens["deepseek/deepseek-chat"], 8192)
+
+        # 3) TelegramSender splits >4096 market review WITHOUT "\n---\n" along "### " headings & checks UTF-16 length
+        tg_cfg = Config(telegram_bot_token="test-token", telegram_chat_id="998877")
+        sender = TelegramSender(tg_cfg)
+        long_review_no_hr = "\n\n".join(
+            [f"### 第{i}节 标题 🎯\n" + ("美股盘前宏观与板块推演内容[重点观察]。" * 45) for i in range(1, 8)]
+        )
+        self.assertGreater(len(long_review_no_hr), 4096)
+        chunks = sender._split_telegram_chunks(long_review_no_hr, 4096)
+        self.assertGreaterEqual(len(chunks), 2)
+        for ch in chunks:
+            self.assertTrue(sender._fits_telegram_limit(ch, 4096))
+
+        # 4) Quick panel shows ALL 10+ US stocks (no [:6] cap), holds first, STOCK_LIST order, and degraded/unlisted visibility
+        self.tracker.record_buy("NVDA", price=135.0, quantity=20)
+        self.tracker.record_buy("ORCL", price=175.0, quantity=10)  # Active holding NOT in requested_codes
+
+        configured_10 = ["AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSM", "SPCX", "ASML", "AVGO", "NVDA"]
+        # Simulate scrambled ThreadPoolExecutor as_completed order + 1 failed LLM call (ASML)
+        scrambled_results = [
+            AnalysisResult(code="META", name="Meta", sentiment_score=50, trend_prediction="震荡", operation_advice="观望", success=True, current_price=600.0),
+            AnalysisResult(code="TSM", name="TSMC", sentiment_score=65, trend_prediction="看多", operation_advice="买入", success=True, current_price=200.0),
+            AnalysisResult(code="SPCX", name="SPCX", sentiment_score=50, trend_prediction="震荡", operation_advice="观望", success=True, current_price=25.0),
+            AnalysisResult(code="ASML", name="ASML", sentiment_score=50, trend_prediction="震荡", operation_advice="持有", success=False, error_message="429 quota"),
+            AnalysisResult(code="AVGO", name="Broadcom", sentiment_score=52, trend_prediction="震荡", operation_advice="观望", success=True, current_price=230.0),
+            AnalysisResult(code="NVDA", name="NVIDIA", sentiment_score=78, trend_prediction="看多", operation_advice="持有", success=True, current_price=142.0),
+            AnalysisResult(code="AMZN", name="Amazon", sentiment_score=68, trend_prediction="看多", operation_advice="买入", success=True, current_price=225.0),
+            AnalysisResult(code="GOOGL", name="Alphabet", sentiment_score=55, trend_prediction="震荡", operation_advice="观望", success=True, current_price=190.0),
+            AnalysisResult(code="MSFT", name="Microsoft", sentiment_score=60, trend_prediction="看多", operation_advice="买入", success=True, current_price=445.0),
+            AnalysisResult(code="AAPL", name="Apple", sentiment_score=58, trend_prediction="震荡", operation_advice="观望", success=True, current_price=250.0),
+        ]
+        panel_notifier = MagicMock()
+        panel_notifier._is_telegram_configured.return_value = True
+        panel_cfg = Config(
+            stock_list=configured_10,
+            telegram_bot_token="test-token",
+            telegram_chat_id="998877",
+            telegram_bot_polling="auto",
+            backtest_enabled=False,
+        )
+        with patch("src.services.position_tracker_service.get_position_tracker", return_value=self.tracker):
+            main_mod._maybe_send_telegram_quick_panel(
+                panel_cfg,
+                panel_notifier,
+                scrambled_results,
+                requested_codes=configured_10,
+                include_unlisted_holdings=True,
+            )
+
+        panel_notifier.send_telegram_with_keyboard.assert_called_once()
+        panel_text, panel_kb = panel_notifier.send_telegram_with_keyboard.call_args.args
+        # 10 configured + 1 unlisted active holding (ORCL) = 11 total, 9 AI succeeded
+        self.assertIn("共 11 只｜AI完成 9 只", panel_text)
+        bullet_lines = [ln for ln in panel_text.splitlines() if ln.startswith("• ")]
+        self.assertEqual(len(bullet_lines), 11)
+        # Active holdings (NVDA, ORCL) appear at the very top, followed by flat stocks in STOCK_LIST order (AAPL, MSFT, ...)
+        self.assertTrue(bullet_lines[0].startswith("• NVDA（已持仓"))
+        self.assertTrue(bullet_lines[1].startswith("• ORCL（已持仓"))
+        self.assertTrue(bullet_lines[2].startswith("• AAPL（空仓观察）：观望"))
+        self.assertTrue(bullet_lines[3].startswith("• MSFT（空仓观察）：买入"))
+        self.assertIn("ASML（空仓观察）：⚠️ 本轮AI未完成", panel_text)
+        # 1 top utility row + 11 stock rows = 12 keyboard rows (all 11 stocks have buttons, including ORCL with price=0)
+        self.assertEqual(len(panel_kb), 12)
+
+        # Poller pos:watch callback & >6 watchlist buttons work seamlessly
+        poller = TelegramBotPoller(
+            config=panel_cfg,
+            position_tracker=self.tracker,
+            sentinel=self.sentinel,
+            lease_path=self.lease_file,
+            config_manager=self.cfg_mgr,
+        )
+        self.cfg_mgr.apply_updates([("STOCK_LIST", ",".join(configured_10))], set(), "******")
+        with patch("bot.platforms.telegram_poller.get_config", return_value=panel_cfg):
+            watch_msg, _ = poller.handle_callback("998877", "pos:watch")
+            self.assertIn("今日盘中盯盘点位总览", watch_msg)
+            wl_text, wl_kb = poller._render_watchlist()
+            self.assertIn("共 10 只", wl_text)
+            self.assertEqual(sum(len(row) for row in (wl_kb or [])), 10)
+
+        # 5) Adversarial edge cases:
+        # 5a) Continuation starting with "## 七、策略计划" must NOT overwrite Sections 1-6
+        stitched_sec7_only = MarketAnalyzer._stitch_review_continuation(
+            partial_part,
+            "## 七、策略计划\n维持均衡姿态，总仓位控制在50%以内。建议仅供参考，不构成投资建议",
+        )
+        self.assertIn("### 一、市场总结", stitched_sec7_only)
+        self.assertIn("## 七、策略计划", stitched_sec7_only)
+        self.assertFalse(MarketAnalyzer._is_review_incomplete(stitched_sec7_only))
+
+        # 5b) Decimal "4.7." in Section 3 heading must NOT fool _is_review_incomplete into seeing Section 7
+        dec_trunc = "### 1. Market Summary\nStocks mixed.\n\n### 3. Fund Flows (10Y at 4.7. Dollar Steady)\nYields rose."
+        self.assertTrue(MarketAnalyzer._is_review_incomplete(dec_trunc))
+
+        # 5c) Bullet-list English Section 7 without trailing period is recognized as complete (no extra LLM calls)
+        en_bullets_ok = (
+            "### 1. Market Summary\nMixed session.\n\n"
+            "### 7. Strategy Plan\n"
+            "- **Stance**: Neutral\n"
+            "- **Invalidation**: QQQ 15m close below $520 VWAP"
+        )
+        self.assertFalse(MarketAnalyzer._is_review_incomplete(en_bullets_ok))
+
+        # 5d) Mid-word ASCII/ticker continuation ("VW" + "AP") & 1-char CJK overlap ("面临通" + "通胀...")
+        self.assertEqual(
+            MarketAnalyzer._stitch_review_continuation("盘前站稳 VW", "AP 之上。"),
+            "盘前站稳 VWAP 之上。",
+        )
+        self.assertEqual(
+            MarketAnalyzer._stitch_review_continuation("面临通", "通胀考验。"),
+            "面临通胀考验。",
+        )
+
+        # 5e) Trailing "\n---\n\n" on >4090-char report never emits empty/whitespace trailing chunk (preserves reply_markup)
+        borderline_with_hr = ("A" * 4092) + "\n---\n\n"
+        hr_chunks = sender._split_telegram_chunks(borderline_with_hr, 4096)
+        self.assertEqual(len(hr_chunks), 1)
+        self.assertEqual(hr_chunks[0], "A" * 4092)
+
+        # 5f) Truncation flag on failed primary stream does NOT leak onto clean fallback model
+        leak_cfg = MagicMock()
+        leak_cfg.litellm_model = "openai/gemini-3-flash-preview"
+        leak_cfg.litellm_fallback_models = ["deepseek/deepseek-chat"]
+        leak_cfg.llm_model_list = []
+        leak_cfg.gemini_max_retries = 0
+        leak_cfg.gemini_retry_delay = 0.0
+
+        def _stream_then_fallback(model, call_kwargs, **kw):
+            if model == "openai/gemini-3-flash-preview":
+                self.assertEqual(call_kwargs["max_tokens"], 16384)
+                if call_kwargs.get("stream"):
+                    return iter([{"choices": [{"delta": {"content": ""}, "finish_reason": "MAX_TOKENS"}]}])
+                raise RuntimeError("primary exhausted")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="clean fallback"), finish_reason="stop")],
+                usage=None,
+            )
+
+        leak_meta: dict = {}
+        with patch("src.analyzer.get_config", return_value=leak_cfg), \
+             patch.object(gem_analyzer, "_dispatch_litellm_completion", side_effect=_stream_then_fallback):
+            fb_txt, fb_model, _ = gem_analyzer._call_litellm(
+                "prompt",
+                generation_config={"max_tokens": 8192, "temperature": 0.3},
+                stream=True,
+                response_meta=leak_meta,
+            )
+        self.assertEqual(fb_txt, "clean fallback")
+        self.assertEqual(fb_model, "deepseek/deepseek-chat")
+        self.assertNotIn("truncated", leak_meta)
+
 
 if __name__ == "__main__":
     unittest.main()

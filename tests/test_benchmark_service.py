@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Benchmark series: window returns, regime snapshot and the off switch."""
 
-from datetime import date
+from datetime import date, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -85,3 +85,26 @@ def test_disabled_benchmark_returns_none():
 
     assert service.ensure("us", date(2024, 1, 1), date(2024, 1, 5)) is None
     assert service.return_pct("us", date(2024, 1, 1), date(2024, 1, 5)) is None
+
+
+def test_snapshot_stitches_live_price_when_today_bar_lags():
+    """Regression for 2026-12-21 SPY 727.39 -> 731.93 live reclaim of MA200."""
+    db = FakeDB()
+    service = BenchmarkService(db, config=_config())
+    # 200 days at 731.50 except last cached Friday at 727.39 -> MA200 ~ 731.48
+    days = [date(2026, 1, 1) + timedelta(days=i) for i in range(200)]
+    closes = [731.55] * 199 + [727.39]
+    frame = pd.DataFrame(
+        {"date": days, "open": closes, "high": closes, "low": closes, "close": closes, "volume": [1_000_000] * 200}
+    )
+    with patch.object(service, "_download", return_value=frame):
+        service.ensure("us", days[0], days[-1])
+
+    monday = days[-1] + timedelta(days=3)
+    stale_snap = service.snapshot("us", monday)
+    assert stale_snap["above_ma200"] is False
+
+    live_snap = service.snapshot("us", monday, live_price=731.93)
+    assert live_snap["close"] == 731.93
+    assert live_snap["above_ma200"] is True
+    assert live_snap["risk_on"] is True

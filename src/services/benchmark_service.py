@@ -148,18 +148,44 @@ class BenchmarkService:
         except (TypeError, ValueError, ZeroDivisionError):
             return None
 
-    def snapshot(self, market: str, as_of: Optional[date] = None) -> Dict[str, Any]:
+    def snapshot(
+        self,
+        market: str,
+        as_of: Optional[date] = None,
+        live_price: Optional[float] = None,
+    ) -> Dict[str, Any]:
         """Return a compact regime snapshot (trend vs MA200, 20d volatility).
 
-        Reads cached benchmark bars only. Population happens during backtests,
-        so an analysis never blocks on an index download.
+        Reads cached benchmark bars only. When *live_price* is supplied and the
+        cached daily series has not yet settled *as_of*'s bar (e.g. 16:20 ET
+        post-market before Yahoo publishes today's daily row), *live_price* is
+        stitched in-memory so SPY reclaiming MA200 is reflected immediately.
         """
         as_of = as_of or date.today()
         series = [item for item in self._load_series(market) if item[0] <= as_of]
         closes = [float(item[2]) for item in series if item[2] is not None]
+        if live_price is not None:
+            try:
+                lp = float(live_price)
+            except (TypeError, ValueError):
+                lp = 0.0
+            if lp > 0:
+                if series and series[-1][0] < as_of:
+                    is_active_day = True
+                    try:
+                        from src.core.trading_calendar import is_market_open
+
+                        is_active_day = bool(is_market_open(market, as_of))
+                    except Exception:
+                        is_active_day = as_of.weekday() < 5
+                    if is_active_day and (not closes or abs(lp - closes[-1]) > 1e-6):
+                        closes = closes + [lp]
+                elif series and series[-1][0] == as_of and closes:
+                    closes = closes[:-1] + [lp]
         if len(closes) < 20:
             return {}
         last = closes[-1]
+        ma50 = sum(closes[-50:]) / len(closes[-50:]) if len(closes) >= 50 else None
         ma200 = sum(closes[-200:]) / len(closes[-200:]) if len(closes) >= 200 else None
         returns = [
             (closes[index] - closes[index - 1]) / closes[index - 1] * 100
@@ -182,7 +208,9 @@ class BenchmarkService:
         return {
             "code": self.code_for(market),
             "close": round(last, 4),
+            "ma50": round(ma50, 4) if ma50 else None,
             "ma200": round(ma200, 4) if ma200 else None,
+            "above_ma50": bool(ma50 and last >= ma50) if ma50 else None,
             "above_ma200": bool(ma200 and last >= ma200),
             "return_20d": _return_over(20),
             "return_60d": _return_over(60),

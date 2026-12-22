@@ -338,7 +338,7 @@ tail -f /opt/stock-analyzer/logs/stock_analysis_*.log
 # 检查进程
 ps aux | grep main.py
 
-# 检查最近的报告
+# 检查最近的报告（美股双时段运行会按 _pre / _post 独立归档，互不覆盖）
 ls -la /opt/stock-analyzer/reports/
 ```
 

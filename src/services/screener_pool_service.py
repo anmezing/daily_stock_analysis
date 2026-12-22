@@ -118,6 +118,11 @@ class ScreenerPoolService:
         pool = self.load()
         items: Dict[str, Any] = pool.get("items") or {}
         run_day = (today or result.get("as_of") or date.today().isoformat())[:10]
+        primary_pick_symbols = {
+            str(item["symbol"]).upper()
+            for item in (result.get("picks") or [])
+            if item.get("symbol")
+        }
         picks = [
             item for item in ((result.get("picks") or []) + (result.get("challengers") or []))
             if item.get("symbol")
@@ -129,6 +134,7 @@ class ScreenerPoolService:
         }
         for item in items.values():
             item["today_selected"] = False
+            item["is_primary_pick"] = False
 
         for pick in picks:
             symbol = str(pick["symbol"]).upper()
@@ -196,6 +202,7 @@ class ScreenerPoolService:
                 "consecutive_days": consecutive,
                 "missing_days": 0,
                 "today_selected": True,
+                "is_primary_pick": symbol in primary_pick_symbols,
                 "stage": stage,
                 "stage_changed": stage != previous_stage,
                 "promoted_today": promoted_today,
@@ -214,9 +221,9 @@ class ScreenerPoolService:
                 "plan": pick.get("plan"),
             }
 
-        # Same-sector competition: a new stronger name must not be blocked by
-        # an older pool member.  Keep the best two per sector; if a challenger
-        # is clearly stronger, the weaker incumbent is marked replaced.
+        # Same-sector competition: today's active selections (especially promoted ready/trigger
+        # veterans and primary Top-N picks) MUST NOT be evicted by an absent incumbent's stale score
+        # (fixes SKHY today_selected=False evicting newly selected PANW today_selected=True).
         sector_items: Dict[str, List[Dict[str, Any]]] = {}
         for symbol, item in items.items():
             if item.get("stage") == "dropped":
@@ -224,9 +231,22 @@ class ScreenerPoolService:
             sector = str(item.get("sector_etf") or "")
             sector_items.setdefault(sector, []).append(item)
         for sector, rows in sector_items.items():
-            rows.sort(key=lambda item: float(item.get("last_score") or 0), reverse=True)
+            rows.sort(
+                key=lambda item: (
+                    1 if item.get("today_selected") else 0,
+                    1 if item.get("stage") in ("ready", "trigger") else 0,
+                    1 if item.get("is_primary_pick") else 0,
+                    int(item.get("consecutive_days") or 0),
+                    float(item.get("last_score") or 0),
+                ),
+                reverse=True,
+            )
             for weak in rows[_MAX_PER_SECTOR:]:
+                prev_st = weak.get("stage")
                 weak["stage"] = "dropped"
+                weak["stage_changed"] = prev_st != "dropped"
+                weak["promoted_today"] = False
+                weak["strong"] = False
                 weak["drop_reason"] = f"同板块竞争落选（保留前 {_MAX_PER_SECTOR}）"
 
         # Names that disappeared from today's list are NOT dropped immediately:

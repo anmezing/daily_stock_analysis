@@ -16,6 +16,7 @@ YfinanceFetcher - 兜底数据源 (Priority 4)
 
 import csv
 import logging
+import re
 from datetime import datetime
 from io import StringIO
 from typing import Optional, List, Dict, Any
@@ -888,11 +889,31 @@ class YfinanceFetcher(BaseFetcher):
                 pe_ratio = _positive_float_or_none(info_dict.get('trailingPE'))
                 pb_ratio = _positive_float_or_none(info_dict.get('priceToBook'))
                 # 换手率 = 成交量 / 流通股本：美港股行情源都不直接给，需自行计算
+                # 对 TSM（TWD 财报币种，1 ADR = 5 普通股）、ASML（EUR 财报币种 / New York Reg）等外资美股存托证券，
+                # Yahoo 的 floatShares/sharesOutstanding 常返回母市场普通股总股本，此时按 marketCap / price 反推美股存托份额修正。
                 float_shares = (
                     _positive_float_or_none(info_dict.get('floatShares'))
                     or _positive_float_or_none(info_dict.get('sharesOutstanding'))
                 )
-                if volume and float_shares:
+                quote_ccy = str(info_dict.get('currency') or '').strip().upper()
+                fin_ccy = str(info_dict.get('financialCurrency') or '').strip().upper()
+                is_foreign_ccy_us_listing = bool(not is_hk_stock and quote_ccy == 'USD' and fin_ccy and fin_ccy != 'USD')
+                is_adr_security = bool(
+                    not is_hk_stock
+                    and (
+                        is_foreign_ccy_us_listing
+                        or re.search(
+                            r"\b(?:ADR|ADS|AMER(?:ICAN)?\s+DEP|NY\s+REG(?:\s+SHS)?|NEW\s+YORK\s+RE)\b",
+                            f"{info_name} {info_dict.get('shortName', '')}",
+                            re.IGNORECASE,
+                        )
+                    )
+                )
+                if is_adr_security and float_shares and market_cap and price and float(market_cap) > 0 and float(price) > 0:
+                    implied_adr_shares = float(market_cap) / float(price)
+                    if implied_adr_shares > 0 and (float_shares / implied_adr_shares) >= 1.8:
+                        float_shares = implied_adr_shares
+                if volume and float_shares and float_shares > 0:
                     turnover_rate = round(float(volume) / float_shares * 100, 4)
             except Exception:
                 name = STOCK_NAME_MAP.get(normalized_code, '') or STOCK_NAME_MAP.get(symbol, '')

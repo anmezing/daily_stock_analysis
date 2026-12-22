@@ -60,7 +60,7 @@ DEFAULT_WATCH_STATE_PATH = os.path.join("data", ".intraday_watch_state.json")
 _BREAKING_KEYWORDS = (
     "8-k", "guidance", "upgrade", "downgrade", "tariff", "export", "ban",
     "probe", "investigation", "lawsuit", "halted", "offering", "buyback",
-    "contract", "acquire", "merger", "beat", "miss", "fed", "cpi",
+    "contract", "acquire", "merger", "beat", "miss",
     "指引", "上调", "下调", "关税", "管制", "调查", "收购", "大单", "财报",
 )
 
@@ -68,35 +68,73 @@ _BREAKING_EN_PATTERN = re.compile(
     r"(?:"
     r"\b8-k\b|"
     r"\bguidance\b|"
-    r"\bupgrades?d?\b|"
-    r"\bdowngrades?d?\b|"
+    r"\b(?:upgraded\s+(?:to|by|from|at)|downgraded\s+(?:to|by|from|at)|(?:analyst|rating|stock)\s+(?:upgrades?|downgrades?)|(?:upgrades?|downgrades?)\s+(?:[a-z0-9.&'-]+\s+){1,4}to\s+(?:buy|sell|hold|neutral|overweight|underweight|outperform|underperform|equal[- ]weight|strong\s+buy))\b|"
     r"\btariffs?\b|"
-    r"\bexports?\b|"
+    r"\bexport\s+(?:bans?|curbs?|controls?|restrictions?|limits?)\b|"
     r"\bbans?\b|\bbanned\b|"
     r"\bprobes?d?\b|"
     r"\binvestigations?\b|"
-    r"\blawsuits?\b|"
-    r"\bhalt(?:s|ed)?\b|"
+    r"\blawsuits?\b|\bsued\b|"
+    r"\b(?:trading\s+)?halt(?:s|ed)?\b|"
     r"\b(?:secondary|share|stock|equity|public|convertible|debt|follow-on)\s+offerings?\b|"
-    r"\bbuybacks?\b|"
-    r"(?<!option\s)(?<!options\s)(?<!futures\s)\bcontracts?\b|"
+    r"\bbuybacks?\b|\brepurchases?\b|"
+    r"(?<!option\s)(?<!options\s)(?<!futures\s)\b(?:8-k|awarded|wins?|signs?|lands?|secures?|announces?)\b(?:\s+[$a-z0-9.,%-]+){0,5}\s+\bcontracts?\b|"
     r"\bacquires?d?\b|\bacquisitions?\b|"
     r"\bmergers?\b|"
-    r"\bbeats?\b|"
-    r"(?<!don't\s)(?<!dont\s)(?<!not\s)(?<!never\s)(?<!to\s)\bmiss(?:ed|es)?\b|"
-    r"\bfed\b|\bfomc\b|\bcpi\b"
+    r"\b(?:q[1-4]|eps|revenue|earnings|profit|sales)\s+beats?\b|\bbeats?\s+(?:q[1-4]|eps|revenue|earnings|estimates?|consensus)\b|"
+    r"(?<!don't\s)(?<!dont\s)(?<!not\s)(?<!never\s)(?<!to\s)\bmiss(?:ed|es)?\s+(?:q[1-4]|eps|revenue|earnings|guidance|estimates?|consensus)\b"
     r")",
     re.IGNORECASE,
 )
 
 _BREAKING_ZH_KEYWORDS = (
-    "指引", "上调", "下调", "关税", "管制", "调查", "诉讼",
-    "停牌", "增发", "回购", "收购", "并购", "大单", "超预期", "不及预期", "财报",
+    "指引", "上调评级", "下调评级", "上调目标价", "下调目标价", "关税", "管制", "调查", "诉讼",
+    "停牌", "增发", "回购", "收购", "并购", "大单", "中标", "超预期", "不及预期", "财报",
 )
+
+_COMPANY_STOPWORDS = {
+    "inc", "corp", "corporation", "co", "company", "ltd", "limited", "plc", "nv", "sa",
+    "holdings", "holding", "group", "technologies", "technology", "platforms", "platform",
+    "systems", "semiconductor", "semiconductors", "micro", "devices", "class", "adr", "shs",
+    "reg", "ny", "sp", "the", "and", "of",
+}
+
+_SYMBOL_BRAND_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "GOOGL": ("alphabet", "google", "waymo"),
+    "GOOG": ("alphabet", "google", "waymo"),
+    "META": ("meta", "facebook", "instagram", "whatsapp"),
+    "TSM": ("tsmc", "taiwan semiconductor"),
+    "AVGO": ("broadcom",),
+    "MU": ("micron",),
+    "SNDK": ("sandisk",),
+    "AMZN": ("amazon", "aws"),
+    "AAPL": ("apple", "iphone"),
+    "MSFT": ("microsoft", "azure"),
+    "NVDA": ("nvidia",),
+    "AMD": ("amd", "advanced micro"),
+    "TSLA": ("tesla",),
+    "ASML": ("asml",),
+    "DELL": ("dell",),
+    "LITE": ("lumentum",),
+    "COST": ("costco",),
+    "SPOT": ("spotify",),
+    "SHOP": ("shopify",),
+    "SNOW": ("snowflake",),
+    "UBER": ("uber",),
+    "PLTR": ("palantir",),
+    "SMCI": ("super micro", "supermicro"),
+}
+
+_AMBIGUOUS_WORD_TICKERS = {
+    "LITE", "COST", "SPOT", "SHOP", "SNOW", "PATH", "TEAM", "BILL", "OPEN",
+    "FAST", "WORK", "LOVE", "GOOD", "BEST", "TRUE", "FIVE", "NINE", "NEXT",
+    "PLAY", "SAVE", "CARE", "WELL", "LIFE", "REAL", "STEP", "TURN", "WAVE",
+    "BLUE", "GOLD", "SAND", "UNIT", "CORE", "LINE", "LINK",
+}
 
 
 def _matches_breaking_keyword(text: str) -> bool:
-    """Match English breaking catalysts on word boundaries (avoiding bank/federal/commission/upbeat) plus CJK terms."""
+    """Match genuine stock-specific breaking catalysts while rejecting generic commentary noise."""
     if not text:
         return False
     if _BREAKING_EN_PATTERN.search(text):
@@ -104,9 +142,77 @@ def _matches_breaking_keyword(text: str) -> bool:
     return any(kw in text for kw in _BREAKING_ZH_KEYWORDS)
 
 
+def _headline_mentions_target_stock(title: str, sym: str, name: str = "") -> bool:
+    """Require routine breaking-news headlines to explicitly mention the target ticker or brand."""
+    if not title or not sym:
+        return False
+    clean_sym = canonical_stock_code(sym).upper()
+    sym_flags = 0 if (len(clean_sym) <= 3 or clean_sym in _AMBIGUOUS_WORD_TICKERS) else re.IGNORECASE
+    if re.search(rf"(?<![A-Za-z0-9]){re.escape(clean_sym)}(?![A-Za-z0-9])", title, sym_flags):
+        return True
+    title_lower = title.lower()
+    for alias in _SYMBOL_BRAND_ALIASES.get(clean_sym, ()):
+        if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", title_lower):
+            return True
+    raw_name = str(name or "").strip()
+    if raw_name and raw_name.upper() != clean_sym:
+        # CJK company name match (e.g. 台积电 / 博通 / 谷歌)
+        cjk_chunks = re.findall(r"[\u4e00-\u9fff]{2,}", raw_name)
+        for chunk in cjk_chunks:
+            core_cjk = re.sub(r"(股份|有限|公司|集团|控股|科技)$", "", chunk)
+            if len(core_cjk) >= 2 and core_cjk in title:
+                return True
+        en_tokens = [
+            tok.lower()
+            for tok in re.findall(r"[A-Za-z][A-Za-z0-9&-]{2,}", raw_name)
+            if tok.lower() not in _COMPANY_STOPWORDS
+        ]
+        if en_tokens and re.search(rf"(?<![a-z0-9]){re.escape(en_tokens[0])}(?![a-z0-9])", title_lower):
+            return True
+    return False
+
+
 def _make_seen_news_key(sym: str, title: Any) -> str:
     norm_title = re.sub(r"\s+", " ", str(title or "")).strip().lower()[:90]
     return f"{sym}:{norm_title}" if norm_title else ""
+
+_MACD_5M_LABELS: Dict[str, str] = {
+    "golden_cross": "5m MACD 金叉转多",
+    "bullish": "5m MACD 多头占优",
+    "converging_up": "5m MACD 绿柱缩短止跌",
+    "stabilizing": "5m MACD 跌势钝化",
+    "bullish_fading": "5m MACD 红柱快速衰减",
+    "bearish_accelerating": "5m MACD 绿柱放大下杀",
+}
+
+_PATTERN_5M_LABELS: Dict[str, str] = {
+    "bullish_engulfing": "5m 阳线反包/抬底",
+    "hammer": "5m 下影锤子针承接",
+    "solid_bull": "5m 实体阳线企稳",
+    "shooting_star": "5m 长上影受阻",
+    "bearish": "5m 实体阴线下挫",
+}
+
+
+def _format_5m_tech_summary(snap: Dict[str, Any]) -> str:
+    """Build a concise Telegram-safe (no underscores) 5m K-line + MACD + EMA20 summary."""
+    parts: List[str] = []
+    pat = str(snap.get("last_bar_pattern_5m") or "").strip()
+    if pat in _PATTERN_5M_LABELS:
+        parts.append(_PATTERN_5M_LABELS[pat])
+    macd_st = str(snap.get("macd_5m_state") or "").strip()
+    if macd_st in _MACD_5M_LABELS:
+        parts.append(_MACD_5M_LABELS[macd_st])
+    ema20 = _safe_float(snap.get("ema20_5m"))
+    if ema20 is not None:
+        above_e = snap.get("above_ema20_5m")
+        e_prefix = "站上 " if above_e is True else ("受制 " if above_e is False else "")
+        parts.append(f"{e_prefix}5m EMA20 (${ema20:.2f})")
+    bar_v = _safe_float(snap.get("last_bar_vol_ratio_5m"))
+    if bar_v is not None:
+        parts.append(f"近5m单棒量比 {bar_v:.2f}x")
+    return " ｜ ".join(parts)
+
 
 INTRADAY_EMERGENCY_SYSTEM_PROMPT = (
     "你是一位华尔街美股盘中首席交易员。请根据给定的盘中15分钟异动量价、日内VWAP、"
@@ -166,6 +272,29 @@ def _is_us_regular_open_now(now_et: Optional[datetime] = None) -> bool:
     except Exception:
         mod = current.hour * 60 + current.minute
         return (9 * 60 + 30) <= mod < (16 * 60)
+
+
+def _is_after_us_regular_close(now_et: Optional[datetime] = None) -> bool:
+    """Return True if *now_et* falls on a weekend/holiday or at/after today's NYSE regular close (13:00 ET half-days included)."""
+    current = now_et or datetime.now(_NY_TZ)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=_NY_TZ)
+    else:
+        current = current.astimezone(_NY_TZ)
+
+    today = current.date()
+    if today.weekday() >= 5 or not is_market_open("us", today):
+        return True
+    try:
+        import exchange_calendars as xcals
+        import pandas as pd
+
+        cal = xcals.get_calendar("XNYS")
+        close_utc = cal.session_close(pd.Timestamp(today)).to_pydatetime()
+        now_utc = current.astimezone(ZoneInfo("UTC"))
+        return bool(now_utc >= close_utc)
+    except Exception:
+        return (current.hour * 60 + current.minute) >= (16 * 60)
 
 
 def _is_us_afterhours_window_now(now_et: Optional[datetime] = None) -> bool:
@@ -248,10 +377,17 @@ class IntradaySentinelService:
                 # Carry multi-day trailing stop high-water marks across trading sessions!
                 if isinstance(raw.get("position_trails"), dict):
                     default_state["position_trails"] = dict(raw["position_trails"])
-                # Carry post-market (e.g. 16:20 ET) watch plans into the next trading morning
-                # so intraday guarding remains active even if a morning pre-market run is skipped or fails.
+                # Carry post-market / weekend watch plans into the next open US trading session
+                # without prematurely burning for_next_session on Saturday / Sunday / US holidays.
                 raw_watches = raw.get("watches")
                 if isinstance(raw_watches, dict):
+                    try:
+                        target_dt = date.fromisoformat(target_day)
+                        is_open_target_day = bool(
+                            target_dt.weekday() < 5 and is_market_open("us", target_dt)
+                        )
+                    except Exception:
+                        is_open_target_day = True
                     now_ts = time.time()
                     for sym_key, prev_w in raw_watches.items():
                         if not isinstance(prev_w, dict) or not prev_w.get("for_next_session"):
@@ -259,7 +395,9 @@ class IntradaySentinelService:
                         reg_ts = _safe_float(prev_w.get("registered_ts"))
                         if reg_ts is not None and (now_ts - reg_ts) <= 5 * 86400:
                             carried = dict(prev_w)
-                            carried["for_next_session"] = False
+                            carried["for_next_session"] = not is_open_target_day
+                            carried.pop("pullback_invalidated", None)
+                            carried.pop("stopped_out_today", None)
                             default_state["watches"][sym_key] = carried
                 return default_state
             for key, fallback in default_state.items():
@@ -324,12 +462,16 @@ class IntradaySentinelService:
             raw_mode = "wait_watch"
 
         now_ny = datetime.now(_NY_TZ)
-        is_post_close_registration = bool(
-            now_ny.hour >= 16
-            and (trading_day is None or trading_day == now_ny.date().isoformat())
-            and now_ny.weekday() < 5
-            and is_market_open("us", now_ny.date())
-        )
+        if trading_day and trading_day != now_ny.date().isoformat():
+            try:
+                td_obj = date.fromisoformat(trading_day)
+                is_post_close_registration = bool(
+                    td_obj.weekday() >= 5 or not is_market_open("us", td_obj)
+                )
+            except Exception:
+                is_post_close_registration = False
+        else:
+            is_post_close_registration = _is_after_us_regular_close(now_ny)
         entry: Dict[str, Any] = {
             "symbol": sym,
             "name": stock_name or getattr(result, "name", sym) or sym,
@@ -365,9 +507,18 @@ class IntradaySentinelService:
             prev_watch = state["watches"].get(sym)
             pos_now = self.tracker.get_position(sym)
             cur_price = _safe_float(getattr(result, "current_price", None))
-            if isinstance(prev_watch, dict):
+            if (
+                isinstance(prev_watch, dict)
+                and not is_post_close_registration
+                and not prev_watch.get("for_next_session")
+            ):
                 if prev_watch.get("pullback_invalidated"):
                     entry["pullback_invalidated"] = True
+                if prev_watch.get("stopped_out_today"):
+                    entry["stopped_out_today"] = True
+                    if not pos_now.get("has_position"):
+                        entry["playbook_mode"] = "wait_watch"
+                        entry["flat_playbook_mode"] = "wait_watch"
             if pos_now.get("has_position"):
                 entry["playbook_mode"] = "position_guard"
                 pos_cost = _safe_float(pos_now.get("avg_cost"))
@@ -530,48 +681,179 @@ class IntradaySentinelService:
                 if effective_epoch:
                     trail_record["position_epoch"] = effective_epoch
                 state["position_trails"][sym] = trail_record
-                # Clear exit alert dedup slots for the newly updated position
-                for suffix in (
-                    "hard_stop",
-                    "trailing_profit_exit",
-                    "take_profit_1",
-                    "breakeven_guard",
-                    "trail_tier2",
-                    "trail_tier3_ts",
-                ):
-                    state["alerts_sent"].pop(f"{sym}:{suffix}", None)
+                # Clear exit alert dedup slots on fresh entry / >5% cost shift; on partial trims (e.g. "🟠 减半仓"),
+                # preserve already-fired TP1 / stop / tier dedup slots unless the threshold itself ratcheted higher.
+                if is_fresh_entry or not prev_cost or abs(prev_cost - avg_cost) / avg_cost > 0.05:
+                    for suffix in (
+                        "hard_stop",
+                        "trailing_profit_exit",
+                        "take_profit_1",
+                        "breakeven_guard",
+                        "trail_tier2",
+                        "trail_tier3_ts",
+                    ):
+                        state["alerts_sent"].pop(f"{sym}:{suffix}", None)
+                else:
+                    if old_stop is None or new_stop > old_stop + 1e-4:
+                        state["alerts_sent"].pop(f"{sym}:hard_stop", None)
+                        state["alerts_sent"].pop(f"{sym}:trailing_profit_exit", None)
+                    if old_tp1 is None or new_tp1 > old_tp1 + 1e-4:
+                        state["alerts_sent"].pop(f"{sym}:take_profit_1", None)
+                    if keep_tier < 1:
+                        state["alerts_sent"].pop(f"{sym}:breakeven_guard", None)
+                    if keep_tier < 2:
+                        state["alerts_sent"].pop(f"{sym}:trail_tier2", None)
             else:
-                # Position cleared -> reset back to conservative wait_watch (or morning flat mode) & purge trailing state
-                state["position_trails"].pop(sym, None)
+                # Position cleared -> preserve morning structural levels & session flags, and apply unified stopout lockout
+                prev_trail = state["position_trails"].pop(sym, None)
                 prev_name = watch.get("name")
                 prev_flat_mode = str(watch.get("flat_playbook_mode") or "").strip()
+                prev_decision = str(watch.get("decision_type") or "hold")
+                prev_bo = _safe_float(watch.get("breakout_buy"))
+                prev_bo_stop = _safe_float(watch.get("breakout_stop"))
+                prev_bo_tp = _safe_float(watch.get("breakout_target"))
+                prev_pb_l = _safe_float(watch.get("pullback_buy_low"))
+                prev_pb_h = _safe_float(watch.get("pullback_buy_high"))
+                prev_min_rvol = _safe_float(watch.get("min_rvol"))
+                prev_invalidated = bool(watch.get("pullback_invalidated"))
+                prev_stopped_out = bool(watch.get("stopped_out_today"))
+                prev_for_next = bool(watch.get("for_next_session"))
+                prev_reg_ts = _safe_float(watch.get("registered_ts"))
+
+                realized_pct = _safe_float(position.get("realized_pnl_pct"))
+                filled_p = _safe_float(position.get("filled_price"))
+                prev_cost = _safe_float(position.get("prev_avg_cost")) or (
+                    _safe_float(prev_trail.get("avg_cost")) if isinstance(prev_trail, dict) else None
+                )
+
                 refreshed = self._bootstrap_watch_entry(sym, position=position)
                 watch.clear()
                 watch.update(refreshed)
-                restored_mode = prev_flat_mode if prev_flat_mode and prev_flat_mode != "position_guard" else "wait_watch"
-                watch["playbook_mode"] = restored_mode
-                watch["flat_playbook_mode"] = restored_mode
+                watch["decision_type"] = prev_decision
+                if prev_flat_mode and prev_flat_mode != "position_guard":
+                    watch["flat_playbook_mode"] = prev_flat_mode
+                if prev_bo and prev_bo > 0:
+                    watch["breakout_buy"] = prev_bo
+                if prev_bo_stop and prev_bo_stop > 0:
+                    watch["breakout_stop"] = prev_bo_stop
+                if prev_bo_tp and prev_bo_tp > 0:
+                    watch["breakout_target"] = prev_bo_tp
+                if prev_pb_l and prev_pb_h and 0 < prev_pb_l <= prev_pb_h:
+                    watch["pullback_buy_low"] = prev_pb_l
+                    watch["pullback_buy_high"] = prev_pb_h
+                if prev_min_rvol and prev_min_rvol > 0:
+                    watch["min_rvol"] = prev_min_rvol
                 if prev_name and str(prev_name).strip():
                     watch["name"] = str(prev_name).strip()
-                for suffix in ("breakout_buy", "pullback_buy", "knife_intercept", "trail_tier3_ts"):
-                    state["alerts_sent"].pop(f"{sym}:{suffix}", None)
+                if prev_for_next:
+                    watch["for_next_session"] = True
+                if prev_reg_ts is not None:
+                    watch["registered_ts"] = prev_reg_ts
+                if prev_invalidated and not prev_for_next:
+                    watch["pullback_invalidated"] = True
+                if prev_stopped_out and not prev_for_next:
+                    watch["stopped_out_today"] = True
+
+                self._reconcile_flat_watch_transition(
+                    sym=sym,
+                    watch=watch,
+                    state=state,
+                    prev_trail=prev_trail,
+                    realized_pct=realized_pct,
+                    filled_p=filled_p,
+                    prev_cost_override=prev_cost,
+                )
 
             state["watches"][sym] = watch
             self._save_state(state)
             return dict(watch)
 
+    def _reconcile_flat_watch_transition(
+        self,
+        sym: str,
+        watch: Dict[str, Any],
+        state: Dict[str, Any],
+        *,
+        prev_trail: Optional[Any] = None,
+        realized_pct: Optional[float] = None,
+        filled_p: Optional[float] = None,
+        prev_cost_override: Optional[float] = None,
+        now_ts: Optional[float] = None,
+    ) -> None:
+        """Unify flat-transition stop/TP geometry repair and same-day stopout lockout across Telegram & Web UI."""
+        popped_trail = (state.get("position_trails") or {}).pop(sym, None)
+        trail_ref = prev_trail if isinstance(prev_trail, dict) else (popped_trail if isinstance(popped_trail, dict) else None)
+        state["alerts_sent"].pop(f"{sym}:trail_tier3_ts", None)
+
+        pb_l = _safe_float(watch.get("pullback_buy_low"))
+        pb_h = _safe_float(watch.get("pullback_buy_high"))
+        bo_b = _safe_float(watch.get("breakout_buy"))
+        cur_stop = _safe_float(watch.get("hard_stop"))
+        if pb_l and pb_l > 0 and (cur_stop is None or cur_stop >= pb_l):
+            watch["hard_stop"] = round(max(0.01, pb_l * 0.972), 2)
+        elif not pb_l and bo_b and bo_b > 0 and cur_stop is not None and cur_stop >= bo_b:
+            watch["hard_stop"] = round(max(0.01, bo_b * 0.972), 2)
+        cur_tp = _safe_float(watch.get("take_profit_1"))
+        if pb_h and pb_h > 0 and (cur_tp is None or cur_tp <= pb_h * 1.01):
+            watch["take_profit_1"] = round(pb_h * 1.04, 2)
+
+        prev_cost = prev_cost_override or (_safe_float(trail_ref.get("avg_cost")) if trail_ref else None)
+        if watch.get("for_next_session"):
+            was_stopped_out = False
+        elif realized_pct is not None:
+            was_stopped_out = bool(realized_pct < 0.0 or watch.get("stopped_out_today"))
+        elif filled_p and prev_cost and prev_cost > 0:
+            was_stopped_out = bool(filled_p < prev_cost * 0.999 or watch.get("stopped_out_today"))
+        else:
+            was_stopped_out = bool(
+                f"{sym}:hard_stop" in state["alerts_sent"] or watch.get("stopped_out_today")
+            )
+
+        ts = now_ts if now_ts is not None else time.time()
+        if was_stopped_out:
+            watch["playbook_mode"] = "wait_watch"
+            watch["flat_playbook_mode"] = "wait_watch"
+            watch["pullback_invalidated"] = True
+            watch["stopped_out_today"] = True
+            state["alerts_sent"][f"{sym}:pullback_buy"] = ts
+            bo_after = _safe_float(watch.get("breakout_buy"))
+            if (
+                bo_after is None
+                or (prev_cost and bo_after <= prev_cost * 1.01)
+                or (filled_p and bo_after <= filled_p * 1.025)
+            ):
+                state["alerts_sent"][f"{sym}:breakout_buy"] = ts
+        else:
+            restored_mode = str(watch.get("flat_playbook_mode") or "").strip()
+            resolved_mode = (
+                restored_mode
+                if restored_mode and restored_mode != "position_guard"
+                else "wait_watch"
+            )
+            watch["playbook_mode"] = resolved_mode
+            watch["flat_playbook_mode"] = resolved_mode
+
     def get_watch_for_symbol(self, symbol: str, trading_day: Optional[str] = None) -> Dict[str, Any]:
         sym = canonical_stock_code(symbol)
         with _SENTINEL_LOCK:
             state = self._load_state(trading_day=trading_day)
-            watch = dict(state["watches"].get(sym) or {})
+            raw_watch = state["watches"].get(sym)
+            watch = dict(raw_watch or {})
             trail = (state.get("position_trails") or {}).get(sym)
-            if isinstance(trail, dict):
+            if isinstance(trail, dict) or watch.get("playbook_mode") == "position_guard":
                 pos = self.tracker.get_position(sym)
                 if not pos.get("has_position") and pos.get("status") == "flat":
-                    state["position_trails"].pop(sym, None)
+                    target_w = raw_watch if isinstance(raw_watch, dict) else watch
+                    self._reconcile_flat_watch_transition(
+                        sym=sym,
+                        watch=target_w,
+                        state=state,
+                        prev_trail=trail,
+                    )
+                    if isinstance(raw_watch, dict):
+                        watch = dict(raw_watch)
                     self._save_state(state)
-                elif pos.get("has_position") and trail.get("trailing_stop"):
+                elif isinstance(trail, dict) and pos.get("has_position") and trail.get("trailing_stop"):
                     pos_cost = _safe_float(pos.get("avg_cost"))
                     t_cost = _safe_float(trail.get("avg_cost"))
                     t_stop = _safe_float(trail.get("trailing_stop"))
@@ -627,20 +909,32 @@ class IntradaySentinelService:
             if code and (get_market_for_stock(code) == "us")
         ]
         live_positions = self.tracker.list_positions(market_filter="us")
-        # Purge stale position_trails for any US holding closed outside Telegram (e.g. Web UI)
+        # Reconcile any US holding closed outside Telegram (e.g. Web UI, even if position_trails was pruned earlier)
         with _SENTINEL_LOCK:
             state = self._load_state(trading_day=trading_day)
+            stale_candidates = set((state.get("position_trails") or {}).keys()) | {
+                k
+                for k, w in (state.get("watches") or {}).items()
+                if isinstance(w, dict) and w.get("playbook_mode") == "position_guard"
+            }
             stale_trails = [
                 k
-                for k in list((state.get("position_trails") or {}).keys())
+                for k in sorted(stale_candidates)
                 if k not in live_positions and get_market_for_stock(k) == "us"
             ]
             if stale_trails:
+                stale_ts = time.time()
                 for k in stale_trails:
-                    state["position_trails"].pop(k, None)
+                    prev_tr = (state.get("position_trails") or {}).pop(k, None)
                     w_old = state["watches"].get(k)
-                    if isinstance(w_old, dict) and w_old.get("playbook_mode") == "position_guard":
-                        w_old["playbook_mode"] = "pullback_or_breakout"
+                    if isinstance(w_old, dict):
+                        self._reconcile_flat_watch_transition(
+                            sym=k,
+                            watch=w_old,
+                            state=state,
+                            prev_trail=prev_tr,
+                            now_ts=stale_ts,
+                        )
                 self._save_state(state)
 
         symbols = list(dict.fromkeys(watchlist_us + list(live_positions.keys())))
@@ -711,6 +1005,7 @@ class IntradaySentinelService:
                     anomaly_threshold=anomaly_threshold,
                     check_breaking_news=run_news_sweep,
                     now_ts=now_ts,
+                    now_et=current_et,
                 )
                 self._save_state(state)
 
@@ -741,6 +1036,7 @@ class IntradaySentinelService:
         anomaly_threshold: float,
         check_breaking_news: bool,
         now_ts: float,
+        now_et: Optional[datetime] = None,
     ) -> List[Dict[str, Any]]:
         events: List[Dict[str, Any]] = []
         alerts_sent: Dict[str, Any] = state["alerts_sent"]
@@ -751,9 +1047,35 @@ class IntradaySentinelService:
         vwap = _safe_float(snap.get("intraday_vwap"))
         above_vwap = snap.get("above_intraday_vwap")
         rvol = _safe_float(snap.get("intraday_rvol"))
-        mins_open = int(snap.get("minutes_since_open") or 0)
+        snap_mins_open = int(snap.get("minutes_since_open") or 0)
+        if now_et is not None and 570 <= (now_et.hour * 60 + now_et.minute) < 960:
+            wall_mins_open = (now_et.hour * 60 + now_et.minute) - 570
+            mins_open = min(snap_mins_open, wall_mins_open) if snap_mins_open > 0 else wall_mins_open
+        else:
+            mins_open = snap_mins_open
+        completed_bars = snap.get("completed_regular_bars")
+        has_two_completed_bars = True if completed_bars is None else (int(completed_bars) >= 2)
+        reg_high = _safe_float(snap.get("regular_high"))
+        reg_low = _safe_float(snap.get("regular_low"))
+        comp_reg_low = _safe_float(snap.get("completed_regular_low"))
+        last_comp_close = _safe_float(snap.get("last_completed_bar_close"))
+        last_comp_low = _safe_float(snap.get("last_completed_bar_low"))
+        tail_partial = bool(snap.get("tail_bar_is_partial"))
+        live_is_red = bool(snap.get("live_bar_is_red"))
+        live_upper_wick = float(snap.get("live_bar_upper_wick_ratio") or 0.0)
+        live_clv = _safe_float(snap.get("live_bar_clv"))
+        is_gap_and_fade = bool(snap.get("is_gap_and_fade"))
+        orb_low = _safe_float(snap.get("orb_low"))
         green_bar = bool(snap.get("last_bar_is_green"))
         wick_ratio = float(snap.get("last_bar_lower_wick_ratio") or 0.0)
+        upper_wick_ratio = float(snap.get("last_bar_upper_wick_ratio") or 0.0)
+        bar_clv = _safe_float(snap.get("last_bar_clv"))
+        higher_low_raw = snap.get("last_bar_higher_low")
+        bullish_reversal_raw = snap.get("last_bar_bullish_reversal")
+        pattern_5m = str(snap.get("last_bar_pattern_5m") or "").strip()
+        above_ema20_5m = snap.get("above_ema20_5m")
+        macd_state = str(snap.get("macd_5m_state") or "").strip() or None
+        tech_5m_summary = _format_5m_tech_summary(snap)
         ret_15m = _safe_float(snap.get("return_15m_pct"))
 
         raw_name = str(watch.get("name") or sym)
@@ -952,13 +1274,13 @@ class IntradaySentinelService:
 
         # --- Branch B: Flat Watchlist Entry Detection (FLAT) ---
         else:
-            trails.pop(sym, None)
-            if watch.get("playbook_mode") == "position_guard":
-                restored_flat = str(watch.get("flat_playbook_mode") or "").strip()
-                watch["playbook_mode"] = (
-                    restored_flat
-                    if restored_flat and restored_flat != "position_guard"
-                    else "wait_watch"
+            if sym in trails or watch.get("playbook_mode") == "position_guard":
+                self._reconcile_flat_watch_transition(
+                    sym=sym,
+                    watch=watch,
+                    state=state,
+                    prev_trail=trails.pop(sym, None),
+                    now_ts=now_ts,
                 )
             decision_type = str(watch.get("decision_type") or "hold")
             mode = str(watch.get("playbook_mode") or "")
@@ -985,14 +1307,82 @@ class IntradaySentinelService:
             macro_line = f"\n• 🚨 {escape_telegram_markdown_v1(macro_high_risk_banner)}" if macro_high_risk_banner else ""
             sec_line = f"\n• ⚠️ {escape_telegram_markdown_v1(sec_info['warning'])}" if sec_info.get("is_crowded") else ""
 
-            # Skip opening 10 minutes (09:30–09:40 ET) to filter market-maker stop hunts
-            if allow_entry and mins_open >= 10:
+            # Anti-whipsaw circuit breaker (fixes GOOGL / TSM bull-trap -> knife-catch double loss):
+            # once an intraday breakout attempt fails below intraday VWAP AND either breaks ORB low,
+            # drops >1.2% below breakout trigger, or dumps >=3.0% off peak, invalidate left-side pullbacks today.
+            had_breakout_attempt = (
+                f"{sym}:breakout_buy" in alerts_sent
+                or bool(breakout_buy and reg_high and reg_high >= breakout_buy)
+            )
+            failed_below_orb = orb_low is not None and price < orb_low
+            failed_below_trigger = breakout_buy is not None and price < breakout_buy * 0.988
+            failed_from_peak = reg_high is not None and price <= reg_high * 0.970
+            if (
+                had_breakout_attempt
+                and above_vwap is False
+                and (failed_below_orb or failed_below_trigger or failed_from_peak)
+            ):
+                watch["pullback_invalidated"] = True
+
+            # Broken-support ("顶底转换") guard: once intraday price slices cleanly below hard_stop / deep below pb_low
+            # (or closes a completed 5m candle clearly underwater), any later bounce back into [pb_low, pb_high]
+            # from below is overhead broken-support resistance, never a valid pullback entry.
+            stop_floor: Optional[float] = None
+            observed_low = comp_reg_low if (tail_partial or comp_reg_low is not None) else reg_low
+            if pb_low and pb_low > 0:
+                stop_floor = (
+                    min(hard_stop, pb_low * 0.990)
+                    if (hard_stop and 0 < hard_stop < pb_low)
+                    else pb_low * 0.985
+                )
+                if (
+                    (observed_low is not None and observed_low <= stop_floor)
+                    or (last_comp_close is not None and last_comp_close < pb_low * 0.990 and above_vwap is False)
+                ):
+                    watch["pullback_invalidated"] = True
+
+            # Skip opening 10 minutes (09:30–09:40 ET) AND require >=2 completed 5m bars
+            if allow_entry and mins_open >= 10 and has_two_completed_bars:
+                is_shooting_star_5m = bool(
+                    pattern_5m == "shooting_star"
+                    or (upper_wick_ratio >= 0.50 and bar_clv is not None and bar_clv <= 0.45)
+                )
+                live_shooting_star = bool(
+                    tail_partial and live_upper_wick >= 0.50 and live_clv is not None and live_clv <= 0.45
+                )
+                partial_bar_dumping = bool(
+                    tail_partial
+                    and (
+                        (last_comp_close is not None and price < last_comp_close * 0.997)
+                        or (live_is_red and live_clv is not None and live_clv <= 0.35)
+                    )
+                )
+                macd_falling_fast = macd_state in ("bearish_accelerating", "bullish_fading")
+                macd_inflecting_up = macd_state in ("golden_cross", "bullish", "converging_up")
+                two_bar_turn_confirmed = bool(pattern_5m == "bullish_engulfing" or higher_low_raw is True)
+                candle_stabilized = (
+                    bool(bullish_reversal_raw)
+                    if bullish_reversal_raw is not None
+                    else bool(green_bar or wick_ratio >= 0.35)
+                )
+                tech_line = f"\n• 分时动能：{tech_5m_summary}" if tech_5m_summary else ""
+
                 # B1. Right-side Volume Breakout above trigger & VWAP
+                #     Guards against shooting-star bull traps, partial-bar dumps, and rollovers from an earlier peak
                 if (
                     breakout_buy
                     and breakout_buy <= price <= breakout_buy * 1.035
                     and above_vwap is not False
-                    and (rvol is None or rvol >= min_rvol)
+                    and (rvol is not None and rvol >= min_rvol)
+                    and not is_shooting_star_5m
+                    and not live_shooting_star
+                    and not partial_bar_dumping
+                    and not macd_falling_fast
+                    and green_bar
+                    and (bar_clv is None or bar_clv >= 0.50)
+                    and upper_wick_ratio <= 0.45
+                    and (reg_high is None or price >= reg_high * 0.988)
+                    and (ret_15m is None or ret_15m >= -0.2)
                     and not broad_selloff
                     and f"{sym}:breakout_buy" not in alerts_sent
                 ):
@@ -1024,21 +1414,101 @@ class IntradaySentinelService:
                     msg = (
                         f"🟢 *【盘中突破买点触发】* {name} ({safe_sym})\n"
                         f"• 现价：*${price:.2f}*（{chg_text}）｜有效站上突破触发位 *${breakout_buy:.2f}*\n"
-                        f"• 买卖力道：同刻量比 *{rvol_text}*（放量抢筹），稳居日内 VWAP（{vwap_text}）上方，{qqq_text}\n"
+                        f"• 买卖力道：同刻量比 *{rvol_text}*（放量抢筹），稳居日内 VWAP（{vwap_text}）上方，{qqq_text}"
+                        f"{tech_line}\n"
                         f"• 执行参考：可分批右侧介入；防守止损 *${stop_ref:.2f}*，目标位 *${tp_ref:.2f}*"
                         f"{size_line}{sec_line}{macro_line}\n"
                         f"• 若你已下单成交，点击下方按钮一键记入持仓并切换自动止损护航"
                     )
                     events.append(self._build_event(sym, "breakout_buy", price, msg, buttons_mode="entry_buy"))
 
-                # B2. Support Pullback Stabilization Entry (vs Falling-Knife Intercept)
-                elif allow_pullback_entry and pb_low and pb_high and not watch.get("pullback_invalidated"):
-                    if (
-                        pb_low <= price <= pb_high
-                        and (green_bar or wick_ratio >= 0.35)
-                        and not broad_selloff
-                        and f"{sym}:pullback_buy" not in alerts_sent
-                    ):
+                # B2. Support Pullback Stabilization (B2a) & Dip-Test VWAP/EMA20 Reclaim (B2b)
+                elif allow_pullback_entry and pb_low and pb_high:
+                    if not watch.get("pullback_invalidated"):
+                        # Ensure the completed confirmation candle itself actually formed near support (not $2 higher before a partial dump)
+                        completed_bar_near_support = (
+                            (last_comp_low is None or last_comp_low <= pb_high * 1.005)
+                            and (last_comp_close is None or last_comp_close <= pb_high * 1.008)
+                        )
+                        in_support_zone = pb_low <= price <= pb_high and completed_bar_near_support
+                        # Plunge & Bear-Flag filters: block 1-bar dead-cat reflex bounces during active nose-dives
+                        # and heavy-volume lower-low bear flags trapped under both VWAP and 5m EMA20.
+                        steep_plunge_active = bool(
+                            ret_15m is not None and ret_15m <= -1.8 and above_vwap is not True
+                        )
+                        moderate_dive_unconfirmed = bool(
+                            ret_15m is not None
+                            and ret_15m <= -1.0
+                            and above_vwap is not True
+                            and not two_bar_turn_confirmed
+                        )
+                        heavy_selloff_bear_flag = bool(
+                            rvol is not None
+                            and rvol > 1.5
+                            and above_vwap is False
+                            and above_ema20_5m is False
+                            and not (two_bar_turn_confirmed and macd_inflecting_up)
+                        )
+                        if decision_type != "hold":
+                            hold_support_ok = True
+                        elif is_gap_and_fade and above_vwap is not True:
+                            hold_support_ok = False
+                        elif macd_state is not None:
+                            reclaimed_fast_anchor = above_vwap is True or above_ema20_5m is True
+                            low_vol_exhaustion_turn = (
+                                (rvol is None or rvol <= 1.35)
+                                and (
+                                    macd_state in ("golden_cross", "bullish")
+                                    or (green_bar and (bar_clv is None or bar_clv >= 0.60))
+                                )
+                            )
+                            hold_support_ok = bool(macd_inflecting_up and (reclaimed_fast_anchor or low_vol_exhaustion_turn))
+                        else:
+                            hold_support_ok = bool(
+                                (above_vwap is True or above_ema20_5m is True)
+                                and (rvol is not None and rvol >= 1.0)
+                            )
+
+                        support_stabilized_entry = bool(
+                            in_support_zone
+                            and candle_stabilized
+                            and not partial_bar_dumping
+                            and not live_shooting_star
+                            and not macd_falling_fast
+                            and not steep_plunge_active
+                            and not moderate_dive_unconfirmed
+                            and not heavy_selloff_bear_flag
+                            and hold_support_ok
+                        )
+
+                        # B2b. Dip-Test & Right-Side VWAP Reclaim (requires completed support dip, no prior failed breakout,
+                        # and constructive 15m/peak structure so post-spike crashes cannot masquerade as dip-reclaims)
+                        floor_guard = hard_stop if (hard_stop and 0 < hard_stop < pb_low) else pb_low * 0.990
+                        tested_low = observed_low
+                        dip_reclaim_entry = bool(
+                            not support_stabilized_entry
+                            and not had_breakout_attempt
+                            and tested_low is not None
+                            and floor_guard <= tested_low <= pb_high * 1.003
+                            and pb_high < price <= pb_high * 1.015
+                            and not (breakout_buy and price >= breakout_buy)
+                            and above_vwap is True
+                            and above_ema20_5m is not False
+                            and candle_stabilized
+                            and not partial_bar_dumping
+                            and not live_shooting_star
+                            and not macd_falling_fast
+                            and (macd_inflecting_up if macd_state is not None else True)
+                            and (ret_15m is None or ret_15m >= -0.3)
+                            and (reg_high is None or price >= reg_high * 0.982)
+                            and (decision_type != "hold" or rvol is None or rvol >= 0.85)
+                        )
+                    else:
+                        support_stabilized_entry = False
+                        dip_reclaim_entry = False
+                        tested_low = observed_low
+
+                    if (support_stabilized_entry or dip_reclaim_entry) and not broad_selloff and f"{sym}:pullback_buy" not in alerts_sent:
                         alerts_sent[f"{sym}:pullback_buy"] = now_ts
                         stop_ref = (
                             hard_stop
@@ -1054,25 +1524,43 @@ class IntradaySentinelService:
                             sector_crowded=bool(sec_info.get("is_crowded")),
                         )
                         size_line = f"\n• 建议仓位：{sizing['summary_text']}" if sizing.get("ready") else ""
+                        reclaim_low_ref = tested_low if tested_low is not None else reg_low
+                        setup_desc = (
+                            f"回踩测试支撑区（日内低点 ${reclaim_low_ref:.2f}）后夺回 VWAP 右侧转强"
+                            if (dip_reclaim_entry and reclaim_low_ref is not None)
+                            else f"回踩预设支撑区 *${pb_low:.2f}–${pb_high:.2f}* 出现5分钟企稳共振"
+                        )
                         msg = (
                             f"🟢 *【盘中回踩低吸触发】* {name} ({safe_sym})\n"
-                            f"• 现价：*${price:.2f}*（{chg_text}）｜回踩预设支撑区 *${pb_low:.2f}–${pb_high:.2f}* 出现5分钟企稳信号\n"
-                            f"• 买卖力道：日内 VWAP {vwap_text}，同刻量比 {rvol_text}，{qqq_text}\n"
+                            f"• 现价：*${price:.2f}*（{chg_text}）｜{setup_desc}\n"
+                            f"• 买卖力道：日内 VWAP {vwap_text}，同刻量比 {rvol_text}，{qqq_text}"
+                            f"{tech_line}\n"
                             f"• 执行参考：可按低吸计划试仓；跌破 *${stop_ref:.2f}* 止损，目标位 *${tp_ref:.2f}*"
                             f"{size_line}{sec_line}{macro_line}"
                         )
                         events.append(self._build_event(sym, "pullback_buy", price, msg, buttons_mode="entry_buy"))
                     elif (
-                        price < pb_low * 0.992
-                        and not green_bar
-                        and (rvol is not None and rvol >= 1.5)
+                        not watch.get("stopped_out_today")
+                        and price < pb_low * 0.992
+                        and (
+                            not green_bar
+                            or live_is_red
+                            or (last_comp_close is not None and price < last_comp_close * 0.995)
+                            or (stop_floor is not None and price <= stop_floor)
+                        )
+                        and (
+                            (rvol is not None and rvol >= 1.5)
+                            or (macd_state == "bearish_accelerating" and above_vwap is False and (rvol is None or rvol >= 1.15))
+                            or (stop_floor is not None and price <= stop_floor and above_vwap is False)
+                        )
                         and f"{sym}:knife_intercept" not in alerts_sent
                     ):
                         watch["pullback_invalidated"] = True
                         alerts_sent[f"{sym}:knife_intercept"] = now_ts
                         msg = (
                             f"⚠️ *【低吸买点失效拦截】* {name} ({safe_sym})\n"
-                            f"• 现价 *${price:.2f}*（{chg_text}）放量（量比 {rvol_text}）直接砸穿低吸下沿 *${pb_low:.2f}*\n"
+                            f"• 现价 *${price:.2f}*（{chg_text}）跌穿低吸下沿 *${pb_low:.2f}*（量比 {rvol_text}）"
+                            f"{tech_line}\n"
                             f"• 系统已自动撤销今日低吸计划，切勿盲目抄底接飞刀"
                         )
                         events.append(self._build_event(sym, "knife_intercept", price, msg, buttons_mode="observe_only"))
@@ -1083,7 +1571,14 @@ class IntradaySentinelService:
             is_price_spike = bool(
                 ret_15m is not None
                 and abs(ret_15m) >= anomaly_threshold
-                and (rvol is None or rvol >= 1.2)
+                and (rvol is not None and rvol >= 1.2)
+            )
+            # For flat (unheld) symbols, suppress routine news-only emergency LLM alerts unless
+            # the tape actually confirms an intraday reaction (|15m| >= 1.2% or RVOL >= 1.3).
+            has_news_tape_reaction = bool(
+                has_pos
+                or (ret_15m is not None and abs(ret_15m) >= 1.2)
+                or (rvol is not None and rvol >= 1.3)
             )
             breaking_headline = (
                 self._check_breaking_headline(
@@ -1092,7 +1587,7 @@ class IntradaySentinelService:
                     state,
                     allow_quota_search=is_price_spike,
                 )
-                if (is_price_spike or check_breaking_news)
+                if (is_price_spike or (check_breaking_news and has_news_tape_reaction))
                 else None
             )
             if is_price_spike or breaking_headline:
@@ -1108,8 +1603,14 @@ class IntradaySentinelService:
                     rvol_text=rvol_text,
                     pos=pos,
                     headline=breaking_headline,
+                    tech_5m_summary=tech_5m_summary,
                 )
-                btn_mode = "holding_trim" if has_pos else "entry_buy"
+                if has_pos:
+                    btn_mode = "holding_trim"
+                elif (ret_15m or 0.0) >= anomaly_threshold and above_vwap is True:
+                    btn_mode = "entry_buy"
+                else:
+                    btn_mode = "observe_only"
                 events.append(self._build_event(sym, "intraday_emergency", price, emergency_msg, buttons_mode=btn_mode))
 
         return events
@@ -1336,13 +1837,25 @@ class IntradaySentinelService:
                 ):
                     continue
                 if matched_headline is None:
-                    combined = f"{raw_title} {getattr(item, 'snippet', '') or ''}"
-                    if _matches_breaking_keyword(combined):
+                    if allow_quota_search:
+                        combined = f"{raw_title} {getattr(item, 'snippet', '') or ''}"
+                        is_match = (
+                            _headline_mentions_target_stock(combined, sym, name)
+                            and _matches_breaking_keyword(combined)
+                        )
+                    else:
+                        # Routine 15m background sweep: scan headline title ONLY and require explicit target stock mention
+                        is_match = (
+                            _headline_mentions_target_stock(raw_title, sym, name)
+                            and _matches_breaking_keyword(raw_title)
+                        )
+                    if is_match:
                         matched_headline = f"{raw_title} ({getattr(item, 'source', '') or 'News'})"
                         if allow_quota_search and key not in routine_seen:
                             routine_seen.append(key)
                             if len(routine_seen) > 1000:
                                 del routine_seen[:-750]
+                        break
             return matched_headline
         except Exception as exc:
             logger.debug("[IntradaySentinel] Breaking news check skipped for %s: %s", sym, exc)
@@ -1361,6 +1874,7 @@ class IntradaySentinelService:
         rvol_text: str,
         pos: Dict[str, Any],
         headline: Optional[str],
+        tech_5m_summary: str = "",
     ) -> str:
         move_desc = f"15分钟异动 {ret_15m:+.2f}%" if ret_15m is not None else "突发重要情报"
         pos_desc = (
@@ -1369,6 +1883,7 @@ class IntradaySentinelService:
             else "当前空仓"
         )
         vwap_pos = "日内VWAP上方" if above_vwap is True else ("日内VWAP下方" if above_vwap is False else "VWAP附近")
+        tech_prompt_line = f"5分钟K线与MACD：{tech_5m_summary}\n" if tech_5m_summary else ""
 
         ai_advice = ""
         try:
@@ -1380,6 +1895,7 @@ class IntradaySentinelService:
                     f"标的：{raw_name} ({sym})\n"
                     f"盘中现价：${price:.2f}（日内涨跌 {chg_text}，{move_desc}）\n"
                     f"分时结构：位于{vwap_pos}（VWAP={vwap_text}），同刻量比={rvol_text}\n"
+                    f"{tech_prompt_line}"
                     f"用户持仓：{pos_desc}\n"
                     f"最新检索消息：{headline or '暂未检索到公开突发公告，属纯盘中资金异动'}\n"
                     "请给出160字以内的盘中急诊定性与明确操作指令。"
@@ -1390,6 +1906,7 @@ class IntradaySentinelService:
                         max_tokens=400,
                         temperature=0.2,
                         system_prompt=INTRADAY_EMERGENCY_SYSTEM_PROMPT,
+                        call_type="intraday_emergency",
                     )
                     or ""
                 ).strip()
@@ -1456,11 +1973,14 @@ class IntradaySentinelService:
         }
         plan = build_trade_plan(ctx)
         rules = plan.get("intraday_watch_rules") or {}
+        boot_mode = str(rules.get("playbook_mode") or "pullback_or_breakout")
+        flat_boot_mode = boot_mode if boot_mode != "position_guard" else "pullback_or_breakout"
         return {
             "symbol": sym,
             "name": sym,
             "decision_type": "hold",
-            "playbook_mode": str(rules.get("playbook_mode") or "pullback_or_breakout"),
+            "playbook_mode": boot_mode,
+            "flat_playbook_mode": flat_boot_mode,
             "breakout_buy": _safe_float(rules.get("breakout_buy")),
             "breakout_stop": _safe_float(rules.get("breakout_stop")),
             "breakout_target": _safe_float(rules.get("breakout_target")),

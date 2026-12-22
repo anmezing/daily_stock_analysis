@@ -584,9 +584,28 @@ class StockScreenerService:
             )
             for candidate in candidates
         }
-        qualified = list(picks)
+        # Demote over-extended low-volume names (dist_ma20 >= 12% and vol_ratio < 1.2, e.g. PLTR/PANW +15.4%)
+        # out of primary daily buy picks into challengers/watch-pool so actionable pullback/breakout setups
+        # are prioritized first, without starving the tracking pool.
+        extended_watch_deferred: List[Dict[str, Any]] = []
+        actionable_picks: List[Dict[str, Any]] = []
+        for pick in picks:
+            dist_ma20_val = _to_float(pick.get("dist_ma20_pct"))
+            vol_5_20_val = _to_float(pick.get("volume_ratio_5_20"))
+            if (
+                str(pick.get("state") or "") == "extended"
+                and dist_ma20_val is not None
+                and dist_ma20_val >= 12.0
+                and (vol_5_20_val is None or vol_5_20_val < 1.2)
+            ):
+                extended_watch_deferred.append(pick)
+            else:
+                actionable_picks.append(pick)
+        filter_stats["extended_watch_deferred"] = len(extended_watch_deferred)
+
+        qualified = list(actionable_picks) + list(extended_watch_deferred)
         picks, correlation_skipped = self._select_diversified(
-            picks,
+            actionable_picks,
             top_n,
             returns_by_symbol,
             max_per_sector=max(2, math.ceil(max(1, int(top_n or 10)) / max(1, len(leaders)))),
@@ -598,7 +617,7 @@ class StockScreenerService:
             if item.get("symbol") not in selected_symbols
         ][: max(10, int(top_n or 10) * 2)]
 
-        if self._learning is not None and picks:
+        if self._learning is not None and (picks or challengers):
             try:
                 for item in challengers:
                     item["is_challenger"] = True
@@ -618,7 +637,7 @@ class StockScreenerService:
                 risk_on=risk_on,
             )
 
-        summary = self._build_summary(leaders, picks)
+        summary = self._build_summary(leaders, picks, deferred_watch_count=len(extended_watch_deferred))
         return {
             "status": "ok" if picks else "partial",
             "market": market,
@@ -1303,12 +1322,19 @@ class StockScreenerService:
     # Rendering
     # ------------------------------------------------------------------
     @staticmethod
-    def _build_summary(leaders: List[Dict[str, Any]], picks: List[Dict[str, Any]]) -> str:
+    def _build_summary(
+        leaders: List[Dict[str, Any]],
+        picks: List[Dict[str, Any]],
+        *,
+        deferred_watch_count: int = 0,
+    ) -> str:
         sector_text = "、".join(
             f"{row.get('name')} {row.get('symbol')}"
             for row in leaders
         )
         if not picks:
+            if deferred_watch_count > 0:
+                return f"今日主线：{sector_text}；无低吸/放量突破买点（{deferred_watch_count} 只高乖离缩量股已转入观察池等回踩）。"
             return f"今日主线：{sector_text}；板块内没有满足条件的个股。"
         pick_text = "、".join(
             f"{item['symbol']}（{item['state_label']}）" for item in picks[:5]
@@ -1329,12 +1355,17 @@ class StockScreenerService:
         ]
         filters = result.get("filters") or {}
         if any(filters.values()):
+            extra_deferred = (
+                f" / 高乖离延后 {filters.get('extended_watch_deferred', 0)} 只"
+                if filters.get("extended_watch_deferred")
+                else ""
+            )
             lines.append(
                 f"> 过滤：中期动量 {filters.get('mid_momentum_skipped', 0)} 只 / "
                 f"板块不符 {filters.get('sector_mismatch_skipped', 0)} 只 / "
                 f"财报窗口 {filters.get('earnings_skipped', 0)} 只 / "
                 f"质量 {filters.get('quality_skipped', 0)} 只 / "
-                f"相关性 {filters.get('correlation_skipped', 0)} 只"
+                f"相关性 {filters.get('correlation_skipped', 0)} 只{extra_deferred}"
             )
             lines.append("")
         shown = (result.get("picks") or [])[:top_n]

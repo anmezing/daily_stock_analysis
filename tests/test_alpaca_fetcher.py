@@ -477,6 +477,33 @@ class TestAlpacaFetcherAndUSPriorityChain(unittest.TestCase):
         self.assertNotIn(r"\\[", converted)
         self.assertIn(r"\[盘前]谨慎买入", converted)
 
+    def test_alpaca_daily_normalizer_clamps_offhours_bad_wick_using_regular_session(self) -> None:
+        """Regression for MU 2026-12-21 off-hours bad print low=700.00 vs regular low=781.66."""
+        fetcher = AlpacaFetcher()
+        fetcher._api_key = "PKTEST"
+        fetcher._api_secret = "SECTEST"
+        raw_df = pd.DataFrame(
+            [
+                {"t": "2026-12-18T05:00:00Z", "o": 790.0, "h": 798.0, "l": 785.0, "c": 792.0, "v": 2000000, "vw": 791.0},
+                {"t": "2026-12-21T05:00:00Z", "o": 791.0, "h": 795.0, "l": 700.0, "c": 786.38, "v": 2100000, "vw": 788.2},
+            ]
+        )
+        raw_df["_requested_start"] = "2026-12-18"
+        raw_df["_requested_end"] = "2026-12-21"
+        fake_ext = {
+            "status": "ok",
+            "session_date": "2026-12-21",
+            "has_regular": True,
+            "regular_open": 791.0,
+            "regular_high": 795.0,
+            "regular_low": 781.66,
+            "regular_price": 786.38,
+        }
+        with patch("src.core.us_intraday_metrics.fetch_us_extended_snapshot", return_value=fake_ext):
+            norm = fetcher._normalize_data(raw_df, "MU")
+        self.assertEqual(len(norm), 2)
+        self.assertAlmostEqual(float(norm.iloc[-1]["low"]), 781.66, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

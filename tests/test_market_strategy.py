@@ -113,7 +113,7 @@ class TestMarketAnalyzerStrategyPrompt(unittest.TestCase):
             "## 2026-12-18 美股盘前大盘风向与宏观排雷晨报\n\n### 一、市场总结\n盘前偏暖。\n\n### 二、指数点评\n纳指领跑。\n\n### 三、资金动向\n美债平稳。",
             overview,
         )
-        self.assertIn("| 标普500 | 6050.00 | + +0.82% |", injected)
+        self.assertIn("| 标普500 | 6050.00 | ↑ +0.82% |", injected)
 
         # English mode also injects index table under "### 2. Index Commentary"
         analyzer.config = SimpleNamespace(report_language="en")
@@ -123,7 +123,7 @@ class TestMarketAnalyzerStrategyPrompt(unittest.TestCase):
             "## 2026-12-18 US Pre-Market Briefing\n\n### 1. Market Summary\nFirm.\n\n### 📈 2. Index Commentary\nSPX steady.\n\n### 3. Fund Flows\nCalm.",
             overview,
         )
-        self.assertIn("| 标普500 | 6050.00 | + +0.82% |", injected_en)
+        self.assertIn("| 标普500 | 6050.00 | ↑ +0.82% |", injected_en)
 
         # LLM-unavailable fallback template in pre_market must NOT claim today's market already closed
         tpl = analyzer._generate_template_review(overview, [])

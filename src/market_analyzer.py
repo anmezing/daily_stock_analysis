@@ -768,7 +768,7 @@ class MarketAnalyzer:
             "| 指数 | 最新 | 涨跌幅 | 成交额(亿) |",
             "|------|------|--------|-----------|"]
         for idx in overview.indices:
-            arrow = "-" if idx.change_pct < 0 else "+" if idx.change_pct > 0 else "="
+            arrow = "↓" if idx.change_pct < 0 else "↑" if idx.change_pct > 0 else "="
             amount_raw = idx.amount or 0.0
             if amount_raw == 0.0:
                 # Yahoo Finance 不提供成交额，显示 N/A 避免误解
@@ -876,11 +876,27 @@ Lagging: {bottom_sectors_text if bottom_sectors_text else "N/A"}"""
         indices_placeholder = indices_text if indices_text else ("No index data (API error)" if self.region == "us" else "暂无指数数据（接口异常）")
         news_placeholder = news_text if news_text else ("No relevant news" if self.region == "us" else "暂无相关新闻")
 
-        # 美股场景：遵循 REPORT_LANGUAGE（默认 zh 输出中文，en 输出英文），并识别盘前 vs 盘后时段
+        # 美股场景：遵循 REPORT_LANGUAGE（默认 zh 输出中文，en 输出英文），并识别盘前 vs 盘中 vs 盘后时段
         if self.region == "us":
             cfg_obj = getattr(self, "config", None) or get_config()
             report_lang = str(getattr(cfg_obj, "report_language", "zh") or "zh").strip().lower()
-            is_us_premarket = getattr(overview, "session", "closed") == "pre_market"
+            us_session = str(getattr(overview, "session", "closed") or "closed").strip().lower()
+            is_us_premarket = us_session == "pre_market"
+            is_us_intraday = us_session == "trading"
+            is_us_non_trading_day = False
+            if us_session == "closed":
+                try:
+                    from src.core.trading_calendar import get_market_now, is_market_open
+
+                    ov_date = datetime.strptime(str(overview.date)[:10], "%Y-%m-%d").date()
+                    if not is_market_open("us", ov_date):
+                        is_us_non_trading_day = True
+                    else:
+                        now_us = get_market_now("us")
+                        if now_us.date() == ov_date and (now_us.hour + now_us.minute / 60.0) < 9.5:
+                            is_us_premarket = True
+                except Exception:
+                    pass
             ext_lines = self._format_us_extended_briefing_lines(
                 overview,
                 locale="en" if report_lang == "en" else "zh",
@@ -898,12 +914,39 @@ Lagging: {bottom_sectors_text if bottom_sectors_text else "N/A"}"""
                     if not indices_text
                     else ""
                 )
-                title_en = f"{overview.date} US Pre-Market Briefing" if is_us_premarket else f"{overview.date} US Market Recap"
-                premarket_note_en = (
-                    "\n- IMPORTANT: US market is currently in PRE-MARKET (before 09:30 ET open). Major Indices show the PRIOR regular close baseline, while Core ETF Live Tape (SPY/QQQ/SMH) shows live pre-market direction. Do NOT describe prior close moves as today's closed session."
+                title_en = (
+                    f"{overview.date} US Pre-Market Briefing"
                     if is_us_premarket
-                    else ""
+                    else (
+                        f"{overview.date} US Intraday Market Update"
+                        if is_us_intraday
+                        else f"{overview.date} US Market Close Recap"
+                    )
                 )
+                if is_us_premarket:
+                    session_note_en = (
+                        "\n- IMPORTANT: US market is currently in PRE-MARKET (before 09:30 ET open). Major Indices show the PRIOR regular close baseline, while Core ETF Live Tape (SPY/QQQ/SMH) shows live pre-market direction. Do NOT describe prior close moves as today's closed session."
+                    )
+                    summary_hint_en = "(2-3 sentences on overall market regime, overnight/pre-market direction, volatility)"
+                    outlook_hint_en = "(09:30 ET opening window and intraday view based on pre-market tape and news)"
+                elif is_us_intraday:
+                    session_note_en = (
+                        "\n- IMPORTANT: US market is currently in LIVE REGULAR TRADING (09:30–16:00 ET). Major Indices and ETF tape reflect intraday action."
+                    )
+                    summary_hint_en = "(2-3 sentences on live intraday market regime, breadth/divergence, and volatility)"
+                    outlook_hint_en = "(Power-hour / closing window view based on intraday VWAP and news)"
+                elif is_us_non_trading_day:
+                    session_note_en = (
+                        "\n- IMPORTANT: US market is CLOSED today (weekend/holiday). Major Indices represent the MOST RECENT trading session's final close. Summarize the latest closed session and outlook for the upcoming week/trading day."
+                    )
+                    summary_hint_en = "(2-3 sentences on the latest trading session's closing performance and volatility)"
+                    outlook_hint_en = "(Next trading session outlook based on latest close and macro calendar)"
+                else:
+                    session_note_en = (
+                        "\n- IMPORTANT: US regular trading (09:30–16:00 ET) has CLOSED for today. Major Indices and regular ETF closes represent TODAY'S FINAL CLOSE (NOT prior day's close). Do NOT preview 'today's 09:30 ET open'; instead summarize today's full session, after-hours reaction, and next trading day's setup."
+                    )
+                    summary_hint_en = "(2-3 sentences on today's final closing performance, intraday gap-hold vs fade structure, and volatility)"
+                    outlook_hint_en = "(After-hours reaction and next trading session outlook based on today's close)"
                 return f"""You are a professional US market analyst. Please produce a concise US market report based on the data below.
 
 [Requirements]
@@ -911,14 +954,14 @@ Lagging: {bottom_sectors_text if bottom_sectors_text else "N/A"}"""
 - No JSON
 - No code blocks
 - Use emoji sparingly in headings (at most one per heading)
-- Keep each section concise and high-signal (2-4 sentences per section) so all 7 sections finish completely{premarket_note_en}
+- Keep each section concise and high-signal (2-4 sentences per section) so all 7 sections finish completely{session_note_en}
 
 ---
 
 # Today's Market Data
 
 ## Date
-{overview.date}
+{overview.date} (session: {us_session})
 
 ## Major Indices
 {indices_placeholder}
@@ -943,7 +986,7 @@ Lagging: {bottom_sectors_text if bottom_sectors_text else "N/A"}"""
 ## {title_en}
 
 ### 1. Market Summary
-(2-3 sentences on overall market regime, overnight/pre-market direction, volatility)
+{summary_hint_en}
 
 ### 2. Index Commentary
 (Analyse S&P 500, Nasdaq, Dow and SPY/QQQ/SMH ETF structure.)
@@ -955,7 +998,7 @@ Lagging: {bottom_sectors_text if bottom_sectors_text else "N/A"}"""
 (Analyze drivers behind leading/lagging tech, semiconductor and macro themes)
 
 ### 5. Outlook
-(Intraday / short-term view based on price action and news)
+{outlook_hint_en}
 
 ### 6. Risk Alerts
 (Key macro calendar events and risks to watch)
@@ -969,18 +1012,53 @@ Output the report content directly, no extra commentary.
 """
 
             # 中文美股报告（REPORT_LANGUAGE=zh）：保留 Macro & Flows / Strategy Plan 策略块，正文强制全中文
-            us_title_zh = (
-                f"{overview.date} 美股盘前大盘风向与宏观排雷晨报"
-                if is_us_premarket
-                else f"{overview.date} 美股大盘复盘"
-            )
-            us_timeliness_rule = (
-                "- 【盘前时效铁律】当前处于美股盘前时段（尚未正式开盘）！下方“主要指数”点位为上一交易日正规盘收盘基准，"
-                "“Macro & Flows”中的 SPY/QQQ/SMH 为今日最新盘前实时表现。严禁把上一交易日收盘涨跌误写成“今日已收盘表现”，"
-                "必须按【隔夜收盘结构回顾 + 今日盘前 ETF/期指风向 + 今日开盘作战总基调】撰写！"
-                if is_us_premarket
-                else "- 请结合最新指数点位、美债/美元/VIX/恐慌贪婪指数与市场新闻，给出清晰的美股市场复盘。"
-            )
+            if is_us_premarket:
+                us_title_zh = f"{overview.date} 美股盘前大盘风向与宏观排雷晨报"
+                us_timeliness_rule = (
+                    "- 【盘前时效铁律】当前处于美股盘前时段（尚未正式开盘）！下方“主要指数”点位为上一交易日正规盘收盘基准，"
+                    "“Macro & Flows”中的 SPY/QQQ/SMH 为今日最新盘前实时表现。严禁把上一交易日收盘涨跌误写成“今日已收盘表现”，"
+                    "必须按【隔夜收盘结构回顾 + 今日盘前 ETF/期指风向 + 今日开盘作战总基调】撰写！"
+                )
+                indices_heading_zh = "## 主要指数（盘前时段代表上一交易日收盘基准）"
+                sec1_hint = "（2-3句话定调：概括隔夜三大指数收盘强弱、今日盘前 SPY/QQQ/SMH 期指跳空方向与市场恐慌贪婪情绪）"
+                sec3_hint = "（解读 10Y美债收益率、美元指数 DXY、VIX 波动率及盘前 ETF 站上/跌破 VWAP 对科技成长股估值和买盘的含义）"
+                sec5_hint = "（给出今日 09:30 ET 开盘后的关键观察窗口与多空推演）"
+                sec7_hint = "（明确给出 进攻 Risk-on / 均衡 Neutral / 防守 Risk-off 总姿态、建议总仓位上限、开盘前10分钟纪律及一条明确的失效触发条件；最后补充“建议仅供参考，不构成投资建议”。）"
+            elif is_us_intraday:
+                us_title_zh = f"{overview.date} 美股盘中大盘动态复盘"
+                us_timeliness_rule = (
+                    "- 【盘中时效铁律】当前处于美股正规盘交易时段（09:30–16:00 ET）！下方指数与 ETF 为今日盘中实时表现，"
+                    "请聚焦盘中多空承接、日内 VWAP 得失与尾盘观察重点撰写。"
+                )
+                indices_heading_zh = "## 主要指数（今日盘中实时表现）"
+                sec1_hint = "（2-3句话定调：概括今日盘中三大指数与 SPY/QQQ/SMH 强弱分化及市场恐慌贪婪情绪）"
+                sec3_hint = "（解读 10Y美债收益率、美元指数 DXY、VIX 波动率及盘中 ETF 相对日内 VWAP 位置对买盘承接的含义）"
+                sec5_hint = "（给出今日尾盘收盘前关键支撑/阻力观察窗口与多空推演）"
+                sec7_hint = "（明确给出当前 进攻 Risk-on / 均衡 Neutral / 防守 Risk-off 总姿态、建议总仓位上限、盘中风控纪律及一条明确的失效触发条件；最后补充“建议仅供参考，不构成投资建议”。）"
+            elif is_us_non_trading_day:
+                us_title_zh = f"{overview.date} 美股休市大盘复盘"
+                us_timeliness_rule = (
+                    "- 【休市复盘铁律】当前处于美股周末/节假日休市时段！下方“主要指数”代表最近一个已完成交易日的正规盘收盘表现，"
+                    "严禁出现“今日 09:30 ET 开盘后观察”等错位表述，请按【最近交易日收盘总结 + 宏观与板块复盘 + 下一交易日展望】撰写！"
+                )
+                indices_heading_zh = "## 主要指数（最近交易日正规盘收盘表现）"
+                sec1_hint = "（2-3句话定调：概括最近一交易日三大指数收盘涨跌、市场结构与恐慌贪婪情绪）"
+                sec3_hint = "（解读 10Y美债收益率、美元指数 DXY、VIX 波动率对科技成长股估值与资金偏好的含义）"
+                sec5_hint = "（结合宏观日历给出下一交易日关键支撑/阻力观察窗口与多空推演）"
+                sec7_hint = "（明确给出下一交易日 进攻 Risk-on / 均衡 Neutral / 防守 Risk-off 总姿态、建议总仓位上限及一条明确的失效触发条件；最后补充“建议仅供参考，不构成投资建议”。）"
+            else:
+                us_title_zh = f"{overview.date} 美股盘后大盘复盘"
+                us_timeliness_rule = (
+                    "- 【盘后收盘铁律】当前美股今日常规交易时段（09:30–16:00 ET）已正式收盘！下方“主要指数”与“Macro & Flows”中的正规盘点位即为**今日最终收盘表现**（绝非上一交易日！）。"
+                    "严禁将今日收盘表现误写成“上交易日/隔夜收盘”，也严禁出现“今日 09:30 ET 开盘后观察”等盘前错位表述！"
+                    "必须按【今日正规盘完整收盘总结 + 全天量价承接与板块分化 + 盘后 ETF 异动跟踪 + 下一交易日关键位推演】撰写！"
+                )
+                indices_heading_zh = "## 主要指数（今日正规盘最终收盘表现）"
+                sec1_hint = "（2-3句话定调：概括今日三大指数最终收盘涨跌、全天冲高回落或低开高走分时结构、盘后 ETF 异动与市场恐慌贪婪情绪）"
+                sec3_hint = "（解读 10Y美债收益率、美元指数 DXY、VIX 波动率及今日 SPY/QQQ/SMH 收盘相对日内 VWAP 位置对主力资金承接与派发的含义）"
+                sec5_hint = "（基于今日收盘K线结构与盘后消息，给出下一交易日关键支撑/阻力观察窗口与多空推演）"
+                sec7_hint = "（明确给出下一交易日 进攻 Risk-on / 均衡 Neutral / 防守 Risk-off 总姿态、建议总仓位上限、次日开盘应对纪律及一条明确的失效触发条件；最后补充“建议仅供参考，不构成投资建议”。）"
+
             return f"""你是一位华尔街资深美股宏观与策略分析师，请根据以下数据生成一份专业、简洁的中文美股大盘报告。
 
 【重要】输出要求：
@@ -995,9 +1073,9 @@ Output the report content directly, no extra commentary.
 # 美股市场与宏观数据
 
 ## 日期
-{overview.date}（时段：{getattr(overview, "session", "closed")}）
+{overview.date}（时段：{us_session}）
 
-## 主要指数（盘前时段代表上一交易日收盘基准）
+{indices_heading_zh}
 {indices_text if indices_text else "暂无指数数据（接口异常）"}
 
 {macro_block}
@@ -1016,25 +1094,25 @@ Output the report content directly, no extra commentary.
 ## {us_title_zh}
 
 ### 一、市场总结
-（2-3句话定调：概括隔夜三大指数收盘强弱、今日盘前 SPY/QQQ/SMH 期指跳空方向与市场恐慌贪婪情绪）
+{sec1_hint}
 
 ### 二、指数点评
 （点评标普500、纳斯达克、道指及半导体 SMH 的关键支撑/阻力位与强弱分化）
 
 ### 三、资金动向
-（解读 10Y美债收益率、美元指数 DXY、VIX 波动率及盘前 ETF 站上/跌破 VWAP 对科技成长股估值和买盘的含义）
+{sec3_hint}
 
 ### 四、热点解读
 （结合新闻梳理 AI 芯片/科技巨头/宏观政策当前主线催化与领涨领跌逻辑）
 
 ### 五、后市展望
-（给出今日 09:30 ET 开盘后的关键观察窗口与多空推演）
+{sec5_hint}
 
 ### 六、风险提示
-（重点排查今日是否有 FOMC/CPI/非农/PCE 等宏观核弹日程及潜在诱多/踩踏风险）
+（重点排查近期是否有 FOMC/CPI/非农/PCE 等宏观核弹日程及潜在诱多/踩踏风险）
 
 ### 七、策略计划 (Strategy Plan)
-（明确给出 进攻 Risk-on / 均衡 Neutral / 防守 Risk-off 总姿态、建议总仓位上限、开盘前10分钟纪律及一条明确的失效触发条件；最后补充“建议仅供参考，不构成投资建议”。）
+{sec7_hint}
 
 ---
 

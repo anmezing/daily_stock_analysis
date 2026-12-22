@@ -131,6 +131,18 @@ class ScreenerPoolTest(unittest.TestCase):
             self.assertIn("股池", markdown)
             self.assertIn("AAA", markdown)
 
+    def test_absent_incumbent_cannot_evict_today_selected_pick(self) -> None:
+        """Regression for 2026-12-21 PANW vs SKHY: absent old stock must NOT drop today's new Top-2 pick."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = ScreenerPoolService(path=str(Path(temp_dir) / "pool.json"))
+            # Day 1: PLTR (68.0) and SKHY (67.5) in XLK
+            service.update(_result(["PLTR", "SKHY"], scores={"PLTR": 68.0, "SKHY": 67.5}), today="2026-12-18")
+            # Day 2: PLTR (67.5) and PANW (65.5) selected today; SKHY absent
+            pool = service.update(_result(["PLTR", "PANW"], scores={"PLTR": 67.5, "PANW": 65.5}), today="2026-12-21")
+            self.assertNotEqual(pool["items"]["PANW"]["stage"], "dropped")
+            self.assertTrue(pool["items"]["PANW"]["today_selected"])
+            self.assertEqual(pool["items"]["SKHY"]["stage"], "dropped")
+
 
 if __name__ == "__main__":
     unittest.main()

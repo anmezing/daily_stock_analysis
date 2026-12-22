@@ -387,6 +387,58 @@ class StockScreenerTest(unittest.TestCase):
         self.assertGreater(result["samples"], 0)
         self.assertIn("hit_rate_10d", result)
 
+    def test_overextended_low_volume_pick_is_deferred_to_challengers(self) -> None:
+        def _ext_candidates(etf: str, name: str, rank: int):
+            if etf != "XLK":
+                return []
+            return [
+                Candidate("PLTR", "Palantir", etf, name, rank),
+                Candidate("AAA", "Alpha Pullback", etf, name, rank),
+            ]
+
+        # PLTR: +16% above MA20 on shrinking 5d/20d volume (<1.2) -> state == 'extended'
+        pltr_closes = [100.0 + i * 0.4 for i in range(100)] + [140.0 + i * 2.2 for i in range(20)]
+        pltr_vols = [5_000_000.0] * 115 + [3_500_000.0] * 5
+        # AAA: healthy pullback near MA20
+        aaa_closes = [100.0 + i * 0.5 for i in range(115)] + [156.5, 156.0, 155.5, 155.2, 155.0]
+        aaa_vols = [5_000_000.0] * 115 + [3_200_000.0] * 5
+
+        def _ext_history(symbols):
+            out = {}
+            for s in symbols:
+                if s == "PLTR":
+                    out[s] = {
+                        "close": pltr_closes,
+                        "high": [c * 1.01 for c in pltr_closes],
+                        "low": [c * 0.99 for c in pltr_closes],
+                        "volume": pltr_vols,
+                    }
+                elif s == "AAA":
+                    out[s] = {
+                        "close": aaa_closes,
+                        "high": [c * 1.01 for c in aaa_closes],
+                        "low": [c * 0.99 for c in aaa_closes],
+                        "volume": aaa_vols,
+                    }
+                else:
+                    out[s] = _series(slope=0.0005, volume=5_000_000)
+            return out
+
+        svc = StockScreenerService(
+            themes_service=_Themes("ok"),
+            candidate_provider=_ext_candidates,
+            history_provider=_ext_history,
+            fundamental_provider=lambda symbols: {},
+            cache_ttl_seconds=0,
+        )
+        res = svc.screen(top_n=2, min_score=50.0)
+        pick_syms = [p["symbol"] for p in res["picks"]]
+        challenger_syms = [c["symbol"] for c in res["challengers"]]
+        self.assertIn("AAA", pick_syms)
+        self.assertNotIn("PLTR", pick_syms)
+        self.assertIn("PLTR", challenger_syms)
+        self.assertEqual(res["filters"].get("extended_watch_deferred"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

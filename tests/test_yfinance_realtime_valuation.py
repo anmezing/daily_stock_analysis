@@ -132,3 +132,36 @@ class TestRealtimeTurnoverRate(unittest.TestCase):
         )
         self.assertIsNotNone(quote)
         self.assertIsNone(quote.turnover_rate)
+
+    def test_adr_share_count_uses_implied_market_cap_shares(self):
+        """TSM-style 5:1 ADR where Yahoo floatShares reports ordinary shares (5x ADR count)."""
+        quote = self._quote_with_info(
+            info={
+                "longName": "Taiwan Semiconductor Manufacturing Co Ltd ADR",
+                "floatShares": 25_000_000_000,  # ordinary shares; implied ADR = 3T / 150 = 20B -> let's test 100B ordinary
+            },
+            volume=10_000_000,
+        )
+        # 25B / 20B = 1.25 (<1.8, not overridden); now test true 5:1 ADR (100B ordinary vs 20B implied ADR)
+        quote_adr = self._quote_with_info(
+            info={
+                "longName": "Taiwan Semiconductor-SP ADR",
+                "floatShares": 100_000_000_000,
+            },
+            volume=10_000_000,
+        )
+        self.assertIsNotNone(quote_adr)
+        # 10M / (3T / 150 = 20B) * 100 = 0.05% (instead of 0.01%)
+        self.assertAlmostEqual(quote_adr.turnover_rate, 0.05)
+
+        # Real Yahoo Finance TSM payload (longName has no 'ADR', but currency=USD and financialCurrency=TWD)
+        quote_tsm_real = self._quote_with_info(
+            info={
+                "longName": "Taiwan Semiconductor Manufacturing Company Limited",
+                "currency": "USD",
+                "financialCurrency": "TWD",
+                "floatShares": 100_000_000_000,
+            },
+            volume=10_000_000,
+        )
+        self.assertAlmostEqual(quote_tsm_real.turnover_rate, 0.05)

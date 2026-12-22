@@ -304,6 +304,75 @@ class AlpacaFetcher(BaseFetcher):
         if req_end:
             end_d = datetime.strptime(req_end, "%Y-%m-%d").date()
             work = work[work["date"] <= end_d]
+        work = work.reset_index(drop=True)
+
+        # Sanitize off-hours bad prints on the latest recent daily bar (e.g. MU 2026-12-21 low=700.00 when
+        # regular session 09:30–16:00 ET traded 781.66–795.00): only inspect recent bars (within 5 days of ET today)
+        # outside active regular hours so historical backfills and live intraday breakouts are never affected.
+        if not work.empty:
+            last_idx = work.index[-1]
+            bar_date = work.at[last_idx, "date"]
+            now_ny_chk = datetime.now(_NY_TZ)
+            now_mod_chk = now_ny_chk.hour * 60 + now_ny_chk.minute
+            is_live_regular_bar = bool(
+                bar_date == now_ny_chk.date()
+                and now_ny_chk.weekday() < 5
+                and (9 * 60 + 30) <= now_mod_chk < (16 * 60)
+            )
+            is_recent_bar = isinstance(bar_date, date) and abs((now_ny_chk.date() - bar_date).days) <= 5
+            if is_recent_bar and not is_live_regular_bar:
+                l_open = safe_float(work.at[last_idx, "open"])
+                l_high = safe_float(work.at[last_idx, "high"])
+                l_low = safe_float(work.at[last_idx, "low"])
+                l_close = safe_float(work.at[last_idx, "close"])
+                l_vwap = safe_float(work.at[last_idx, "vw"]) if "vw" in work.columns else None
+                body_anchors = [v for v in (l_open, l_close, l_vwap) if v is not None and v > 0]
+                if body_anchors and l_high is not None and l_low is not None:
+                    body_min = min(body_anchors)
+                    body_max = max(body_anchors)
+                    suspect_wick = (
+                        (body_min > 0 and (body_min - l_low) / body_min >= 0.06)
+                        or (body_max > 0 and (l_high - body_max) / body_max >= 0.06)
+                    )
+                    if suspect_wick:
+                        try:
+                            from src.core.us_intraday_metrics import fetch_us_extended_snapshot
+
+                            ext_snap = fetch_us_extended_snapshot(sym)
+                            bar_iso = str(bar_date)
+                            if (
+                                isinstance(ext_snap, dict)
+                                and ext_snap.get("status") == "ok"
+                                and ext_snap.get("has_regular")
+                                and str(ext_snap.get("session_date") or "")[:10] == bar_iso
+                            ):
+                                reg_o = safe_float(ext_snap.get("regular_open"))
+                                reg_h = safe_float(ext_snap.get("regular_high"))
+                                reg_l = safe_float(ext_snap.get("regular_low"))
+                                reg_c = safe_float(ext_snap.get("regular_price"))
+                                reg_anchors = [v for v in (reg_o, reg_c, l_open, l_close) if v is not None and v > 0]
+                                if reg_l and reg_l > 0 and l_low < reg_l * 0.985:
+                                    clamped_low = min([reg_l] + reg_anchors) if reg_anchors else reg_l
+                                    logger.warning(
+                                        "[AlpacaFetcher] 修正 %s (%s) 日线异常下影坏点: raw_low=%.2f -> regular_low=%.2f",
+                                        sym,
+                                        bar_iso,
+                                        l_low,
+                                        clamped_low,
+                                    )
+                                    work.at[last_idx, "low"] = round(clamped_low, 4)
+                                if reg_h and reg_h > 0 and l_high > reg_h * 1.015:
+                                    clamped_high = max([reg_h] + reg_anchors) if reg_anchors else reg_h
+                                    logger.warning(
+                                        "[AlpacaFetcher] 修正 %s (%s) 日线异常上影坏点: raw_high=%.2f -> regular_high=%.2f",
+                                        sym,
+                                        bar_iso,
+                                        l_high,
+                                        clamped_high,
+                                    )
+                                    work.at[last_idx, "high"] = round(clamped_high, 4)
+                        except Exception as exc:
+                            logger.debug("[AlpacaFetcher] %s 正规盘高低点校验跳过: %s", sym, exc)
 
         keep = ["code"] + STANDARD_COLUMNS
         return work[[col for col in keep if col in work.columns]].reset_index(drop=True)

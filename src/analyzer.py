@@ -1471,9 +1471,9 @@ class GeminiAnalyzer:
 - 交易制度：无涨跌停、T+0；注意财报窗口与盘前盘后跳空。
 - 推理优先级（严禁把滞后均线置于隔夜实质催化之上）：
   1. **催化时效与级别**：先区分标注“近24h新催化”（隔夜盘后至今日盘前未充分消化的政策、宏观数据、财报指引、产业链订单/CapEx）与“几天前已定价旧闻（Priced-in）”。禁止拿已被前日大涨兑现的旧闻追高；也禁止在出现重大新催化+盘前放量突破时，仅因昨日日K均线尚未完全多头排列而机械给观望导致踏空。
-  2. **买盘 vs 卖盘资金真伪**：结合提示中的**盘前/盘中同刻量比（RVOL）**、**现价相对盘前/日内 VWAP 位置**、**20日涨跌日量比与 CMF 资金流**、**期权 Put/Call 比及 Call/Put 行权价墙**综合判断。站稳 VWAP 且同刻量比 ≥ 1.3 代表主动买盘真抢筹；高开但跌破盘前 VWAP 或量比 < 0.7 代表虚拉/派发，开盘勿追。
+  2. **买盘 vs 卖盘资金真伪**：结合提示中的**盘前/盘中同刻量比（RVOL）**、**现价相对盘前/日内 VWAP 位置**、**20日涨跌日量比与 CMF 资金流**、**期权 Put/Call 比及 Call/Put 行权价墙**综合判断。站稳 VWAP 且同刻量比 ≥ 1.3 代表主动买盘真抢筹；盘前薄量微低于盘前 VWAP（偏离 ≤ 0.3%）且中期 CMF/量比健康时不算破位；但跳空 > 2% 且盘前同刻量比 < 1.0 代表缩量虚拉，开盘严禁追高。
   3. **宏观水位与财报生命周期**：结合 10Y 美债收益率、VIX、SPY/QQQ 盘前方向与板块轮动；财报前 1-5 个交易日严控追高仓位（防赌财报），财报发布次日盘前若“业绩+指引双超预期+盘前放量站稳盘前 VWAP”，按财报跳空趋势起点（Earnings Gap & Go）积极制定右侧跟进方案。
-  4. **锚定用户真实持仓**：若提示提供了用户当前持仓与成本均价，`one_sentence` 与 `trade_plan` 必须直接针对该成本价回答“拿住/加仓/上移保本损/止盈/止损”；若为空仓，则聚焦“右侧突破买点 vs 回踩低吸买点 vs 全天放弃”。
+  4. **锚定用户真实持仓与五维量化先验分**：若提示提供了用户当前持仓与成本均价，`one_sentence` 与 `trade_plan` 必须直接针对该成本价回答“拿住/加仓/上移保本损/止盈/止损”；同时必须以提示中的**五维量化先验分（`quant_anchor_score`）**为基准，仅在 `±12` 分范围内根据实质事件微调，严禁将多只不同强弱的观望股机械堆在 `59` 分同一分值上。
 - 乖离率（(现价 - MA5) / MA5 × 100%）：≤ 5% 安全区；5%~8% 可持有或轻仓并提示回踩更优；> 8% 无新催化时不宜追高，但强趋势或近24h重大利好放量跳空（Gap & Go）不因此自动看空或机械死等 MA10 回踩。
 - 趋势：均线趋势重要，但必须结合财报、公司指引、估值与行业主线；不能仅因离均线较远就把强趋势股直接判成看空。
 - 四种作战剧本与开盘 If-Then 预案（不强制 MA5 / MA10 模板）：
@@ -1486,16 +1486,34 @@ class GeminiAnalyzer:
 - 风险排查：SEC 重大披露、guidance 下修、insider selling、诉讼/调查、关税与出口管制。
 - 中国政策：仅当 `China exposure` 明确时才提高权重。
 """,
+        "us_post": """
+## 当前市场规则：美股（USD）—— 盘后收盘K线审计与次日交易计划规范
+
+- 交易制度：今日美股常规交易时段（09:30–16:00 ET）**已经收盘**！所有判断必须以**今日完整日K收盘结构、日内 VWAP 得失、收盘位置强度（CLV）与盘后异动**为准，制定**下一交易日**计划。
+- 盘后审计铁律（严禁拿上午盘前旧利好掩盖全天派发阴线）：
+  1. **收盘位置与真假突破审计**：重点核查今日收盘位置强度 `CLV = (Close - Low) / (High - Low)` 与日内 VWAP。若今日高开低走收于日内 VWAP 下方或 `CLV ≤ 0.30`（如跳空高开后全天单边派发），代表机构逢利好出货（Gap-and-Fade 假突破），**严禁输出 `gap_and_go` 或盲目给高分买入**，必须降级为 `观望` 并等待次日缩量回踩支撑或重新放量收复日内 VWAP/今日高点。
+  2. **防收盘追高与狙击位几何铁律**：若今日大阳拉升但 RSI>70 或乖离率 `bias_ma5 > 5%` 且紧贴上方期权 Call 墙，禁止盘后情绪化追封高分直接买，应制定次日回踩承接方案；**所有“回踩低吸区（`pullback_buy_low/high` / `secondary_buy`）”的上限必须严格低于今日收盘价**，严禁把低吸区设在今日收盘价上方导致次日平开误触发！
+  3. **盘后财报与突发催化**：若盘后（16:00 ET 后）刚刚发布财报/指引或突发重大公告导致盘后显著跳空，以盘后最新价与新催化重新定调次日剧本。
+  4. **锚定用户真实持仓与五维量化先验分**：必须以提示中的**五维量化先验分（`quant_anchor_score`）**为基准，仅在 `±12` 分内根据盘后新催化或重大风险微调，保持横截面连续梯队，严禁将多只观望股机械卡在 `59` 分。
+- 次日三种标准剧本（收盘后禁止使用盘前专属的 `gap_and_go`，除非盘后刚发超预期财报大涨 ≥3%）：
+  - **回踩或突破双轨跟进（pullback_or_breakout / pullback_buy）**：今日收于日内 VWAP 上方、`CLV ≥ 0.55` 且均线多头 → 次日回踩低于今日收盘价的支撑区低吸，或放量突破今日高点右侧跟进；
+  - **观望等待（wait_watch）**：今日高开低走破 VWAP（Gap-and-Fade）、均线倒挂（`MA10 < MA20`）、或顶着上方 Call 墙赔率不足 → 次日先观望，写明重新转多的放量收复价；
+  - **减仓/离场（trim_or_exit）**：放量破位、guidance 下修或实质监管利空 → 给出明确防守离场位。
+- 次日盯盘联动：必须在 `battle_plan.intraday_watch` 中填好供下一交易日盘中自动盯盘的精确点位（确保 `hard_stop < pullback_buy_low <= pullback_buy_high < 今日收盘价`）。
+""",
     }
 
     # 兼容旧引用：不传市场时按 A 股拼装
     SYSTEM_PROMPT = SYSTEM_PROMPT_BASE + MARKET_GUIDES["cn"]
 
     @classmethod
-    def build_system_prompt(cls, market: Optional[str]) -> str:
-        """按市场拼装系统提示，避免把无关市场的规则喂给模型。"""
+    def build_system_prompt(cls, market: Optional[str], *, is_post_close: bool = False) -> str:
+        """按市场与时段拼装系统提示，避免把无关市场或错位时段的规则喂给模型。"""
         key = (market or "").strip().lower()
-        guide = cls.MARKET_GUIDES.get(key) or cls.MARKET_GUIDES["us"]
+        if key == "us" and is_post_close:
+            guide = cls.MARKET_GUIDES["us_post"]
+        else:
+            guide = cls.MARKET_GUIDES.get(key) or cls.MARKET_GUIDES["us"]
         return cls.SYSTEM_PROMPT_BASE + guide
 
     def __init__(self, api_key: Optional[str] = None):
@@ -1973,6 +1991,7 @@ class GeminiAnalyzer:
         max_tokens: int = 2048,
         temperature: float = 0.7,
         system_prompt: Optional[str] = None,
+        call_type: str = "market_review",
     ) -> Optional[str]:
         """Public entry point for free-form text generation.
 
@@ -1989,6 +2008,7 @@ class GeminiAnalyzer:
             max_tokens:  Maximum tokens in the response (default 2048).
             temperature: Sampling temperature (default 0.7).
             system_prompt: Optional system prompt override for non-dashboard tasks.
+            call_type:   Usage ledger call_type tag (default 'market_review').
 
         Returns:
             Response text, or None if the LLM call fails (error is logged).
@@ -2006,7 +2026,7 @@ class GeminiAnalyzer:
             )
             if isinstance(result, tuple):
                 text, model_used, usage = result
-                persist_llm_usage(usage, model_used, call_type="market_review")
+                persist_llm_usage(usage, model_used, call_type=call_type or "market_review")
                 return text
             return result
         except Exception as exc:
@@ -2113,8 +2133,22 @@ class GeminiAnalyzer:
             current_prompt = prompt
             retry_count = 0
             max_retries = config.report_integrity_retry if config.report_integrity_enabled else 0
-            # 按市场拼装系统提示：只喂当前市场的交易规则
-            market_guide = self.build_system_prompt(get_market_for_stock(code))
+            # 按市场与时段拼装系统提示：只喂当前市场及盘前/盘后对应规范
+            market_tag_for_prompt = get_market_for_stock(code)
+            is_post_close_prompt = bool(
+                market_tag_for_prompt == "us"
+                and isinstance(analysis_context, dict)
+                and self._is_post_close_context(analysis_context)
+            )
+            quant_anchor_info = (
+                self._compute_us_quant_anchor(analysis_context)
+                if (market_tag_for_prompt == "us" and isinstance(analysis_context, dict))
+                else None
+            )
+            market_guide = self.build_system_prompt(
+                market_tag_for_prompt,
+                is_post_close=is_post_close_prompt,
+            )
 
             while True:
                 start_time = time.time()
@@ -2148,6 +2182,12 @@ class GeminiAnalyzer:
                     name,
                     has_position=known_has_pos,
                 )
+                if quant_anchor_info and result and getattr(result, "parse_mode", "structured") == "structured":
+                    self._apply_us_quant_anchor_guardrail(
+                        result,
+                        quant_anchor_info,
+                        has_position=known_has_pos,
+                    )
                 result.raw_response = response_text
                 result.search_performed = bool(news_context)
                 result.market_snapshot = self._build_market_snapshot(context)
@@ -3156,6 +3196,25 @@ class GeminiAnalyzer:
                     else "盘中同刻量比（Intraday RVOL）"
                 )
                 s_rows.append(f"| {reg_price_label} | {float(ext['regular_price']):.2f} 美元 |")
+                if is_post_close and ext.get("regular_open") is not None and ext.get("regular_high") is not None and ext.get("regular_low") is not None:
+                    clv_val = ext.get("regular_clv")
+                    clv_desc = ""
+                    if isinstance(clv_val, (int, float)):
+                        if clv_val >= 0.70:
+                            clv_desc = f"（收盘位置强度 CLV={float(clv_val):.2f}，强势收于高位）"
+                        elif clv_val <= 0.25:
+                            clv_desc = f"（收盘位置强度 CLV={float(clv_val):.2f}，极弱收于全天低点附近）"
+                        else:
+                            clv_desc = f"（收盘位置强度 CLV={float(clv_val):.2f}）"
+                    s_rows.append(
+                        f"| 今日常规盘 OHLC（开 / 高 / 低） | {float(ext['regular_open']):.2f} / {float(ext['regular_high']):.2f} / {float(ext['regular_low']):.2f} 美元{clv_desc} |"
+                    )
+                if is_post_close and ext.get("is_gap_and_fade"):
+                    op_gap = ext.get("opening_gap_pct")
+                    oc_chg = ext.get("open_to_close_pct")
+                    s_rows.append(
+                        f"| ⚠️ 日内形态警示 | **跳空派发/假突破（Gap-and-Fade）**：开盘跳空 {float(op_gap or 0):+.2f}% 后盘中单边回落 {float(oc_chg or 0):+.2f}%，严禁次日平开追涨或沿用盘前跳空看多逻辑 |"
+                    )
                 if reg_vwap is not None:
                     s_rows.append(f"| 日内 VWAP（分时均价线） | {float(reg_vwap):.2f} 美元 {reg_vwap_pos} |")
                 if ext.get("orb_high") is not None and ext.get("orb_low") is not None:
@@ -3248,19 +3307,308 @@ class GeminiAnalyzer:
         if inst_lines:
             sections.append("## 华尔街机构信号与散户情绪反指（防追高/验财报真伪）\n" + "\n".join(inst_lines))
 
+        # 5. Deterministic 5-Factor Quantitative Prior Anchor Score (breaks LLM 59-point pile-up)
+        quant_info = self._compute_us_quant_anchor(context)
+        if quant_info:
+            q_score = quant_info["anchor_score"]
+            q_band_lo = max(0, q_score - 12)
+            q_band_hi = min(100, q_score + 12)
+            p = quant_info["parts"]
+            flags_txt = f"\n- 硬性风控修正：{'；'.join(quant_info['flags'])}" if quant_info.get("flags") else ""
+            sections.append(
+                "## 五维量化先验评分锚点（消除主观同分扎堆，决策打分基准）\n"
+                f"- **量化先验锚定分（`quant_anchor_score`）**：**{q_score} / 100**（合理事件微调区间：**{q_band_lo}–{q_band_hi} 分**）\n"
+                f"- 五维拆解：趋势均线结构 {p['trend']:.1f}/25 | 相对强弱(RS) {p['rs']:.1f}/20 | "
+                f"量价与资金真伪 {p['flow']:.1f}/25 | 期权墙与乖离赔率 {p['rr']:.1f}/15 | 宏观水位平滑分 {p['macro']:.1f}/15"
+                f"{flags_txt}\n"
+                "- 评分纪律：请以该先验分为中心，仅根据“近24h未定价实质新催化 vs 已消化旧闻/监管诉讼利空”进行 `[-12, +12]` 分调整；"
+                "若判断为观望，请保留先验分所反映的真实强弱梯度（如 45 / 51 / 55 / 58），**严禁把不同强弱的股票一律打成 59 分**。"
+            )
+
         return "\n\n".join(sections)
+
+    @staticmethod
+    def _compute_us_quant_anchor(context: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Compute deterministic 0-100 five-factor quantitative prior score for US equities."""
+        if not isinstance(context, dict):
+            return None
+        code = str(context.get("code") or "")
+        m_ctx = context.get("market_context") if isinstance(context.get("market_context"), dict) else {}
+        market = str(m_ctx.get("market") or context.get("market") or get_market_for_stock(code) or "").lower()
+        if market != "us":
+            return None
+
+        today = context.get("today") if isinstance(context.get("today"), dict) else {}
+        trend = context.get("trend_analysis") if isinstance(context.get("trend_analysis"), dict) else {}
+        ext = context.get("extended_session") if isinstance(context.get("extended_session"), dict) else {}
+        flow = context.get("money_flow") if isinstance(context.get("money_flow"), dict) else {}
+        rs = context.get("relative_strength") if isinstance(context.get("relative_strength"), dict) else {}
+        opt = context.get("options_positioning") if isinstance(context.get("options_positioning"), dict) else {}
+        regime = context.get("market_regime") if isinstance(context.get("market_regime"), dict) else {}
+        us_macro = context.get("us_macro_context") if isinstance(context.get("us_macro_context"), dict) else {}
+
+        def _f(v: Any) -> Optional[float]:
+            if v is None or isinstance(v, bool):
+                return None
+            try:
+                n = float(v)
+                return None if (math.isnan(n) or math.isinf(n)) else n
+            except (TypeError, ValueError):
+                return None
+
+        price = _f(ext.get("effective_price")) or _f((context.get("realtime") or {}).get("price")) or _f(today.get("close"))
+        if price is None or price <= 0:
+            return None
+
+        ma5 = _f(today.get("ma5")) or _f(trend.get("ma5"))
+        ma10 = _f(today.get("ma10")) or _f(trend.get("ma10"))
+        ma20 = _f(today.get("ma20")) or _f(trend.get("ma20"))
+        ma50 = _f(today.get("ma50")) or _f(trend.get("ma50"))
+        bias_ma5 = _f(trend.get("bias_ma5"))
+        if bias_ma5 is None and ma5 and ma5 > 0:
+            bias_ma5 = (price - ma5) / ma5 * 100.0
+
+        is_post_close = (
+            context.get("market_session") in ("post_market", "closed")
+            and not bool(context.get("is_intraday"))
+            and not bool(context.get("before_regular_open"))
+        )
+        flags: List[str] = []
+
+        # 1) Trend & MA Structure (0 - 25): separates true bullish alignment from inverted bounce (TSLA/GOOGL)
+        trend_pts = 12.5
+        if ma5 and ma10 and ma20:
+            if price >= ma5 > ma10 > ma20:
+                trend_pts = 22.0 + (3.0 if (ma50 is None or ma20 >= ma50) else 0.0)
+            elif price >= ma20 and ma10 >= ma20:
+                trend_pts = 18.0 + (2.0 if (ma50 is None or price >= ma50) else -1.5)
+            elif price >= ma20 and ma10 < ma20:
+                # Weak / inverted bounce (MA10 < MA20, e.g. TSLA 366 < 384 or GOOGL)
+                trend_pts = 11.5
+                flags.append("均线仍倒挂(MA10<MA20)，属反弹修复而非主升多头")
+            elif price < ma20 and ma10 >= ma20:
+                trend_pts = 9.0
+            else:
+                trend_pts = 5.0
+        elif ma20:
+            trend_pts = 18.0 if price >= ma20 else 7.5
+        trend_pts = max(0.0, min(25.0, trend_pts))
+
+        # 2) Relative Strength vs SPY (0 - 20)
+        ex20 = _f(rs.get("excess_20d"))
+        ex60 = _f(rs.get("excess_60d"))
+        if ex20 is not None or ex60 is not None:
+            blend_ex = (ex20 or 0.0) * 0.65 + (ex60 if ex60 is not None else (ex20 or 0.0)) * 0.35
+            rs_pts = max(2.0, min(20.0, 10.0 + blend_ex * 0.8))
+        else:
+            t_strength = _f(trend.get("trend_strength"))
+            rs_pts = max(4.0, min(18.0, (t_strength / 100.0) * 18.0)) if t_strength is not None else 10.0
+
+        # 3) Volume / Money Flow & Intraday Close Quality (0 - 25)
+        flow_pts = 12.5
+        cmf = _f(flow.get("cmf_20d"))
+        ud_vol = _f(flow.get("up_down_volume_ratio"))
+        if cmf is not None:
+            flow_pts += max(-4.0, min(4.0, cmf * 20.0))
+        if ud_vol is not None:
+            flow_pts += max(-3.0, min(3.0, (ud_vol - 1.0) * 4.0))
+
+        is_gap_fade = bool(is_post_close and ext.get("is_gap_and_fade"))
+        if is_gap_fade and ext.get("has_postmarket"):
+            pm_after_p = _f(ext.get("postmarket_price"))
+            reg_close_p = _f(ext.get("regular_price"))
+            if pm_after_p and reg_close_p and reg_close_p > 0 and (pm_after_p - reg_close_p) / reg_close_p * 100.0 >= 2.5:
+                is_gap_fade = False
+        thin_pm_gap = False
+        if is_post_close and ext.get("has_regular"):
+            clv = _f(ext.get("regular_clv"))
+            reg_rvol = _f(ext.get("intraday_rvol"))
+            above_vwap = ext.get("above_intraday_vwap")
+            if clv is not None:
+                flow_pts += (clv - 0.5) * 8.0  # [-4, +4]
+            if above_vwap is True:
+                flow_pts += 2.0
+            elif above_vwap is False:
+                flow_pts -= 2.5
+            if reg_rvol is not None and reg_rvol >= 1.25:
+                flow_pts += 2.0 if (clv is None or clv >= 0.5) else -2.0
+            if is_gap_fade:
+                flow_pts -= 6.0
+                flags.append("日内高开低走跌破VWAP(Gap-and-Fade)，买盘承接失败")
+        elif ext.get("has_premarket"):
+            pm_gap = _f(ext.get("premarket_gap_pct")) or 0.0
+            pm_rvol = _f(ext.get("premarket_rvol"))
+            pm_vwap = _f(ext.get("premarket_vwap"))
+            pm_p = _f(ext.get("premarket_price"))
+            if pm_gap >= 2.0 and pm_rvol is not None and pm_rvol < 1.0:
+                thin_pm_gap = True
+                flow_pts -= 5.0
+                flags.append(f"盘前缩量跳空({pm_gap:+.2f}%, RVOL={pm_rvol:.2f}x<1.0)，警惕诱多回落")
+            elif pm_gap >= 1.2 and pm_rvol is not None and pm_rvol >= 1.3 and ext.get("above_premarket_vwap") is True:
+                flow_pts += 4.5
+            elif pm_p and pm_vwap and pm_vwap > 0:
+                vwap_diff_pct = (pm_p - pm_vwap) / pm_vwap * 100.0
+                # Do NOT penalize thin pre-market noise within -0.35% of VWAP (fixes AVGO 389.94 vs 390.50 miss)
+                if vwap_diff_pct < -0.5:
+                    flow_pts -= 2.5
+                elif vwap_diff_pct >= 0.15:
+                    flow_pts += 1.5
+        flow_pts = max(0.0, min(25.0, flow_pts))
+
+        # 4) Options Wall Room & Bias Risk-Reward (0 - 15)
+        rr_pts = 9.5
+        call_wall = _f(opt.get("call_wall"))
+        capped_by_call_wall = False
+        if call_wall and call_wall > 0 and price > 0:
+            upside_to_wall_pct = (call_wall - price) / price * 100.0
+            if 0.0 <= upside_to_wall_pct <= 1.2:
+                rr_pts -= 4.5
+                capped_by_call_wall = True
+                flags.append(f"现价紧贴上方期权Call墙({call_wall:.2f})，短线盈亏比受限")
+            elif upside_to_wall_pct >= 4.0:
+                rr_pts += 2.5
+        if bias_ma5 is not None:
+            if bias_ma5 > 8.0:
+                rr_pts -= 5.0
+                flags.append(f"短期乖离率偏高(bias_ma5={bias_ma5:+.1f}%)，追高赔率差")
+            elif bias_ma5 > 5.0:
+                rr_pts -= 2.5
+            elif -2.5 <= bias_ma5 <= 3.5:
+                rr_pts += 2.5
+        rsi_12 = _f(trend.get("rsi_12"))
+        if is_post_close and rsi_12 is not None and rsi_12 >= 72.0 and (bias_ma5 or 0.0) >= 5.0:
+            rr_pts -= 2.5
+            flags.append(f"收盘RSI({rsi_12:.1f})进入超买警戒区，宜等回踩")
+        rr_pts = max(0.0, min(15.0, rr_pts))
+
+        # 5) Smooth Macro Waterline (0 - 15): replaces binary SPY < MA200 cliff
+        macro_pts = 9.0
+        spy_close = _f(regime.get("close"))
+        spy_ma200 = _f(regime.get("ma200"))
+        if spy_close and spy_ma200 and spy_ma200 > 0:
+            spy_dist_pct = (spy_close - spy_ma200) / spy_ma200 * 100.0
+            macro_pts = max(3.0, min(14.0, 9.5 + spy_dist_pct * 0.9))
+        vix_val = _f(((us_macro.get("macro") or {}).get("vix") or {}).get("value"))
+        if vix_val is not None:
+            if vix_val >= 28.0:
+                macro_pts -= 3.5
+            elif vix_val >= 22.0:
+                macro_pts -= 1.5
+            elif vix_val <= 18.0:
+                macro_pts += 1.5
+        if us_macro.get("broad_market_selloff"):
+            macro_pts -= 3.0
+        macro_pts = max(0.0, min(15.0, macro_pts))
+
+        anchor = int(round(max(15.0, min(92.0, trend_pts + rs_pts + flow_pts + rr_pts + macro_pts))))
+        return {
+            "anchor_score": anchor,
+            "is_post_close": is_post_close,
+            "is_gap_and_fade": is_gap_fade,
+            "thin_pm_gap": thin_pm_gap,
+            "inverted_ma_call_wall": bool(ma10 and ma20 and ma10 < ma20 and capped_by_call_wall),
+            "parts": {
+                "trend": round(trend_pts, 1),
+                "rs": round(rs_pts, 1),
+                "flow": round(flow_pts, 1),
+                "rr": round(rr_pts, 1),
+                "macro": round(macro_pts, 1),
+            },
+            "flags": flags,
+        }
+
+    @classmethod
+    def _apply_us_quant_anchor_guardrail(
+        cls,
+        result: AnalysisResult,
+        quant_info: Dict[str, Any],
+        *,
+        has_position: Optional[bool] = None,
+    ) -> None:
+        """Bound LLM sentiment_score drift around quant_anchor_score and block confirmed bull-trap chases."""
+        if not result or not isinstance(quant_info, dict):
+            return
+        anchor = int(quant_info.get("anchor_score") if quant_info.get("anchor_score") is not None else 50)
+        raw_cur = getattr(result, "sentiment_score", None)
+        cur_score = int(raw_cur) if isinstance(raw_cur, (int, float)) else 50
+        bounded = max(anchor - 12, min(anchor + 12, cur_score))
+
+        # Break artificial 59-point pile-up when LLM defaulted to 59 despite a lower quantitative prior
+        if cur_score == 59 and getattr(result, "decision_type", "") == "hold" and anchor <= 56:
+            bounded = anchor
+
+        def _sync_downgraded_hold_dashboard(bias: str, reason_note: str) -> None:
+            result.dashboard = _normalize_dashboard_signal_fields(
+                result.dashboard,
+                "hold",
+                has_conflict=True,
+                hold_bias=bias,
+                has_position=has_position,
+                operation_advice=result.operation_advice,
+            )
+            if reason_note and isinstance(result.dashboard, dict):
+                core = result.dashboard.get("core_conclusion")
+                if isinstance(core, dict):
+                    core["one_sentence"] = reason_note
+
+        force_hold_reason = ""
+        if quant_info.get("is_gap_and_fade") and getattr(result, "decision_type", "") == "buy":
+            bounded = min(bounded, 56)
+            force_hold_reason = "今日高开低走跌破日内VWAP（假突破派发），当前先观望等待回踩企稳或放量收复"
+        elif (
+            quant_info.get("inverted_ma_call_wall")
+            and getattr(result, "decision_type", "") == "buy"
+            and anchor < 60
+        ):
+            bounded = min(bounded, 57)
+            force_hold_reason = "中期均线仍倒挂且现价紧贴上方期权Call墙，追高赔率不足，先观望等待确认"
+
+        if force_hold_reason:
+            result.sentiment_score = max(40, bounded)
+            result.decision_type = "hold"
+            result.trend_prediction = "震荡"
+            result.operation_advice = "持有" if has_position is True else "观望"
+            _sync_downgraded_hold_dashboard("neutral", force_hold_reason)
+            return
+
+        if bounded != cur_score:
+            cur_sig = getattr(result, "decision_type", "hold")
+            if cur_sig == "hold":
+                result.sentiment_score = max(40, min(59, bounded))
+            elif cur_sig == "buy":
+                if bounded >= 60:
+                    result.sentiment_score = min(100, bounded)
+                else:
+                    result.sentiment_score = max(40, min(58, bounded))
+                    result.decision_type = "hold"
+                    result.trend_prediction = "震荡偏多"
+                    result.operation_advice = "持有" if has_position is True else "观望"
+                    _sync_downgraded_hold_dashboard(
+                        "bullish",
+                        f"量化先验锚定分（{anchor}分）尚未达右侧追买阈值，当前先观望等待回踩更优买点",
+                    )
+            elif cur_sig == "sell" and bounded <= 39:
+                result.sentiment_score = max(0, bounded)
 
     def _build_market_focus_questions(self, context: Dict[str, Any]) -> str:
         """Return market-aware checklist questions for the LLM."""
         market = self._resolve_market_context(context).get("market", "cn")
         if market == "us":
+            if self._is_post_close_context(context):
+                return f"""### 重点关注（收盘复盘与次日计划，必须明确回答）：
+1. **今日收盘K线与分时承接审计**：今日收盘位置强度（`CLV`）与收盘价相对日内 VWAP 位置说明全天是“真突破资金锁仓”还是“高开低走派发诱多（Gap-and-Fade）”？盘后（16:00 ET 后）是否有财报或突发消息改变定性？
+2. **催化时效复核**：当前检索到的利好究竟是盘后刚出的未消化新催化，还是上午/前几日已被今日高开兑现甚至派发的旧闻（Priced-in）？
+3. **宏观、板块与期权墙赔率**：结合美国本土宏观（10Y美债/VIX/SPY水位）、20日涨跌量比/CMF 资金流及上方 Call Wall / 下方 Put Wall 距离，次日追涨盈亏比是否足够（≥1.8）？`China exposure` 是否仅需低权重处理？
+4. **估值与财报窗口**：估值与增速是否匹配？下次财报日是否在 {TIME_STOP_TRADING_DAYS} 个交易日内（交易计划的持仓期）？若是，是否应该等财报后再买 / 降低仓位？
+5. **五维量化先验分对齐**：你的最终 `sentiment_score` 相对上方 `quant_anchor_score` 做了多少分微调？理由是什么？（严禁无故偏离超过 ±12 分或将不同强弱的观望股一律填成 59 分）。
+6. **下一交易日 If-Then 执行剧本**：结合用户真实持仓状态，给出**下一交易日**右侧突破确认价、低于今日收盘价的回踩低吸区间（严禁把低吸位设在今日收盘价上方！）与硬止损位，并精确填入 `battle_plan.intraday_watch`（收盘后严禁填 `gap_and_go`）。"""
             return f"""### 重点关注（必须明确回答）：
 1. SEC/财报/公司指引是否出现超预期或下修？当前检索到的消息究竟是“近24h未消化的隔夜新催化”，还是“已被前几日涨跌幅定价的旧闻（Priced-in）”？
 2. `China exposure` 是高/中/低？美国本土宏观（10Y美债/VIX/美联储/关税/出口管制）与所属板块共振方向如何？中国政策是否应该成为核心因子，还是只能低权重引用？
 3. 买盘还是卖盘占优？结合盘前/盘中同刻量比（RVOL）、现价相对盘前/日内 VWAP 位置、20日涨跌量比/CMF 资金流，以及 insider selling、诉讼、监管调查、short interest 或 put/call 异动（Call/Put 行权价墙）做出量化判断。
 4. 估值与业绩增速是否匹配？消息面会不会改变估值锚？
 5. 技术面与今日剧本选择：应该采用强催化跳空跟进（earnings gap hold / 突破盘前高点或站稳盘前 VWAP）、breakout retest，还是回踩关键支撑/Put墙再进？不要机械套用 A股 MA5/MA10 模式，也不要在强催化放量突破时无脑死等 MA10 回踩导致踏空。
-6. **财报窗口**：下次财报日是否在 {TIME_STOP_TRADING_DAYS} 个交易日内（交易计划的持仓期）？若是，是否应该等财报后再买 / 降低仓位？
+6. **财报窗口与五维先验分对齐**：下次财报日是否在 {TIME_STOP_TRADING_DAYS} 个交易日内（交易计划的持仓期）？若是，是否应该等财报后再买 / 降低仓位？你的 `sentiment_score` 相对 `quant_anchor_score` 做了多少事件微调（保持梯度，严禁扎堆 59 分）？
 7. **开盘 If-Then 预案与现在到底该买、该等、还是该卖？** 结合用户当前真实持仓状态，写出强势突破、回踩承接、破位失效三种走法的精确触发价格/信号，并填好 `battle_plan.intraday_watch` 供盘中自动盯盘；如果结论是持有或观望，必须写清“什么条件下卖出、什么条件下加仓”。"""
         if market == "hk":
             return """### 重点关注（必须明确回答）：

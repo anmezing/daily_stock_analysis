@@ -87,19 +87,47 @@ def run_market_review(
             review_report = market_analyzer.run_daily_review()
         
         if review_report:
-            is_us_premarket = False
+            us_session = None
+            is_us_pre_open = False
+            date_str = datetime.now().strftime('%Y%m%d')
+            session_suffix = ""
             if region == "us":
                 try:
-                    from src.core.trading_calendar import get_market_session
+                    from src.core.trading_calendar import (
+                        get_market_now,
+                        get_market_session,
+                        get_market_today,
+                        is_market_open,
+                    )
 
-                    is_us_premarket = get_market_session("us") == "pre_market"
+                    us_session = get_market_session("us")
+                    us_today = get_market_today("us")
+                    date_str = us_today.strftime('%Y%m%d')
+                    if us_session == "pre_market":
+                        is_us_pre_open = True
+                    elif us_session == "closed" and is_market_open("us", us_today):
+                        now_us = get_market_now("us")
+                        if now_us.date() == us_today and (now_us.hour + now_us.minute / 60.0) < 9.5:
+                            is_us_pre_open = True
+                    if is_us_pre_open:
+                        session_suffix = "_pre"
+                    elif us_session == "trading":
+                        session_suffix = "_intraday"
+                    else:
+                        session_suffix = "_post"
                 except Exception:
-                    is_us_premarket = False
-            header_title = "🎯 美股盘前大盘风向晨报" if is_us_premarket else "🎯 大盘复盘"
+                    us_session = None
+            if is_us_pre_open:
+                header_title = "🎯 美股盘前大盘风向晨报"
+            elif us_session == "trading":
+                header_title = "🎯 美股盘中大盘动态"
+            elif region == "us":
+                header_title = "🎯 美股盘后大盘复盘"
+            else:
+                header_title = "🎯 大盘复盘"
 
-            # 保存报告到文件
-            date_str = datetime.now().strftime('%Y%m%d')
-            report_filename = f"market_review_{date_str}.md"
+            # 保存报告到文件（美股盘前/盘后自动拆分为 _pre / _post，防止同日相互覆盖）
+            report_filename = f"market_review_{date_str}{session_suffix}.md"
             filepath = notifier.save_report_to_file(
                 f"# {header_title}\n\n{review_report}", 
                 report_filename

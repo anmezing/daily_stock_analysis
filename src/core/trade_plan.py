@@ -261,6 +261,11 @@ def build_trade_plan(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         bullish = False
 
     sess_tag = str(context.get("market_session") or "").strip().lower()
+    is_post_close_window = (
+        sess_tag in ("post_market", "closed")
+        and not bool(context.get("is_intraday"))
+        and not bool(context.get("before_regular_open"))
+    )
     is_premarket_window = (
         sess_tag == "pre_market"
         or (
@@ -269,6 +274,21 @@ def build_trade_plan(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             and not extended.get("has_postmarket")
         )
     )
+    is_gap_and_fade = bool(market == "us" and is_post_close_window and extended.get("is_gap_and_fade"))
+    reg_vwap_ref = _to_float(extended.get("intraday_vwap"))
+    reg_high_ref = _to_float(extended.get("regular_high"))
+    reg_close_ref = _to_float(extended.get("regular_price"))
+    post_price_ref = _to_float(extended.get("postmarket_price"))
+    # Exempt after-hours >= 2.5% earnings/catalyst breakouts from regular-session Gap-and-Fade penalty
+    if (
+        is_gap_and_fade
+        and extended.get("has_postmarket")
+        and post_price_ref
+        and reg_close_ref
+        and reg_close_ref > 0
+        and (post_price_ref - reg_close_ref) / reg_close_ref * 100.0 >= 2.5
+    ):
+        is_gap_and_fade = False
 
     # Pre-market momentum / Gap & Go detection: strong overnight gap holding above
     # pre-market VWAP with active pre-market RVOL should NOT force waiting for MA10.
@@ -282,7 +302,7 @@ def build_trade_plan(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         and pm_gap_pct is not None
         and pm_gap_pct >= 1.5
         and above_pm_vwap is not False
-        and (pm_rvol is None or pm_rvol >= 1.25)
+        and (pm_rvol is not None and pm_rvol >= 1.25)
         and (ma20 is None or close >= ma20 * 0.985)
     )
 
@@ -311,18 +331,41 @@ def build_trade_plan(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             f"开盘冲高高于 {breakout_level + 0.8 * atr:.2f} 且量能跟不上时不追；"
             f"若高开低走放量跌破盘前低点 {(pm_low or entry_low):.2f} 且收不回日内 VWAP → 判定假突破，全天观望"
         )
+    elif is_gap_and_fade:
+        playbook_mode = "wait_watch"
+        fade_support = support if (support and support < close * 0.992) else (close - 0.8 * atr)
+        entry_high = max(0.01, min(close * 0.99, max(fade_support + 0.15 * atr, close - 0.35 * atr)))
+        entry_low = max(0.01, min(entry_high - MIN_ENTRY_ZONE_ATR * atr, fade_support))
+        reclaim_anchor = max(
+            [v for v in (reg_vwap_ref, reg_high_ref, close + 0.6 * atr) if v is not None and v > close]
+            or [close + 0.8 * atr]
+        )
+        breakout_level = reclaim_anchor
+        breakout_stop = max(0.01, breakout_level - 0.9 * atr)
+        breakout_target = breakout_level + 2.0 * atr
+        resistance_cap = reg_vwap_ref if (reg_vwap_ref and reg_vwap_ref > close) else breakout_level
+        buy_trigger = (
+            f"【今日高开低走假突破，次日先观望】禁止平开追买；仅当：① 缩量回踩支撑带 {entry_low:.2f}–{entry_high:.2f} 止跌，"
+            f"或 ② 放量（同刻量比≥1.3）重新收复今日分时高点/均价压制 {breakout_level:.2f} 后右侧试仓"
+        )
+        wait_condition = (
+            f"今日呈现跳空派发阴线且收于日内 VWAP 下方，次日反弹受制于 {resistance_cap:.2f} 时一律观望不接刀"
+        )
     elif bullish and ma20 is not None:
         playbook_mode = "pullback_or_breakout"
         anchor = ma10 if (ma10 and ma10 < close) else ma20
+        cap_high = (close * 0.992) if is_post_close_window else close
         entry_low = max(anchor, close - 1.0 * atr)
-        entry_high = min(close, anchor + 0.5 * atr)
+        entry_high = min(cap_high, anchor + 0.5 * atr)
         if entry_high <= entry_low:
             entry_low = close - 0.8 * atr
-            entry_high = close - 0.1 * atr
+            entry_high = min(cap_high, close - 0.15 * atr)
         elif entry_high - entry_low < MIN_ENTRY_ZONE_ATR * atr:
             # close - ATR landed right next to anchor + 0.5 ATR: the zone
             # collapses to a few cents.  Widen it downward toward support.
             entry_low = entry_high - MIN_ENTRY_ZONE_ATR * atr
+        entry_low = max(0.01, entry_low)
+        entry_high = max(entry_low, entry_high)
         breakout_level = resistance if resistance else close + atr
         if is_premarket_window and pm_high and pm_high > close * 1.003 and pm_high < breakout_level:
             breakout_level = pm_high
@@ -474,6 +517,9 @@ def build_trade_plan(context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "take_profit_1": _round_price(tp1_watch),
         "take_profit_2": _round_price(max(target_2, tp1_watch * 1.02)),
         "min_rvol": 1.3,
+        "reference_close": _round_price(close),
+        "is_post_close": is_post_close_window,
+        "is_gap_and_fade": is_gap_and_fade,
     }
 
     return TradePlan(
@@ -588,12 +634,64 @@ def apply_trade_plan_fallback(
             # 2) breakout_stop < breakout_buy < breakout_target.
             # 3) take_profit_1 > pullback_buy_high (and > breakout_buy on breakout-only plans).
             plan_atr = _to_float(plan.get("atr"))
+            ref_close = _to_float(ref_watch.get("reference_close"))
+            is_post_close_plan = bool(ref_watch.get("is_post_close"))
+            is_gap_fade_plan = bool(ref_watch.get("is_gap_and_fade"))
+
+            # Post-close anti-hallucination guard:
+            # 1) Never allow LLM to emit gap_and_go after the session has already closed (especially on a red fade day).
+            # 2) Never allow a "pullback_buy" zone to sit AT or ABOVE today's settled close (which would immediately
+            #    misfire on a flat/down open tomorrow, as seen on GOOGL pullback=[290, 293.03] vs close=289.99).
+            if is_post_close_plan:
+                if str(merged_watch.get("playbook_mode") or "").strip().lower() == "gap_and_go":
+                    merged_watch["playbook_mode"] = "wait_watch" if is_gap_fade_plan else "pullback_or_breakout"
+                elif is_gap_fade_plan and str(merged_watch.get("playbook_mode") or "").strip().lower() in (
+                    "pullback_buy",
+                    "pullback_or_breakout",
+                ):
+                    merged_watch["playbook_mode"] = "wait_watch"
+
             pb_low = _to_float(merged_watch.get("pullback_buy_low"))
             pb_high = _to_float(merged_watch.get("pullback_buy_high"))
             if pb_low and pb_high and pb_low > pb_high:
                 pb_low, pb_high = pb_high, pb_low
                 merged_watch["pullback_buy_low"] = _round_price(pb_low)
                 merged_watch["pullback_buy_high"] = _round_price(pb_high)
+            if is_post_close_plan and ref_close and ref_close > 0:
+                eff_atr = plan_atr if (plan_atr and plan_atr > 0) else (ref_close * 0.025)
+                if pb_high and pb_high >= ref_close * 0.998:
+                    ref_pb_low = _to_float(ref_watch.get("pullback_buy_low"))
+                    ref_pb_high = _to_float(ref_watch.get("pullback_buy_high"))
+                    if ref_pb_high and ref_pb_high < ref_close * 0.998 and ref_pb_low and ref_pb_low <= ref_pb_high:
+                        pb_low, pb_high = max(0.01, ref_pb_low), max(0.01, ref_pb_high)
+                    else:
+                        pb_high = max(0.01, round(ref_close * 0.992, 2))
+                        pb_low = max(0.01, round(min(pb_low or pb_high, pb_high - MIN_ENTRY_ZONE_ATR * eff_atr), 2))
+                    merged_watch["pullback_buy_low"] = _round_price(pb_low)
+                    merged_watch["pullback_buy_high"] = _round_price(pb_high)
+                    trade_plan["entry_low"] = _round_price(pb_low)
+                    trade_plan["entry_high"] = _round_price(pb_high)
+                if pb_low and pb_high:
+                    bo_chk = _to_float(merged_watch.get("breakout_buy"))
+                    ideal_bounds_chk = _extract_price_bounds(sniper.get("ideal_buy"))
+                    if ideal_bounds_chk and ideal_bounds_chk[1] >= ref_close * 0.998:
+                        if not (bo_chk and ideal_bounds_chk[0] >= bo_chk * 0.985):
+                            i_unit = _detect_currency_suffix(sniper.get("ideal_buy"))
+                            sniper["ideal_buy"] = f"{pb_low:.2f}–{pb_high:.2f}{i_unit}"
+                    sec_bounds_chk = _extract_price_bounds(sniper.get("secondary_buy"))
+                    deeper_sec = max(0.01, round(max(pb_low - 0.8 * eff_atr, pb_low * 0.95), 2))
+                    if deeper_sec >= pb_low and pb_low > 0.02:
+                        deeper_sec = round(pb_low - 0.01, 2)
+                    if sec_bounds_chk and sec_bounds_chk[1] >= ref_close * 0.998:
+                        s_unit = _detect_currency_suffix(sniper.get("secondary_buy"))
+                        sniper["secondary_buy"] = f"{deeper_sec:.2f}{s_unit}"
+                    elif (
+                        not _empty_text(sniper.get("ideal_buy"))
+                        and str(sniper.get("ideal_buy") or "").strip() == str(sniper.get("secondary_buy") or "").strip()
+                    ):
+                        s_unit = _detect_currency_suffix(sniper.get("secondary_buy")) or _detect_currency_suffix(sniper.get("ideal_buy"))
+                        sniper["secondary_buy"] = f"{deeper_sec:.2f}{s_unit}"
+
             cur_stop = _to_float(merged_watch.get("hard_stop"))
             if pb_low and pb_low > 0 and (cur_stop is None or cur_stop >= pb_low):
                 cur_stop = _derive_long_stop_below(pb_low, plan_atr)

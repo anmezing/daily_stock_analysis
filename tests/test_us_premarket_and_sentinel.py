@@ -2671,6 +2671,1050 @@ class TestPositionTrackerSentinelAndTelegramClosedLoop(unittest.TestCase):
         self.assertEqual(fb_model, "deepseek/deepseek-chat")
         self.assertNotIn("truncated", leak_meta)
 
+    def test_20261221_full_chain_review_regressions(self) -> None:
+        """End-to-end regression suite for all 2026-12-21 pre/intraday/post-market review fixes."""
+        from src.core.market_profile import US_PROFILE
+        from src.core.market_review import run_market_review
+        from src.core.market_strategy import get_market_strategy_blueprint
+        from src.core.pipeline import StockAnalysisPipeline
+        from src.core.trade_plan import apply_trade_plan_fallback, build_trade_plan
+        from src.enums import ReportType
+        from src.market_analyzer import MarketAnalyzer, MarketIndex, MarketOverview
+        from src.search_service import SearchResponse, SearchResult
+        from src.services.intraday_sentinel_service import (
+            _headline_mentions_target_stock,
+            _matches_breaking_keyword,
+        )
+        from src.stock_analyzer import MACDStatus, StockTrendAnalyzer, TrendAnalysisResult
+
+        # 1) US Post-Market MarketAnalyzer prompt has NO pre-market "09:30 ET" / "上一交易日收盘基准" instructions
+        ma = MarketAnalyzer.__new__(MarketAnalyzer)
+        ma.config = Config(report_language="zh", llm_temperature=0.3)
+        ma.profile = US_PROFILE
+        ma.strategy = get_market_strategy_blueprint("us")
+        ma.region = "us"
+        post_overview = MarketOverview(
+            date="2026-12-21",
+            session="post_market",
+            indices=[MarketIndex(code="SPX", name="标普500", current=7349.16, change=48.1, change_pct=0.66)],
+        )
+        with patch("src.market_analyzer.get_config", return_value=ma.config):
+            post_review_prompt = ma._build_review_prompt(post_overview, [])
+        self.assertIn("美股盘后大盘复盘", post_review_prompt)
+        self.assertIn("今日正规盘最终收盘表现", post_review_prompt)
+        self.assertNotIn("盘前时段代表上一交易日收盘基准", post_review_prompt)
+        self.assertNotIn("给出今日 09:30 ET 开盘后的关键观察窗口", post_review_prompt)
+        idx_tbl = ma._build_indices_block(post_overview)
+        self.assertIn("↑ +0.66%", idx_tbl)
+        self.assertNotIn("+ +0.66%", idx_tbl)
+
+        # 2) Session-split archive filenames (_pre / _post) for market_review and stock report
+        mock_notif = MagicMock()
+        mock_notif.is_available.return_value = False
+        mock_notif.save_report_to_file.side_effect = lambda content, filename=None: f"reports/{filename}"
+        with patch("src.core.market_review.get_config", return_value=Config(market_review_region="us")), \
+             patch("src.core.market_review.MarketAnalyzer.run_daily_review", return_value="正文"), \
+             patch("src.core.trading_calendar.get_market_session", return_value="post_market"), \
+             patch("src.core.trading_calendar.get_market_today", return_value=date(2026, 12, 21)):
+            run_market_review(mock_notif, send_notification=False, override_region="us")
+        self.assertEqual(mock_notif.save_report_to_file.call_args[0][1], "market_review_20261221_post.md")
+
+        pipe = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
+        pipe.notifier = MagicMock()
+        pipe.notifier.save_report_to_file.return_value = "reports/report_20261221_pre.md"
+        pipe._generate_aggregate_report = MagicMock(return_value="# report")
+        us_res = AnalysisResult(code="AMZN", name="Amazon", sentiment_score=75, trend_prediction="看多", operation_advice="买入")
+        with patch("src.core.pipeline.get_market_session", return_value="pre_market"), \
+             patch("src.core.pipeline.get_market_today", return_value=date(2026, 12, 21)):
+            pipe._save_local_report([us_res], ReportType.SIMPLE)
+        self.assertEqual(pipe.notifier.save_report_to_file.call_args[0][1], "report_20261221_pre.md")
+
+        # 3) Opening 10m elapsed check + completed_regular_bars: 09:36 ET partial 2nd bar MUST NOT fire pullback_buy
+        ts_0930 = datetime(2026, 12, 21, 9, 30, tzinfo=_NY_TZ)
+        ts_0935 = datetime(2026, 12, 21, 9, 35, tzinfo=_NY_TZ)
+        partial_df = pd.DataFrame(
+            [
+                {"Open": 700.0, "High": 702.0, "Low": 698.0, "Close": 699.0, "Volume": 100000},
+                {"Open": 699.0, "High": 700.5, "Low": 698.5, "Close": 700.2, "Volume": 30000},
+            ],
+            index=pd.DatetimeIndex([ts_0930, ts_0935]),
+        )
+        snap_0936 = analyze_us_intraday_bars(
+            partial_df,
+            prev_regular_close=697.0,
+            now_et=datetime(2026, 12, 21, 9, 36, tzinfo=_NY_TZ),
+        )
+        self.assertEqual(snap_0936["minutes_since_open"], 6)
+        self.assertEqual(snap_0936["completed_regular_bars"], 1)
+
+        # 4) Breaking-news noise filter rejects 2026-12-21 false positives & enforces target stock mention
+        self.assertFalse(_matches_breaking_keyword("Dell entering a new PC upgrade cycle in 2027"))
+        self.assertFalse(_matches_breaking_keyword("Why S&P 500 equal weight beat the S&P 500 this month"))
+        self.assertFalse(_headline_mentions_target_stock("Defense startup Anduril wins Pentagon contract", "SPCX", "SPACEX"))
+        self.assertTrue(_headline_mentions_target_stock("Google Cloud lands $2B AI contract", "GOOGL", "Alphabet Inc"))
+        self.assertTrue(_matches_breaking_keyword("Google Cloud lands $2B AI contract"))
+        self.assertTrue(_matches_breaking_keyword("Morgan Stanley upgrades NVDA to Overweight"))
+        self.assertFalse(_headline_mentions_target_stock("Stocks move higher on AI chip demand", "ON", "ON SEMICONDUCTOR"))
+        self.assertTrue(_headline_mentions_target_stock("ON surges after automotive SiC win", "ON", "ON SEMICONDUCTOR"))
+
+        # 5) IntradaySentinel: rvol=None blocks breakout_buy; GOOGL failed breakout invalidates pullback_buy;
+        #    hold stock requires above_vwap=True AND rvol >= 1.2 for pullback_buy
+        googl_morning = AnalysisResult(
+            code="GOOGL",
+            name="Alphabet",
+            sentiment_score=68,
+            trend_prediction="看多",
+            operation_advice="买入",
+            decision_type="buy",
+            dashboard={
+                "battle_plan": {
+                    "intraday_watch": {
+                        "playbook_mode": "pullback_or_breakout",
+                        "breakout_buy": 294.0,
+                        "pullback_buy_low": 291.5,
+                        "pullback_buy_high": 292.5,
+                        "hard_stop": 288.0,
+                        "take_profit_1": 302.0,
+                        "min_rvol": 1.3,
+                    }
+                }
+            },
+        )
+        self.sentinel.register_analysis_watch("GOOGL", "Alphabet", googl_morning, trading_day="2026-12-21")
+        meta_hold = AnalysisResult(
+            code="META",
+            name="Meta",
+            sentiment_score=56,
+            trend_prediction="震荡偏多",
+            operation_advice="观望",
+            decision_type="hold",
+            dashboard={
+                "battle_plan": {
+                    "intraday_watch": {
+                        "playbook_mode": "pullback_buy",
+                        "pullback_buy_low": 698.0,
+                        "pullback_buy_high": 701.0,
+                        "hard_stop": 690.0,
+                        "take_profit_1": 718.0,
+                    }
+                }
+            },
+        )
+        self.sentinel.register_analysis_watch("META", "Meta", meta_hold, trading_day="2026-12-21")
+
+        fake_cfg = MagicMock()
+        fake_cfg.stock_list = ["GOOGL", "META"]
+        fake_cfg.intraday_anomaly_pct = 3.0
+        fake_cfg.has_search_capability_enabled.return_value = True
+        fake_cfg.max_sector_positions = 2
+        fake_cfg.max_risk_per_trade_usd = 0.0
+        fake_cfg.account_capital_usd = 0.0
+        self.mock_fetcher.get_us_macro_and_index_context.return_value = {"indices": {"QQQ": {"change_pct": 0.1}}}
+
+        # 5a) GOOGL with rvol=None MUST NOT fire breakout_buy
+        #     META (hold) below VWAP or rvol=0.9 MUST NOT fire pullback_buy, and flat quiet tape skips news LLM
+        def _snap_round1(sym, **kw):
+            if sym == "GOOGL":
+                return {
+                    "status": "ok",
+                    "session_date": "2026-12-21",
+                    "has_regular": True,
+                    "regular_price": 294.2,
+                    "regular_high": 294.5,
+                    "orb_low": 293.1,
+                    "regular_change_pct": 1.8,
+                    "intraday_vwap": 293.5,
+                    "above_intraday_vwap": True,
+                    "intraday_rvol": None,
+                    "minutes_since_open": 45,
+                    "completed_regular_bars": 8,
+                    "last_bar_is_green": True,
+                    "last_bar_lower_wick_ratio": 0.2,
+                    "return_15m_pct": 0.3,
+                }
+            return {
+                "status": "ok",
+                "session_date": "2026-12-21",
+                "has_regular": True,
+                "regular_price": 699.5,
+                "regular_high": 703.0,
+                "orb_low": 698.0,
+                "regular_change_pct": -0.2,
+                "intraday_vwap": 700.8,
+                "above_intraday_vwap": False,
+                "intraday_rvol": 0.9,
+                "minutes_since_open": 45,
+                "completed_regular_bars": 8,
+                "last_bar_is_green": True,
+                "last_bar_lower_wick_ratio": 0.4,
+                "return_15m_pct": -0.2,
+            }
+
+        self.mock_fetcher.get_us_extended_session.side_effect = _snap_round1
+        self.sentinel._last_news_sweep_ts = 0.0
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
+             patch.object(self.sentinel, "_check_breaking_headline") as mock_hl, \
+             patch.object(self.sentinel, "_dispatch_alert"):
+            ev1 = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 21, 10, 15, tzinfo=_NY_TZ))
+        self.assertEqual(ev1, [])
+        # Quiet flat tape (|ret_15m| < 1.2% and rvol < 1.3) did NOT even invoke breaking news sweep!
+        mock_hl.assert_not_called()
+
+        # 5b) GOOGL spikes to 296.69 (>= breakout_buy 294.0) then rolls over below orb_low (293.10) and VWAP (292.44)
+        #     into pullback zone 291.99 -> anti-whipsaw circuit breaker blocks pullback_buy!
+        #     Meanwhile META reclaims VWAP with RVOL=1.35 inside pullback zone -> hold pullback_buy confirmed!
+        def _snap_round2(sym, **kw):
+            if sym == "GOOGL":
+                return {
+                    "status": "ok",
+                    "session_date": "2026-12-21",
+                    "has_regular": True,
+                    "regular_price": 291.99,
+                    "regular_high": 296.69,
+                    "orb_low": 293.10,
+                    "regular_change_pct": 0.9,
+                    "intraday_vwap": 292.44,
+                    "above_intraday_vwap": False,
+                    "intraday_rvol": 1.4,
+                    "minutes_since_open": 115,
+                    "completed_regular_bars": 22,
+                    "last_bar_is_green": True,
+                    "last_bar_lower_wick_ratio": 0.45,
+                    "return_15m_pct": -0.8,
+                }
+            return {
+                "status": "ok",
+                "session_date": "2026-12-21",
+                "has_regular": True,
+                "regular_price": 700.2,
+                "regular_high": 703.0,
+                "orb_low": 698.0,
+                "regular_change_pct": 0.5,
+                "intraday_vwap": 699.6,
+                "above_intraday_vwap": True,
+                "intraday_rvol": 1.35,
+                "minutes_since_open": 115,
+                "completed_regular_bars": 22,
+                "last_bar_is_green": True,
+                "last_bar_lower_wick_ratio": 0.4,
+                "return_15m_pct": 0.5,
+            }
+
+        self.mock_fetcher.get_us_extended_session.side_effect = _snap_round2
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
+             patch.object(self.sentinel, "_check_breaking_headline", return_value=None), \
+             patch.object(self.sentinel, "_dispatch_alert"):
+            ev2 = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 21, 11, 25, tzinfo=_NY_TZ))
+        self.assertEqual([(e["symbol"], e["kind"]) for e in ev2], [("META", "pullback_buy")])
+        self.assertTrue(self.sentinel.get_watch_for_symbol("GOOGL", trading_day="2026-12-21").get("pullback_invalidated"))
+
+        # 6) Post-close Gap-and-Fade & Sniper Geometry Guard + Quantitative Prior Anchor
+        fade_ctx = {
+            "code": "GOOGL",
+            "market": "us",
+            "market_session": "post_market",
+            "is_intraday": False,
+            "before_regular_open": False,
+            "today": {"close": 289.99, "ma5": 286.0, "ma10": 281.0, "ma20": 283.5, "ma50": 275.0},
+            "trend_analysis": {"ma5": 286.0, "ma10": 281.0, "ma20": 283.5, "bias_ma5": 1.4, "rsi_12": 56.0},
+            "history": [
+                {"open": 282.0, "high": 286.0, "low": 279.0, "close": 282.5}
+                for _ in range(20)
+            ],
+            "extended_session": {
+                "status": "ok",
+                "has_regular": True,
+                "effective_price": 289.99,
+                "regular_open": 294.52,
+                "regular_high": 296.69,
+                "regular_low": 288.48,
+                "regular_price": 289.99,
+                "regular_clv": 0.184,
+                "opening_gap_pct": 3.77,
+                "open_to_close_pct": -1.54,
+                "is_gap_and_fade": True,
+                "intraday_vwap": 292.44,
+                "above_intraday_vwap": False,
+                "intraday_rvol": 1.15,
+            },
+            "money_flow": {"status": "ok", "cmf_20d": -0.05, "up_down_volume_ratio": 0.92},
+            "relative_strength": {"excess_20d": 1.2, "excess_60d": 2.0},
+            "market_regime": {"close": 731.93, "ma200": 731.55, "above_ma200": True},
+        }
+        plan_ref = build_trade_plan(fade_ctx)
+        self.assertEqual(plan_ref["playbook_mode"], "wait_watch")
+        self.assertLess(plan_ref["entry_high"], 289.99)
+
+        llm_bad_googl = AnalysisResult(
+            code="GOOGL",
+            name="Alphabet",
+            sentiment_score=75,
+            trend_prediction="看多",
+            operation_advice="买入",
+            decision_type="buy",
+            dashboard={
+                "core_conclusion": {"one_sentence": "突破跟进"},
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "290.00-293.03 美元",
+                        "secondary_buy": "290.50 美元",
+                        "stop_loss": "284.00 美元",
+                        "take_profit": "305.00 美元",
+                    },
+                    "intraday_watch": {
+                        "playbook_mode": "gap_and_go",
+                        "pullback_buy_low": 290.00,
+                        "pullback_buy_high": 293.03,
+                        "breakout_buy": 297.00,
+                        "hard_stop": 284.00,
+                        "take_profit_1": 305.00,
+                    },
+                },
+            },
+        )
+        quant_info = GeminiAnalyzer._compute_us_quant_anchor(fade_ctx)
+        self.assertIsNotNone(quant_info)
+        self.assertTrue(quant_info["is_gap_and_fade"])
+        GeminiAnalyzer._apply_us_quant_anchor_guardrail(llm_bad_googl, quant_info, has_position=False)
+        apply_trade_plan_fallback(llm_bad_googl, plan_ref)
+        self.assertEqual(llm_bad_googl.decision_type, "hold")
+        self.assertEqual(llm_bad_googl.operation_advice, "观望")
+        self.assertLessEqual(llm_bad_googl.sentiment_score, 56)
+        self.assertIn("高开低走", llm_bad_googl.dashboard["core_conclusion"]["one_sentence"])
+        fixed_watch = llm_bad_googl.dashboard["battle_plan"]["intraday_watch"]
+        self.assertEqual(fixed_watch["playbook_mode"], "wait_watch")
+        self.assertLess(fixed_watch["pullback_buy_high"], 289.99)
+        fixed_sp = llm_bad_googl.dashboard["battle_plan"]["sniper_points"]
+        self.assertNotEqual(fixed_sp["ideal_buy"], fixed_sp["secondary_buy"])
+
+        # 7) MACD bearish string explicitly names MACD instead of colliding with MA alignment
+        ta = StockTrendAnalyzer()
+        macd_df = pd.DataFrame(
+            [{"MACD_DIF": -1.2, "MACD_DEA": -0.8, "MACD_BAR": -0.8}] * 30
+        )
+        tr_res = TrendAnalysisResult(code="AMD")
+        ta._analyze_macd(macd_df, tr_res)
+        self.assertEqual(tr_res.macd_status, MACDStatus.BEARISH)
+        self.assertIn("MACD", tr_res.macd_signal)
+        self.assertNotIn("空头排列", tr_res.macd_signal)
+
+        # 8) 5m MACD(12,26,9) + 5m Candlestick Micro-Structure + Dip-and-Reclaim (eliminating RVOL>=1.2 + VWAP dead-zone)
+        prior_rows = []
+        prior_idx = []
+        for day_num in (16, 17, 18):
+            for bar_i in range(16):  # 3 * 16 = 48 prior regular 5m bars
+                h = 9 + (30 + bar_i * 5) // 60
+                m = (30 + bar_i * 5) % 60
+                prior_idx.append(datetime(2026, 12, day_num, h, m, tzinfo=_NY_TZ))
+                px = 394.0 + (bar_i % 3) * 0.2
+                prior_rows.append(
+                    {"Open": px - 0.1, "High": px + 0.3, "Low": px - 0.3, "Close": px, "Volume": 40_000}
+                )
+
+        # Build Dec 21 intraday pullback sequence for AVGO (pb=[388.0, 389.5], breakout=402.0):
+        # 09:30 -> 09:50 (5 bars): steady slide from 394.5 down to 388.6 on accelerating negative MACD
+        avgo_today_bars = [
+            (9, 30, 394.5, 394.8, 393.4, 393.6, 34_000),
+            (9, 35, 393.6, 393.7, 392.1, 392.2, 34_000),
+            (9, 40, 392.2, 392.3, 390.6, 390.8, 34_000),
+            (9, 45, 390.8, 391.0, 389.4, 389.6, 34_000),
+            # 09:50: green lower-wick bounce inside [388.0, 389.5], BUT drop from 394.5 -> 388.9 still has expanding negative MACD!
+            (9, 50, 388.7, 389.0, 388.1, 388.85, 34_000),
+        ]
+
+        def _make_avgo_df(today_tuples):
+            r_list = list(prior_rows)
+            i_list = list(prior_idx)
+            for hh, mm, o, hi, lo, cl, vol in today_tuples:
+                i_list.append(datetime(2026, 12, 21, hh, mm, tzinfo=_NY_TZ))
+                r_list.append({"Open": o, "High": hi, "Low": lo, "Close": cl, "Volume": vol})
+            return pd.DataFrame(r_list, index=pd.DatetimeIndex(i_list))
+
+        avgo_hold = AnalysisResult(
+            code="AVGO",
+            name="Broadcom",
+            sentiment_score=58,
+            trend_prediction="震荡偏多",
+            operation_advice="观望",
+            decision_type="hold",
+            dashboard={
+                "battle_plan": {
+                    "intraday_watch": {
+                        "playbook_mode": "pullback_or_breakout",
+                        "breakout_buy": 402.0,
+                        "pullback_buy_low": 388.0,
+                        "pullback_buy_high": 389.5,
+                        "hard_stop": 382.0,
+                        "take_profit_1": 408.0,
+                    }
+                }
+            },
+        )
+        self.sentinel.register_analysis_watch("AVGO", "Broadcom", avgo_hold, trading_day="2026-12-21")
+        fake_cfg.stock_list = ["AVGO"]
+
+        # 8a) At 09:55 ET: inside support (388.85) with lower wick, but 5m MACD is still bearish_accelerating -> BLOCKED!
+        snap_falling = analyze_us_intraday_bars(
+            _make_avgo_df(avgo_today_bars),
+            now_et=datetime(2026, 12, 21, 9, 55, tzinfo=_NY_TZ),
+        )
+        self.assertEqual(snap_falling["macd_5m_state"], "bearish_accelerating")
+        self.assertFalse(snap_falling["above_intraday_vwap"])
+        self.assertLess(snap_falling["intraday_rvol"], 1.0)  # healthy low-volume pullback (~0.85x)
+        self.mock_fetcher.get_us_extended_session.side_effect = lambda sym, **kw: snap_falling
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
+             patch.object(self.sentinel, "_check_breaking_headline", return_value=None), \
+             patch.object(self.sentinel, "_dispatch_alert"):
+            ev_knife = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 21, 9, 55, tzinfo=_NY_TZ))
+        self.assertEqual(ev_knife, [])
+
+        # 8b) At 10:05 ET: 2 more bars stabilize at support (low-volume RVOL ~0.85x, STILL below intraday VWAP!),
+        #     printing a 5m bullish engulfing/solid bull candle while negative 5m MACD histogram shrinks (converging_up)
+        #     -> Hold stock pullback_buy CONFIRMED without needing impossible above_vwap + RVOL>=1.2!
+        avgo_stabilized_bars = avgo_today_bars + [
+            (9, 55, 388.85, 389.1, 388.5, 388.95, 32_000),
+            (10, 0, 388.90, 389.45, 388.75, 389.38, 36_000),
+        ]
+        snap_turn = analyze_us_intraday_bars(
+            _make_avgo_df(avgo_stabilized_bars),
+            now_et=datetime(2026, 12, 21, 10, 5, tzinfo=_NY_TZ),
+        )
+        self.assertEqual(snap_turn["macd_5m_state"], "converging_up")
+        self.assertTrue(snap_turn["last_bar_bullish_reversal"])
+        self.assertFalse(snap_turn["above_intraday_vwap"])
+        self.assertLess(snap_turn["intraday_rvol"], 1.0)
+        self.mock_fetcher.get_us_extended_session.side_effect = lambda sym, **kw: snap_turn
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
+             patch.object(self.sentinel, "_check_breaking_headline", return_value=None), \
+             patch.object(self.sentinel, "_dispatch_alert"):
+            ev_turn = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 21, 10, 5, tzinfo=_NY_TZ))
+        self.assertEqual([(e["symbol"], e["kind"]) for e in ev_turn], [("AVGO", "pullback_buy")])
+        self.assertIn("5m MACD", ev_turn[0]["message"])
+        self.assertNotIn("_", ev_turn[0]["message"])
+
+        # 8c) Dip-and-Reclaim (B2b) + Shooting-Star Breakout Rejection on TSM:
+        #     TSM dips to 189.20 (inside [188.0, 189.5]), then reclaims VWAP & 5m EMA20 at 190.40 (+0.47% > pb_high)
+        tsm_hold = AnalysisResult(
+            code="TSM",
+            name="TSMC",
+            sentiment_score=59,
+            trend_prediction="震荡偏多",
+            operation_advice="观望",
+            decision_type="hold",
+            dashboard={
+                "battle_plan": {
+                    "intraday_watch": {
+                        "playbook_mode": "pullback_or_breakout",
+                        "breakout_buy": 196.0,
+                        "pullback_buy_low": 188.0,
+                        "pullback_buy_high": 189.5,
+                        "hard_stop": 184.5,
+                        "take_profit_1": 200.0,
+                        "min_rvol": 1.3,
+                    }
+                }
+            },
+        )
+        self.sentinel.register_analysis_watch("TSM", "TSMC", tsm_hold, trading_day="2026-12-21")
+        fake_cfg.stock_list = ["TSM"]
+
+        # Shooting-star fakeout at 196.30 (green tiny body, huge upper wick to 199.0, bar_clv=0.10) MUST NOT fire breakout_buy
+        snap_star = {
+            "status": "ok",
+            "session_date": "2026-12-21",
+            "has_regular": True,
+            "regular_price": 196.30,
+            "regular_high": 199.00,
+            "regular_low": 192.00,
+            "orb_low": 192.00,
+            "regular_change_pct": 2.1,
+            "intraday_vwap": 194.80,
+            "above_intraday_vwap": True,
+            "intraday_rvol": 1.7,
+            "minutes_since_open": 40,
+            "completed_regular_bars": 8,
+            "last_bar_is_green": True,
+            "last_bar_lower_wick_ratio": 0.05,
+            "last_bar_upper_wick_ratio": 0.85,
+            "last_bar_clv": 0.10,
+            "last_bar_bullish_reversal": False,
+            "last_bar_pattern_5m": "shooting_star",
+            "ema20_5m": 194.20,
+            "above_ema20_5m": True,
+            "macd_5m_state": "bullish",
+            "return_15m_pct": 0.6,
+        }
+        self.mock_fetcher.get_us_extended_session.side_effect = lambda sym, **kw: snap_star
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
+             patch.object(self.sentinel, "_check_breaking_headline", return_value=None), \
+             patch.object(self.sentinel, "_dispatch_alert"):
+            ev_star = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 21, 10, 10, tzinfo=_NY_TZ))
+        self.assertEqual(ev_star, [])
+
+        # Dip-and-Reclaim (never hit breakout_buy; dipped to 189.20, now 190.40 reclaiming VWAP 189.90 & EMA20 189.80)
+        snap_reclaim = {
+            "status": "ok",
+            "session_date": "2026-12-21",
+            "has_regular": True,
+            "regular_price": 190.40,
+            "regular_high": 191.00,
+            "regular_low": 189.20,
+            "orb_low": 189.20,
+            "regular_change_pct": 0.4,
+            "intraday_vwap": 189.90,
+            "above_intraday_vwap": True,
+            "intraday_rvol": 0.95,
+            "minutes_since_open": 55,
+            "completed_regular_bars": 11,
+            "last_bar_is_green": True,
+            "last_bar_lower_wick_ratio": 0.20,
+            "last_bar_upper_wick_ratio": 0.15,
+            "last_bar_clv": 0.80,
+            "last_bar_bullish_reversal": True,
+            "last_bar_pattern_5m": "solid_bull",
+            "ema20_5m": 189.80,
+            "above_ema20_5m": True,
+            "macd_5m_state": "golden_cross",
+            "return_15m_pct": 0.5,
+        }
+        self.mock_fetcher.get_us_extended_session.side_effect = lambda sym, **kw: snap_reclaim
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
+             patch.object(self.sentinel, "_check_breaking_headline", return_value=None), \
+             patch.object(self.sentinel, "_dispatch_alert"):
+            ev_reclaim = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 21, 10, 25, tzinfo=_NY_TZ))
+        self.assertEqual([(e["symbol"], e["kind"]) for e in ev_reclaim], [("TSM", "pullback_buy")])
+        self.assertIn("夺回 VWAP 右侧转强", ev_reclaim[0]["message"])
+        self.assertIn("5m MACD 金叉转多", ev_reclaim[0]["message"])
+
+        # 8d) Adversarial Repro 1: Partial-bar flash crash at 10:03 ET (tail_is_partial=True) MUST NOT fire
+        #     pullback_buy using 09:55's bullish candle ($103.50) while 10:00 partial bar crashes to $100.80!
+        amd_hold = AnalysisResult(
+            code="AMD",
+            name="AMD",
+            sentiment_score=58,
+            trend_prediction="震荡偏多",
+            operation_advice="观望",
+            decision_type="hold",
+            dashboard={
+                "battle_plan": {
+                    "intraday_watch": {
+                        "playbook_mode": "pullback_or_breakout",
+                        "breakout_buy": 106.0,
+                        "pullback_buy_low": 100.0,
+                        "pullback_buy_high": 101.5,
+                        "hard_stop": 97.5,
+                        "take_profit_1": 110.0,
+                    }
+                }
+            },
+        )
+        self.sentinel.register_analysis_watch("AMD", "AMD", amd_hold, trading_day="2026-12-21")
+        fake_cfg.stock_list = ["AMD"]
+        amd_prior_rows = []
+        amd_prior_idx = []
+        for day_num in (16, 17, 18):
+            for bar_i in range(16):
+                h = 9 + (30 + bar_i * 5) // 60
+                m = (30 + bar_i * 5) % 60
+                amd_prior_idx.append(datetime(2026, 12, day_num, h, m, tzinfo=_NY_TZ))
+                amd_prior_rows.append({"Open": 102.0, "High": 102.3, "Low": 101.9, "Close": 102.1, "Volume": 50_000})
+
+        def _make_amd_df(today_tuples):
+            r_list = list(amd_prior_rows)
+            i_list = list(amd_prior_idx)
+            for hh, mm, o, hi, lo, cl, vol in today_tuples:
+                i_list.append(datetime(2026, 12, 21, hh, mm, tzinfo=_NY_TZ))
+                r_list.append({"Open": o, "High": hi, "Low": lo, "Close": cl, "Volume": vol})
+            return pd.DataFrame(r_list, index=pd.DatetimeIndex(i_list))
+
+        amd_partial_crash = [
+            (9, 30, 102.5, 102.8, 102.4, 102.6, 50_000),
+            (9, 35, 102.6, 102.9, 102.5, 102.7, 50_000),
+            (9, 40, 102.7, 102.9, 102.6, 102.8, 50_000),
+            (9, 45, 102.8, 102.9, 102.7, 102.75, 50_000),
+            (9, 50, 102.75, 102.85, 102.70, 102.80, 50_000),
+            (9, 55, 102.80, 103.60, 102.75, 103.50, 55_000),  # bullish completed bar far above support
+            (10, 0, 103.50, 103.50, 100.80, 100.80, 120_000),  # 10:03 partial flash crash into [100.0, 101.5]
+        ]
+        snap_pcrash = analyze_us_intraday_bars(
+            _make_amd_df(amd_partial_crash),
+            now_et=datetime(2026, 12, 21, 10, 3, tzinfo=_NY_TZ),
+        )
+        self.assertTrue(snap_pcrash["tail_bar_is_partial"])
+        self.assertTrue(snap_pcrash["live_bar_is_red"])
+        self.mock_fetcher.get_us_extended_session.side_effect = lambda sym, **kw: snap_pcrash
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
+             patch.object(self.sentinel, "_check_breaking_headline", return_value=None), \
+             patch.object(self.sentinel, "_dispatch_alert"):
+            self.assertEqual(
+                self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 21, 10, 3, tzinfo=_NY_TZ)),
+                [],
+            )
+
+        # 8e) Adversarial Repro 2: Overnight +7% Gap-and-Fade (102.1 -> 109.5 open -> continuous dump to 104.2)
+        #     Gap-adjusted 5m EMA20/MACD + is_gap_and_fade guard MUST block false bullish pullback_buy!
+        amd_gap_fade = [
+            (9, 30, 109.5, 109.7, 107.8, 108.0, 110_000),
+            (9, 35, 108.0, 108.1, 106.4, 106.5, 110_000),
+            (9, 40, 106.5, 106.6, 105.0, 105.1, 110_000),
+            (9, 45, 104.05, 104.25, 104.00, 104.20, 110_000),
+        ]
+        amd_gap_watch = AnalysisResult(
+            code="AMD",
+            name="AMD",
+            sentiment_score=58,
+            trend_prediction="震荡偏多",
+            operation_advice="观望",
+            decision_type="hold",
+            dashboard={
+                "battle_plan": {
+                    "intraday_watch": {
+                        "playbook_mode": "pullback_buy",
+                        "pullback_buy_low": 103.5,
+                        "pullback_buy_high": 104.5,
+                        "hard_stop": 101.0,
+                        "take_profit_1": 112.0,
+                    }
+                }
+            },
+        )
+        self.sentinel.register_analysis_watch("AMD", "AMD", amd_gap_watch, trading_day="2026-12-21")
+        snap_gf = analyze_us_intraday_bars(
+            _make_amd_df(amd_gap_fade),
+            now_et=datetime(2026, 12, 21, 9, 50, tzinfo=_NY_TZ),
+        )
+        self.assertTrue(snap_gf["is_gap_and_fade"])
+        self.assertFalse(snap_gf["above_ema20_5m"])
+        self.assertNotIn(snap_gf["macd_5m_state"], ("bullish", "golden_cross"))
+        self.mock_fetcher.get_us_extended_session.side_effect = lambda sym, **kw: snap_gf
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
+             patch.object(self.sentinel, "_check_breaking_headline", return_value=None), \
+             patch.object(self.sentinel, "_build_emergency_diagnosis", return_value="急跌观察"), \
+             patch.object(self.sentinel, "_dispatch_alert"):
+            ev_gf = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 21, 9, 50, tzinfo=_NY_TZ))
+        self.assertFalse(any(e["kind"] in ("pullback_buy", "breakout_buy") for e in ev_gf))
+        self.assertEqual([e["kind"] for e in ev_gf], ["intraday_emergency"])
+        self.assertEqual(len(ev_gf[0]["inline_keyboard"]), 1)  # observe_only button, NEVER entry_buy!
+
+        # 8f) Adversarial Repro 3 & 4: Failed breakout ($199 > breakout_buy $196) crashing back to $190.2
+        #     MUST NOT trigger dip_reclaim_entry even when orb_low ($189.2) was set at 09:30!
+        asml_buy = AnalysisResult(
+            code="ASML",
+            name="ASML",
+            sentiment_score=74,
+            trend_prediction="看多",
+            operation_advice="买入",
+            decision_type="buy",
+            dashboard={
+                "battle_plan": {
+                    "intraday_watch": {
+                        "playbook_mode": "pullback_or_breakout",
+                        "breakout_buy": 196.0,
+                        "pullback_buy_low": 188.0,
+                        "pullback_buy_high": 189.5,
+                        "hard_stop": 184.5,
+                        "take_profit_1": 205.0,
+                        "min_rvol": 1.3,
+                    }
+                }
+            },
+        )
+        self.sentinel.register_analysis_watch("ASML", "ASML", asml_buy, trading_day="2026-12-21")
+        fake_cfg.stock_list = ["ASML"]
+        snap_failed_bo = dict(
+            snap_reclaim,
+            regular_price=190.20,
+            regular_high=199.00,  # earlier bull-trap spike above 196.0!
+            regular_low=189.20,
+            completed_regular_low=189.20,
+            orb_low=189.20,
+            intraday_vwap=190.00,
+            above_intraday_vwap=True,
+            return_15m_pct=-2.6,
+        )
+        self.mock_fetcher.get_us_extended_session.side_effect = lambda sym, **kw: snap_failed_bo
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
+             patch.object(self.sentinel, "_check_breaking_headline", return_value=None), \
+             patch.object(self.sentinel, "_dispatch_alert"):
+            self.assertEqual(
+                self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 21, 10, 0, tzinfo=_NY_TZ)),
+                [],
+            )
+
+        # 8g) Adversarial Repro 5 & 6: Duplicate 09:35 timestamp deduplication + COST word-ticker & uninspected item #2
+        dup_df = pd.DataFrame(
+            [
+                {"Open": 700.0, "High": 702.0, "Low": 698.0, "Close": 699.0, "Volume": 100000},
+                {"Open": 699.0, "High": 700.5, "Low": 698.5, "Close": 700.1, "Volume": 30000},
+                {"Open": 699.0, "High": 700.6, "Low": 698.5, "Close": 700.2, "Volume": 31000},
+            ],
+            index=pd.DatetimeIndex([ts_0930, ts_0935, ts_0935]),
+        )
+        snap_dup = analyze_us_intraday_bars(
+            dup_df,
+            prev_regular_close=697.0,
+            now_et=datetime(2026, 12, 21, 9, 36, tzinfo=_NY_TZ),
+        )
+        self.assertEqual(snap_dup["completed_regular_bars"], 1)
+        self.assertEqual(snap_dup["regular_volume"], 131000)  # deduplicated (100k + 31k, NOT 161k!)
+
+        self.assertFalse(_headline_mentions_target_stock("Tariffs raise cost for US importers", "COST", "Costco Wholesale"))
+        self.assertTrue(_headline_mentions_target_stock("COST beats Q2 earnings estimates", "COST", "Costco Wholesale"))
+        self.assertTrue(_headline_mentions_target_stock("Costco raises membership guidance", "COST", "Costco Wholesale"))
+
+        multi_news_resp = SearchResponse(
+            query="NVDA stock latest news",
+            results=[
+                SearchResult(
+                    title="NVIDIA wins $3B sovereign AI contract",
+                    snippet="contract",
+                    url="https://cnbc.com/1",
+                    source="CNBC",
+                    published_date="2026-12-21",
+                ),
+                SearchResult(
+                    title="NVIDIA files 8-K raising Q4 revenue guidance",
+                    snippet="8-K guidance",
+                    url="https://sec.gov/2",
+                    source="SEC",
+                    published_date="2026-12-21",
+                ),
+            ],
+            provider="FinnhubNews",
+            success=True,
+        )
+        state_multi: dict = {"seen_news_keys": [], "seen_spike_news_keys": []}
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=Config(stock_list=["NVDA"], finnhub_api_keys=["fh-key"])), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
+             patch("src.search_service.SearchService.search_stock_news", return_value=multi_news_resp):
+            hl_first = self.sentinel._check_breaking_headline("NVDA", "NVIDIA", state_multi, allow_quota_search=False)
+            hl_second = self.sentinel._check_breaking_headline("NVDA", "NVIDIA", state_multi, allow_quota_search=False)
+        self.assertIn("sovereign AI contract", hl_first or "")
+        self.assertIn("files 8-K raising Q4 revenue guidance", hl_second or "")
+
+        # 8h) Plunge -> Fake V-turn / Bear-Flag vs True Higher-Low Turn + Broken-Support Retest + Post-Stopout Whipsaw Lockout
+        mu_buy = AnalysisResult(
+            code="MU",
+            name="Micron",
+            sentiment_score=74,
+            trend_prediction="看多",
+            operation_advice="买入",
+            decision_type="buy",
+            dashboard={
+                "battle_plan": {
+                    "intraday_watch": {
+                        "playbook_mode": "pullback_or_breakout",
+                        "breakout_buy": 106.5,
+                        "pullback_buy_low": 99.8,
+                        "pullback_buy_high": 100.8,
+                        "hard_stop": 97.5,
+                        "take_profit_1": 108.0,
+                        "min_rvol": 1.3,
+                    }
+                }
+            },
+        )
+        self.sentinel.register_analysis_watch("MU", "Micron", mu_buy, trading_day="2026-12-21")
+        fake_cfg.stock_list = ["MU"]
+
+        mu_prior_rows = []
+        mu_prior_idx = []
+        for day_num in (16, 17, 18):
+            for bar_i in range(16):
+                h = 9 + (30 + bar_i * 5) // 60
+                m = (30 + bar_i * 5) % 60
+                mu_prior_idx.append(datetime(2026, 12, day_num, h, m, tzinfo=_NY_TZ))
+                mu_prior_rows.append({"Open": 103.5, "High": 103.7, "Low": 103.3, "Close": 103.5, "Volume": 50_000})
+
+        def _make_mu_df(today_tuples):
+            r_list = list(mu_prior_rows)
+            i_list = list(mu_prior_idx)
+            for hh, mm, o, hi, lo, cl, vol in today_tuples:
+                i_list.append(datetime(2026, 12, 21, hh, mm, tzinfo=_NY_TZ))
+                r_list.append({"Open": o, "High": hi, "Low": lo, "Close": cl, "Volume": vol})
+            return pd.DataFrame(r_list, index=pd.DatetimeIndex(i_list))
+
+        # Step 1: Steep -3.1% waterfall plunge (103.5 -> 99.6) + 1-bar V-bounce (100.25) -> MUST NOT catch falling knife!
+        mu_dive_1bar = [
+            (9, 30, 103.5, 103.6, 103.3, 103.5, 50_000),
+            (9, 35, 103.5, 103.6, 103.4, 103.5, 50_000),
+            (9, 40, 103.5, 103.5, 101.7, 101.8, 140_000),
+            (9, 45, 101.8, 101.8, 99.55, 99.60, 160_000),
+            (9, 50, 99.60, 100.35, 99.55, 100.25, 85_000),
+        ]
+        snap_mu_1bar = analyze_us_intraday_bars(_make_mu_df(mu_dive_1bar), now_et=datetime(2026, 12, 21, 9, 55, tzinfo=_NY_TZ))
+        self.assertLessEqual(snap_mu_1bar["return_15m_pct"], -3.0)
+        self.mock_fetcher.get_us_extended_session.side_effect = lambda sym, **kw: dict(snap_mu_1bar, intraday_rvol=1.15)
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
+             patch.object(self.sentinel, "_check_breaking_headline", return_value=None), \
+             patch.object(self.sentinel, "_dispatch_alert"):
+            self.assertEqual(self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 21, 9, 55, tzinfo=_NY_TZ)), [])
+
+        # Step 2: Heavy-volume Bear Flag making LOWER LOWS (100.05 -> 99.95) below VWAP & EMA20 -> MUST stay blocked!
+        mu_bear_flag = mu_dive_1bar + [
+            (9, 55, 100.25, 100.35, 100.05, 100.15, 65_000),
+            (10, 0, 100.15, 100.30, 99.95, 100.18, 55_000),
+        ]
+        snap_mu_bflag = analyze_us_intraday_bars(_make_mu_df(mu_bear_flag), now_et=datetime(2026, 12, 21, 10, 5, tzinfo=_NY_TZ))
+        self.assertFalse(snap_mu_bflag["last_bar_higher_low"])
+        self.mock_fetcher.get_us_extended_session.side_effect = lambda sym, **kw: snap_mu_bflag
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
+             patch.object(self.sentinel, "_check_breaking_headline", return_value=None), \
+             patch.object(self.sentinel, "_dispatch_alert"):
+            self.assertEqual(self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 21, 10, 5, tzinfo=_NY_TZ)), [])
+
+        # Step 3: Genuine 2-bar Higher-Low + Bullish Engulfing turn (99.95 -> 100.12 -> 100.55) with converging_up MACD -> FIRES!
+        mu_true_turn = mu_bear_flag + [
+            (10, 5, 100.12, 100.62, 100.10, 100.55, 60_000),
+        ]
+        snap_mu_turn = analyze_us_intraday_bars(_make_mu_df(mu_true_turn), now_et=datetime(2026, 12, 21, 10, 10, tzinfo=_NY_TZ))
+        self.assertTrue(snap_mu_turn["last_bar_higher_low"])
+        self.assertEqual(snap_mu_turn["macd_5m_state"], "converging_up")
+        self.mock_fetcher.get_us_extended_session.side_effect = lambda sym, **kw: snap_mu_turn
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
+             patch.object(self.sentinel, "_check_breaking_headline", return_value=None), \
+             patch.object(self.sentinel, "_dispatch_alert"):
+            ev_mu_buy = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 21, 10, 10, tzinfo=_NY_TZ))
+        self.assertEqual([(e["symbol"], e["kind"]) for e in ev_mu_buy], [("MU", "pullback_buy")])
+
+        # Step 4: User buys MU @ $100.55 -> MU resumes plunging to $97.10 (<= hard_stop) -> user stops out & clears @ $97.10
+        #         -> Bounce 10m later MUST NOT whipsaw user into re-buying on the same day!
+        with patch("src.services.position_tracker_service.get_market_today", return_value=date(2026, 12, 21)):
+            mu_pos_buy = self.tracker.record_buy("MU", price=100.55, quantity=10)
+            self.sentinel.on_position_changed("MU", mu_pos_buy, trading_day="2026-12-21")
+            mu_pos_clear = self.tracker.clear_position("MU", price=97.10)
+            watch_after_stop = self.sentinel.on_position_changed("MU", mu_pos_clear, trading_day="2026-12-21")
+        self.assertEqual(watch_after_stop["playbook_mode"], "wait_watch")
+        self.assertTrue(watch_after_stop["pullback_invalidated"])
+        self.assertTrue(watch_after_stop["stopped_out_today"])
+        self.assertAlmostEqual(watch_after_stop["pullback_buy_low"], 99.8)  # preserved morning level, NOT lowered to ~$96!
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
+             patch.object(self.sentinel, "_check_breaking_headline", return_value=None), \
+             patch.object(self.sentinel, "_dispatch_alert"):
+            self.assertEqual(self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 21, 10, 25, tzinfo=_NY_TZ)), [])
+
+        # Step 5: Broken-support ("顶底转换") on flat watch + next-session rollover reset:
+        #         SNDK dips on quiet RVOL=1.0x below hard_stop ($97.50 -> $97.10), then bounces from underwater back to $100.20
+        #         -> MUST fire knife_intercept at $97.10 and BLOCK underwater retest at $100.20, then reset cleanly next session!
+        sndk_watch = AnalysisResult(
+            code="SNDK",
+            name="SanDisk",
+            sentiment_score=68,
+            trend_prediction="震荡偏多",
+            operation_advice="买入",
+            decision_type="buy",
+            dashboard={
+                "battle_plan": {
+                    "intraday_watch": {
+                        "playbook_mode": "pullback_or_breakout",
+                        "breakout_buy": 106.5,
+                        "pullback_buy_low": 99.8,
+                        "pullback_buy_high": 100.8,
+                        "hard_stop": 97.5,
+                        "take_profit_1": 108.0,
+                    }
+                }
+            },
+        )
+        self.sentinel.register_analysis_watch("SNDK", "SanDisk", sndk_watch, trading_day="2026-12-21")
+        fake_cfg.stock_list = ["SNDK"]
+        snap_sndk_break = dict(
+            snap_mu_turn,
+            regular_price=97.10,
+            regular_low=97.10,
+            completed_regular_low=97.10,
+            last_completed_bar_close=97.10,
+            last_completed_bar_low=97.10,
+            intraday_vwap=99.80,
+            above_intraday_vwap=False,
+            intraday_rvol=1.0,
+            last_bar_is_green=False,
+            return_15m_pct=-2.2,
+        )
+        self.mock_fetcher.get_us_extended_session.side_effect = lambda sym, **kw: snap_sndk_break
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
+             patch.object(self.sentinel, "_check_breaking_headline", return_value=None), \
+             patch.object(self.sentinel, "_dispatch_alert"):
+            ev_sndk_break = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 21, 11, 30, tzinfo=_NY_TZ))
+        self.assertEqual([(e["symbol"], e["kind"]) for e in ev_sndk_break], [("SNDK", "knife_intercept")])
+        self.assertTrue(self.sentinel.get_watch_for_symbol("SNDK", trading_day="2026-12-21").get("pullback_invalidated"))
+
+        # Afternoon dead-cat bounce back to $100.20 (from $97.10 underwater) MUST NOT fire pullback_buy!
+        snap_sndk_retest = dict(
+            snap_mu_turn,
+            regular_price=100.20,
+            regular_low=97.10,
+            completed_regular_low=97.10,
+            last_completed_bar_close=100.20,
+            last_completed_bar_low=99.90,
+            intraday_vwap=100.80,
+            above_intraday_vwap=False,
+            intraday_rvol=1.0,
+            return_15m_pct=0.8,
+        )
+        self.mock_fetcher.get_us_extended_session.side_effect = lambda sym, **kw: snap_sndk_retest
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
+             patch.object(self.sentinel, "_check_breaking_headline", return_value=None), \
+             patch.object(self.sentinel, "_dispatch_alert"):
+            self.assertEqual(self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 21, 14, 0, tzinfo=_NY_TZ)), [])
+
+        # Post-close 16:25 ET registration for next session MUST clear today's pullback_invalidated flag!
+        with patch("src.services.intraday_sentinel_service.datetime") as mock_dt, \
+             patch("src.services.intraday_sentinel_service.is_market_open", return_value=True):
+            mock_dt.now.return_value = datetime(2026, 12, 21, 16, 25, tzinfo=_NY_TZ)
+            next_entry = self.sentinel.register_analysis_watch("SNDK", "SanDisk", sndk_watch, trading_day="2026-12-21")
+        self.assertTrue(next_entry["for_next_session"])
+        self.assertFalse(next_entry.get("pullback_invalidated", False))
+        carried_tomorrow = self.sentinel.get_watch_for_symbol("SNDK", trading_day="2026-12-22")
+        self.assertFalse(carried_tomorrow.get("pullback_invalidated", False))
+
+        # 8i) Adversarial Audit Round-3 Reproducers (all 5 edge cases):
+        #     (1) Partial tail tick at 10:01 ET MUST NOT shift 15m crash window into a 10m flat reading
+        mu_partial_1001 = mu_dive_1bar + [
+            (9, 55, 100.25, 100.27, 100.24, 100.26, 20_000),  # 09:55 completed, 10:00 partial below
+        ]
+        mu_partial_1001_ticks = [
+            (9, 30, 105.5, 105.6, 102.2, 102.3, 50_000),
+            (9, 35, 102.3, 102.4, 102.2, 102.25, 50_000),
+            (9, 40, 102.25, 102.3, 102.15, 102.20, 50_000),
+            (9, 45, 102.20, 102.20, 100.25, 100.30, 130_000),
+            (9, 50, 100.30, 100.30, 99.80, 99.85, 140_000),
+            (9, 55, 99.85, 100.30, 99.85, 100.25, 60_000),
+            (10, 0, 100.25, 100.27, 100.24, 100.26, 10_000),  # 1m partial bar at 10:01 ET!
+        ]
+        snap_1001 = analyze_us_intraday_bars(_make_mu_df(mu_partial_1001_ticks), now_et=datetime(2026, 12, 21, 10, 1, tzinfo=_NY_TZ))
+        self.assertTrue(snap_1001["tail_bar_is_partial"])
+        self.assertLessEqual(snap_1001["return_15m_pct"], -1.85)  # anchored on completed 09:40 close, NOT 09:45 close!
+
+        #     (2) 1-bar weak inside dead-cat bounce right after a red crash bar MUST NOT set last_bar_higher_low=True
+        mu_inside_deadcat = [
+            (9, 30, 104.5, 104.5, 101.6, 101.7, 140_000),
+            (9, 35, 101.7, 101.8, 101.4, 101.5, 130_000),
+            (9, 40, 101.5, 101.6, 101.3, 101.4, 110_000),
+            (9, 45, 101.4, 101.4, 100.55, 100.60, 130_000),
+            (9, 50, 100.60, 100.60, 99.82, 99.85, 140_000),
+            (9, 55, 99.85, 100.20, 99.83, 100.15, 55_000),  # weak inside reflex (<40% of prior red bar)
+        ]
+        snap_deadcat = analyze_us_intraday_bars(_make_mu_df(mu_inside_deadcat), now_et=datetime(2026, 12, 21, 10, 0, tzinfo=_NY_TZ))
+        self.assertFalse(snap_deadcat["last_bar_higher_low"])
+        del mu_partial_1001
+
+        #     (3) Web UI close after hard_stop + intermediate get_watch_for_symbol MUST still lock pullback & sub-cost breakout!
+        #     (4) Friday post-close watch survives Saturday state save into Monday open!
+        #     (5) Partial 50% trim ("减半仓") after take_profit_1 MUST NOT re-fire duplicate take_profit_1 5m later!
+        with patch("src.services.intraday_sentinel_service.datetime") as mock_dt, \
+             patch("src.services.intraday_sentinel_service.is_market_open", side_effect=lambda m, d=None: d.weekday() < 5 if d else True):
+            mock_dt.now.return_value = datetime(2026, 12, 18, 16, 25, tzinfo=_NY_TZ)  # Friday post-close
+            fri_entry = self.sentinel.register_analysis_watch("SNDK", "SanDisk", sndk_watch, trading_day="2026-12-18")
+            self.assertTrue(fri_entry["for_next_session"])
+            # Trigger a state save on Saturday 2026-12-19 -> Friday's for_next_session MUST stay True until Monday 2026-12-21!
+            sat_w = self.sentinel.get_watch_for_symbol("SNDK", trading_day="2026-12-19")
+            self.assertTrue(sat_w.get("for_next_session"))
+            self.sentinel._save_state(self.sentinel._load_state(trading_day="2026-12-19"))
+            mon_w = self.sentinel.get_watch_for_symbol("SNDK", trading_day="2026-12-21")
+            self.assertEqual(mon_w.get("symbol"), "SNDK")
+            self.assertFalse(mon_w.get("for_next_session", True))
+
+        with patch("src.services.position_tracker_service.get_market_today", return_value=date(2026, 12, 21)):
+            dell_buy = self.tracker.record_buy("DELL", price=100.0, quantity=10)
+            self.sentinel.on_position_changed("DELL", dell_buy, trading_day="2026-12-21")
+        fake_cfg.stock_list = ["DELL"]
+        snap_dell_tp1 = dict(snap_mu_turn, regular_price=108.5, intraday_vwap=106.0, above_intraday_vwap=True, return_15m_pct=0.8)
+        self.mock_fetcher.get_us_extended_session.side_effect = lambda sym, **kw: snap_dell_tp1
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
+             patch.object(self.sentinel, "_check_breaking_headline", return_value=None), \
+             patch.object(self.sentinel, "_dispatch_alert"):
+            ev_tp1_first = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 21, 10, 30, tzinfo=_NY_TZ))
+        self.assertEqual([e["kind"] for e in ev_tp1_first], ["take_profit_1"])
+
+        with patch("src.services.position_tracker_service.get_market_today", return_value=date(2026, 12, 21)):
+            dell_half = self.tracker.record_sell("DELL", price=108.5, sell_ratio=0.5)
+            self.sentinel.on_position_changed("DELL", dell_half, trading_day="2026-12-21")
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
+             patch.object(self.sentinel, "_check_breaking_headline", return_value=None), \
+             patch.object(self.sentinel, "_dispatch_alert"):
+            ev_tp1_after_trim = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 21, 10, 35, tzinfo=_NY_TZ))
+        self.assertEqual(ev_tp1_after_trim, [])  # MUST NOT spam duplicate take_profit_1 after clicking 减半仓!
+
+        # Clean up DELL remaining shares in Web UI after firing hard_stop -> intermediate get_watch_for_symbol MUST still lock!
+        with patch("src.services.position_tracker_service.get_market_today", return_value=date(2026, 12, 21)):
+            self.tracker.clear_position("DELL", price=108.5)
+            uber_buy = self.tracker.record_buy("UBER", price=100.5, quantity=10)
+            self.sentinel.on_position_changed("UBER", uber_buy, trading_day="2026-12-21")
+        uber_plan = AnalysisResult(
+            code="UBER",
+            name="Uber",
+            sentiment_score=70,
+            trend_prediction="看多",
+            operation_advice="买入",
+            decision_type="buy",
+            dashboard={
+                "battle_plan": {
+                    "intraday_watch": {
+                        "playbook_mode": "pullback_or_breakout",
+                        "breakout_buy": 100.0,
+                        "pullback_buy_low": 94.0,
+                        "pullback_buy_high": 95.0,
+                        "hard_stop": 96.8,
+                        "take_profit_1": 108.0,
+                    }
+                }
+            },
+        )
+        self.sentinel.register_analysis_watch("UBER", "Uber", uber_plan, trading_day="2026-12-21")
+        fake_cfg.stock_list = ["UBER"]
+        snap_uber_stop = dict(snap_mu_turn, regular_price=96.5, intraday_vwap=98.5, above_intraday_vwap=False, return_15m_pct=-1.0)
+        self.mock_fetcher.get_us_extended_session.side_effect = lambda sym, **kw: snap_uber_stop
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
+             patch.object(self.sentinel, "_check_breaking_headline", return_value=None), \
+             patch.object(self.sentinel, "_dispatch_alert"):
+            ev_uber_stop = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 21, 11, 0, tzinfo=_NY_TZ))
+        self.assertEqual([e["kind"] for e in ev_uber_stop], ["hard_stop"])
+        # User closes UBER in Web UI (bypassing on_position_changed), then queries get_watch_for_symbol BEFORE next sweep!
+        acc_u = uber_buy["account_id"]
+        self.tracker.portfolio.record_trade(
+            account_id=acc_u, symbol="UBER", trade_date=date(2026, 12, 21),
+            side="sell", quantity=10.0, price=96.5, market="us", currency="USD", note="webui_stopout",
+        )
+        reconciled_u = self.sentinel.get_watch_for_symbol("UBER", trading_day="2026-12-21")
+        self.assertEqual(reconciled_u["playbook_mode"], "wait_watch")
+        self.assertTrue(reconciled_u["pullback_invalidated"])
+        snap_uber_whipsaw = dict(
+            snap_mu_turn,
+            regular_price=100.2,
+            regular_high=100.3,
+            regular_low=96.5,
+            completed_regular_low=96.5,
+            intraday_vwap=99.0,
+            above_intraday_vwap=True,
+            intraday_rvol=1.6,
+            return_15m_pct=0.8,
+        )
+        self.mock_fetcher.get_us_extended_session.side_effect = lambda sym, **kw: snap_uber_whipsaw
+        with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
+             patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
+             patch.object(self.sentinel, "_check_breaking_headline", return_value=None), \
+             patch.object(self.sentinel, "_dispatch_alert"):
+            self.assertEqual(self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 21, 11, 20, tzinfo=_NY_TZ)), [])
+
 
 if __name__ == "__main__":
     unittest.main()

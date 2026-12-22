@@ -243,7 +243,7 @@ tail -f /opt/stock-analyzer/logs/stock_analysis_*.log
 # Check process
 ps aux | grep main.py
 
-# Check recent reports
+# Check recent reports (US pre-market and post-market runs archive separately as _pre / _post)
 ls -la /opt/stock-analyzer/reports/
 ```
 

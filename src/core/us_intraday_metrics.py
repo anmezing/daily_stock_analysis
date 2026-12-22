@@ -270,6 +270,7 @@ def analyze_us_intraday_bars(
         idx = idx.tz_convert(_NY_TZ)
     work.index = idx
     work = work.sort_index()
+    work = work[~work.index.duplicated(keep="last")]
     work = work[pd.to_numeric(work["Close"], errors="coerce").notna()].copy()
     if work.empty:
         return {"status": "empty"}
@@ -447,25 +448,307 @@ def analyze_us_intraday_bars(
         orb_high = _safe_float(pd.to_numeric(orb_df["High"], errors="coerce").max()) if not orb_df.empty else None
         orb_low = _safe_float(pd.to_numeric(orb_df["Low"], errors="coerce").min()) if not orb_df.empty else None
 
-        # 15-minute move (last 3 x 5m bars)
+        last_row = reg_df.iloc[-1]
+        # Prefer the most recent COMPLETED 5m bar when the tail 5m bucket has <4m elapsed,
+        # so opening 09:35:xx partial ticks (or duplicate live rows) cannot fake a confirmed 5m candle,
+        # repaint MACD, or shift the 15-minute crash lookback window forward into a ~10-minute window.
+        now_mod_for_reg: Optional[int] = None
+        if now_et is not None and now_et.date() == target_date:
+            now_mod_for_reg = now_et.hour * 60 + now_et.minute
+        reg_buckets = (reg_df["_mod"] // 5) * 5
+        if now_mod_for_reg is not None and _REG_OPEN_MIN <= now_mod_for_reg < _REG_CLOSE_MIN:
+            completed_mask = (now_mod_for_reg - reg_buckets) >= 4
+            tail_is_partial = not bool(completed_mask.iloc[-1])
+            completed_today_reg_df = reg_df[completed_mask]
+        else:
+            tail_is_partial = False
+            completed_today_reg_df = reg_df
+        completed_regular_bars = len(completed_today_reg_df)
+
+        # 15-minute move (anchored on completed 5m bars when tail_is_partial so partial ticks never drop the 15m-ago crash bar)
         return_15m_pct = None
-        if len(reg_df) >= 3 and reg_price:
-            anchor_15m = _safe_float(reg_df["Open"].iloc[-3])
-            if len(reg_df) >= 4:
-                anchor_15m = _safe_float(reg_df["Close"].iloc[-4]) or anchor_15m
+        anchor_15m_df = completed_today_reg_df if tail_is_partial else reg_df
+        if reg_price:
+            anchor_15m: Optional[float] = None
+            if len(anchor_15m_df) >= 4:
+                anchor_15m = _safe_float(anchor_15m_df["Close"].iloc[-4]) or _safe_float(anchor_15m_df["Open"].iloc[-3])
+            elif len(anchor_15m_df) >= 3:
+                anchor_15m = _safe_float(anchor_15m_df["Open"].iloc[-3])
+            elif (
+                tail_is_partial
+                and len(anchor_15m_df) == 2
+                and now_mod_for_reg is not None
+                and (now_mod_for_reg - _REG_OPEN_MIN) >= 12
+            ):
+                anchor_15m = _safe_float(anchor_15m_df["Open"].iloc[0])
             if anchor_15m and anchor_15m > 0:
                 return_15m_pct = round((reg_price - anchor_15m) / anchor_15m * 100.0, 2)
 
-        last_row = reg_df.iloc[-1]
-        l_open = _safe_float(last_row["Open"]) or reg_price or 0.0
-        l_high = _safe_float(last_row["High"]) or reg_price or 0.0
-        l_low = _safe_float(last_row["Low"]) or reg_price or 0.0
-        l_close = _safe_float(last_row["Close"]) or reg_price or 0.0
+        candle_row = completed_today_reg_df.iloc[-1] if not completed_today_reg_df.empty else last_row
+        prev_candle_row = completed_today_reg_df.iloc[-2] if len(completed_today_reg_df) >= 2 else None
+        prev2_candle_row = completed_today_reg_df.iloc[-3] if len(completed_today_reg_df) >= 3 else None
+        comp_reg_low = (
+            _safe_float(pd.to_numeric(completed_today_reg_df["Low"], errors="coerce").min())
+            if not completed_today_reg_df.empty
+            else None
+        )
+
+        c_close_fb = _safe_float(candle_row["Close"]) or reg_price or 0.0
+        l_open = _safe_float(candle_row["Open"]) or c_close_fb
+        l_high = _safe_float(candle_row["High"]) or c_close_fb
+        l_low = _safe_float(candle_row["Low"]) or c_close_fb
+        l_close = c_close_fb
+        l_high = max(l_high, l_open, l_close)
+        if l_low > 0:
+            l_low = min(l_low, l_open, l_close)
+
+        # Live tail-bar anatomy (guards against partial-bar flash dumps & intra-bar upper-wick bull traps)
+        live_close_fb = reg_price or l_close
+        live_open = _safe_float(last_row["Open"]) or live_close_fb
+        live_high = max(_safe_float(last_row["High"]) or live_close_fb, live_open, live_close_fb)
+        live_low_raw = _safe_float(last_row["Low"]) or live_close_fb
+        live_low = min(live_low_raw, live_open, live_close_fb) if live_low_raw > 0 else live_low_raw
+        live_span = max(0.0, live_high - live_low)
+        live_upper_wick_ratio = (
+            round((live_high - max(live_open, live_close_fb)) / live_span, 2)
+            if live_span > 1e-6
+            else 0.0
+        )
+        live_bar_clv = (
+            round(max(0.0, min(1.0, (live_close_fb - live_low) / live_span)), 2)
+            if live_span > 1e-6
+            else 0.5
+        )
+        live_bar_is_red = bool(live_close_fb < live_open)
+
         bar_span = max(0.0, l_high - l_low)
         lower_wick_ratio = (
             round((min(l_open, l_close) - l_low) / bar_span, 2)
             if bar_span > 1e-6
             else 0.0
+        )
+        upper_wick_ratio = (
+            round((l_high - max(l_open, l_close)) / bar_span, 2)
+            if bar_span > 1e-6
+            else 0.0
+        )
+        bar_clv = (
+            round(max(0.0, min(1.0, (l_close - l_low) / bar_span)), 2)
+            if bar_span > 1e-6
+            else (1.0 if l_close > l_open else 0.5)
+        )
+
+        # 5m Candlestick Micro-Structure (filters upper-wick shooting stars & detects genuine 2-bar turns vs inside dead-cat reflexes)
+        p_open = _safe_float(prev_candle_row["Open"]) if prev_candle_row is not None else None
+        p_high = _safe_float(prev_candle_row["High"]) if prev_candle_row is not None else None
+        p_low = _safe_float(prev_candle_row["Low"]) if prev_candle_row is not None else None
+        p_close = _safe_float(prev_candle_row["Close"]) if prev_candle_row is not None else None
+        prev2_low = _safe_float(prev2_candle_row["Low"]) if prev2_candle_row is not None else None
+        p_span = max(0.0, p_high - p_low) if (p_high is not None and p_low is not None) else 0.0
+        p_lower_wick = (
+            (min(p_open, p_close) - p_low) / p_span
+            if (p_open is not None and p_close is not None and p_span > 1e-6)
+            else 0.0
+        )
+        prev_bar_stabilized = bool(
+            p_open is not None
+            and p_close is not None
+            and (
+                p_close >= p_open
+                or p_lower_wick >= 0.38
+                or (prev2_low is not None and p_low >= prev2_low)
+            )
+        )
+        engulfs_prior_red = bool(
+            p_open is not None and p_close is not None and p_close < p_open and l_close >= p_open
+        )
+        higher_low_5m = bool(
+            p_low is not None
+            and p_close is not None
+            and l_close > l_open
+            and bar_clv >= 0.50
+            and upper_wick_ratio <= 0.45
+            and l_low >= p_low
+            and l_close > p_close
+            and (prev_bar_stabilized or engulfs_prior_red)
+        )
+        is_two_bar_reversal = False
+        if prev_candle_row is not None and l_close > l_open and bar_clv >= 0.55 and upper_wick_ratio <= 0.42:
+            if p_open and p_high and p_low and p_close:
+                is_bull_engulf = (
+                    p_close <= p_open
+                    and l_close >= p_open
+                    and l_low >= p_low * 0.9985
+                )
+                is_hl_break = l_low > p_low and l_close > p_high
+                is_two_bar_reversal = bool(is_bull_engulf or is_hl_break)
+
+        is_shooting_star = bool(bar_span > 1e-6 and upper_wick_ratio >= 0.50 and bar_clv <= 0.45)
+        is_hammer = bool(bar_span > 1e-6 and lower_wick_ratio >= 0.38 and bar_clv >= 0.50 and upper_wick_ratio <= 0.35)
+        is_solid_bull = bool(l_close > l_open and bar_clv >= 0.55 and upper_wick_ratio <= 0.40)
+        bullish_reversal_bar = bool((is_two_bar_reversal or is_hammer or is_solid_bull) and not is_shooting_star)
+        if is_shooting_star:
+            pattern_5m = "shooting_star"
+        elif is_two_bar_reversal:
+            pattern_5m = "bullish_engulfing"
+        elif is_hammer:
+            pattern_5m = "hammer"
+        elif is_solid_bull:
+            pattern_5m = "solid_bull"
+        elif l_close < l_open and bar_clv <= 0.35:
+            pattern_5m = "bearish"
+        else:
+            pattern_5m = "neutral"
+
+        # Local 5m bar volume ratio vs preceding completed bars (strictly feed-consistent: SIP-vs-SIP or IEX-vs-IEX)
+        bar_vol_ratio_5m: Optional[float] = None
+        if len(completed_today_reg_df) >= 4:
+            vol_col = "Volume"
+            peer_df = completed_today_reg_df.iloc[:-1]
+            if has_feed_tags:
+                if bool(candle_row.get("_is_sip")):
+                    peer_df = peer_df[peer_df["_is_sip"].astype(bool)]
+                elif "_iex_vol" in completed_today_reg_df.columns:
+                    vol_col = "_iex_vol"
+                else:
+                    peer_df = peer_df.iloc[0:0]
+            if not peer_df.empty and vol_col in peer_df.columns:
+                cur_bar_vol = _safe_float(candle_row.get(vol_col)) or 0.0
+                peer_vols = [
+                    float(v)
+                    for v in pd.to_numeric(peer_df[vol_col], errors="coerce").fillna(0.0).tolist()
+                    if v > 0
+                ][-5:]
+                if cur_bar_vol > 0 and len(peer_vols) >= 3:
+                    avg_peer_vol = sum(peer_vols) / len(peer_vols)
+                    if avg_peer_vol > 0:
+                        bar_vol_ratio_5m = round(max(0.05, min(25.0, cur_bar_vol / avg_peer_vol)), 2)
+
+        # Continuous Regular-Session 5m EMA20 & MACD(12, 26, 9) across prior regular days + today's completed bars
+        ema20_5m: Optional[float] = None
+        above_ema20_5m: Optional[bool] = None
+        macd_5m_dif: Optional[float] = None
+        macd_5m_dea: Optional[float] = None
+        macd_5m_hist: Optional[float] = None
+        macd_5m_prev_hist: Optional[float] = None
+        macd_5m_state: Optional[str] = None
+        if not completed_today_reg_df.empty:
+            prior_reg_df = work[
+                (work["_date"] < target_date)
+                & (work["_mod"] >= _REG_OPEN_MIN)
+                & (work["_mod"] < _REG_CLOSE_MIN)
+            ]
+            today_closes_s = pd.to_numeric(completed_today_reg_df["Close"], errors="coerce")
+            if not prior_reg_df.empty:
+                prior_closes_s = pd.to_numeric(prior_reg_df["Close"], errors="coerce")
+                prev_reg_last = _safe_float(prior_closes_s.dropna().iloc[-1]) if not prior_closes_s.dropna().empty else None
+                # Gap-adjust prior regular-session closes to today's opening level when an overnight gap >= 0.8%
+                # occurs, preventing an overnight jump from injecting a fake positive step-impulse into 5m MACD/EMA20
+                # during a continuous Gap-and-Fade selloff.
+                if (
+                    reg_open
+                    and reg_open > 0
+                    and prev_reg_last
+                    and prev_reg_last > 0
+                    and abs(reg_open - prev_reg_last) / prev_reg_last >= 0.008
+                ):
+                    prior_closes_s = prior_closes_s * (reg_open / prev_reg_last)
+                completed_reg_series = pd.concat([prior_closes_s, today_closes_s], axis=0)
+            else:
+                completed_reg_series = today_closes_s
+            reg_closes_5m = completed_reg_series.dropna()
+            if len(reg_closes_5m) >= 15 and reg_price is not None:
+                ema20_raw = float(reg_closes_5m.ewm(span=20, adjust=False).mean().iloc[-1])
+                ema20_5m = round(ema20_raw, 2)
+                above_ema20_5m = bool(reg_price >= ema20_raw)
+            if len(reg_closes_5m) >= 35:
+                ema12_s = reg_closes_5m.ewm(span=12, adjust=False).mean()
+                ema26_s = reg_closes_5m.ewm(span=26, adjust=False).mean()
+                dif_s = ema12_s - ema26_s
+                dea_s = dif_s.ewm(span=9, adjust=False).mean()
+                hist_s = (dif_s - dea_s) * 2.0
+
+                dif_now = float(dif_s.iloc[-1])
+                dea_now = float(dea_s.iloc[-1])
+                hist_now = float(hist_s.iloc[-1])
+                dif_prev = float(dif_s.iloc[-2])
+                dea_prev = float(dea_s.iloc[-2])
+                hist_prev = float(hist_s.iloc[-2])
+                dif_2ago = float(dif_s.iloc[-3])
+                hist_2ago = float(hist_s.iloc[-3])
+
+                macd_5m_dif = round(dif_now, 4)
+                macd_5m_dea = round(dea_now, 4)
+                macd_5m_hist = round(hist_now, 4)
+                macd_5m_prev_hist = round(hist_prev, 4)
+
+                ref_px = l_close or reg_price or 100.0
+                eps_hist = max(1e-4, ref_px * 0.00008)
+                price_not_falling = p_close is None or l_close >= p_close * 0.9995
+                dif_slope_improving = (dif_now - dif_prev) >= (dif_prev - dif_2ago) - eps_hist * 0.15
+                if dif_now >= dea_now and dif_prev < dea_prev:
+                    macd_5m_state = "golden_cross"
+                elif dif_now >= dea_now:
+                    sharp_one_bar_fade = (
+                        hist_prev > 0
+                        and (hist_prev - hist_now) >= max(eps_hist * 3.0, abs(hist_prev) * 0.30)
+                    )
+                    two_bar_rollover = (
+                        (hist_prev - hist_now) > eps_hist * 0.25
+                        and (hist_2ago - hist_prev) > eps_hist * 0.25
+                        and dif_now < dif_prev
+                    )
+                    if sharp_one_bar_fade or two_bar_rollover:
+                        macd_5m_state = "bullish_fading"
+                    else:
+                        macd_5m_state = "bullish"
+                elif (
+                    hist_now > hist_prev + eps_hist * 0.20
+                    and price_not_falling
+                    and dif_slope_improving
+                ):
+                    macd_5m_state = "converging_up"
+                elif hist_now >= hist_prev - eps_hist * 0.20:
+                    macd_5m_state = "stabilizing"
+                else:
+                    macd_5m_state = "bearish_accelerating"
+
+        if now_mod_for_reg is not None and now_mod_for_reg >= _REG_OPEN_MIN:
+            if now_mod_for_reg >= _REG_CLOSE_MIN:
+                elapsed_mins_open = _REG_CLOSE_MIN - _REG_OPEN_MIN
+            else:
+                elapsed_mins_open = max(1, now_mod_for_reg - _REG_OPEN_MIN)
+        else:
+            elapsed_mins_open = max(5, reg_cutoff - _REG_OPEN_MIN + 5)
+
+        # Intraday Close Quality (CLV) & Gap-Retention / Gap-and-Fade diagnostics
+        reg_span = (reg_high - reg_low) if (reg_high is not None and reg_low is not None) else 0.0
+        regular_clv = (
+            round(max(0.0, min(1.0, (reg_price - reg_low) / reg_span)), 3)
+            if (reg_price is not None and reg_low is not None and reg_span > 1e-6)
+            else None
+        )
+        opening_gap_pct = (
+            round((reg_open - resolved_prev_close) / resolved_prev_close * 100.0, 2)
+            if (reg_open and resolved_prev_close and resolved_prev_close > 0)
+            else None
+        )
+        open_to_close_pct = (
+            round((reg_price - reg_open) / reg_open * 100.0, 2)
+            if (reg_price and reg_open and reg_open > 0)
+            else None
+        )
+        above_reg_vwap = (
+            bool(reg_price >= reg_vwap)
+            if (reg_price is not None and reg_vwap is not None)
+            else None
+        )
+        is_gap_and_fade = bool(
+            opening_gap_pct is not None
+            and opening_gap_pct >= 1.2
+            and open_to_close_pct is not None
+            and open_to_close_pct <= -0.8
+            and (above_reg_vwap is False or (regular_clv is not None and regular_clv <= 0.30))
         )
 
         payload.update(
@@ -476,19 +759,40 @@ def analyze_us_intraday_bars(
                 "regular_low": _round_opt(reg_low, 2),
                 "regular_volume": int(round(reg_vol)),
                 "regular_change_pct": reg_change_pct,
+                "opening_gap_pct": opening_gap_pct,
+                "open_to_close_pct": open_to_close_pct,
+                "regular_clv": regular_clv,
+                "is_gap_and_fade": is_gap_and_fade,
                 "intraday_vwap": reg_vwap,
-                "above_intraday_vwap": (
-                    bool(reg_price >= reg_vwap)
-                    if (reg_price is not None and reg_vwap is not None)
-                    else None
-                ),
+                "above_intraday_vwap": above_reg_vwap,
                 "intraday_rvol": reg_rvol,
                 "orb_high": _round_opt(orb_high, 2),
                 "orb_low": _round_opt(orb_low, 2),
                 "return_15m_pct": return_15m_pct,
-                "minutes_since_open": max(5, reg_cutoff - _REG_OPEN_MIN + 5),
+                "minutes_since_open": elapsed_mins_open,
+                "completed_regular_bars": completed_regular_bars,
+                "tail_bar_is_partial": tail_is_partial,
+                "completed_regular_low": _round_opt(comp_reg_low, 2),
+                "last_completed_bar_close": _round_opt(l_close, 2),
+                "last_completed_bar_low": _round_opt(l_low, 2),
+                "live_bar_is_red": live_bar_is_red,
+                "live_bar_upper_wick_ratio": live_upper_wick_ratio,
+                "live_bar_clv": live_bar_clv,
                 "last_bar_is_green": bool(l_close >= l_open),
                 "last_bar_lower_wick_ratio": lower_wick_ratio,
+                "last_bar_upper_wick_ratio": upper_wick_ratio,
+                "last_bar_clv": bar_clv,
+                "last_bar_higher_low": higher_low_5m,
+                "last_bar_bullish_reversal": bullish_reversal_bar,
+                "last_bar_pattern_5m": pattern_5m,
+                "last_bar_vol_ratio_5m": bar_vol_ratio_5m,
+                "ema20_5m": ema20_5m,
+                "above_ema20_5m": above_ema20_5m,
+                "macd_5m_dif": macd_5m_dif,
+                "macd_5m_dea": macd_5m_dea,
+                "macd_5m_hist": macd_5m_hist,
+                "macd_5m_prev_hist": macd_5m_prev_hist,
+                "macd_5m_state": macd_5m_state,
                 "regular_last_time_et": reg_df.index[-1].strftime("%H:%M"),
             }
         )

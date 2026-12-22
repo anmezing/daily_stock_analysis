@@ -533,15 +533,61 @@ class StockAnalysisPipeline:
             market_regime: Dict[str, Any] = {}
             try:
                 if market in ("us", "hk"):
+                    # Fetch ~380 calendar days (~260 trading bars) so SPY/2800.HK MA200 is available immediately
                     self.benchmark_service.ensure(
                         market,
-                        analysis_date - timedelta(days=120),
+                        analysis_date - timedelta(days=380),
                         analysis_date,
                     )
             except Exception as exc:
                 logger.debug("[%s] 基准数据补齐失败: %s", code, exc)
             try:
-                market_regime = self.benchmark_service.snapshot(market, analysis_date)
+                live_bench_price = None
+                if market == "us" and isinstance(us_macro_context, dict):
+                    bench_sym = (self.benchmark_service.code_for("us") or "SPY").upper()
+                    idx_map = us_macro_context.get("indices") if isinstance(us_macro_context.get("indices"), dict) else {}
+                    bench_info = idx_map.get(bench_sym) if isinstance(idx_map.get(bench_sym), dict) else {}
+                    live_bench_price = bench_info.get("price")
+                market_regime = self.benchmark_service.snapshot(
+                    market,
+                    analysis_date,
+                    live_price=live_bench_price,
+                )
+                # Reconcile MarketThemesService SPY risk_on when its cached daily bar lagged behind live SPY
+                # (strictly require ma200 is not None so <200-bar partial caches never clobber 1y themes)
+                if (
+                    market == "us"
+                    and isinstance(market_themes, dict)
+                    and market_themes.get("status") in ("ok", "partial")
+                    and market_regime.get("ma200") is not None
+                ):
+                    live_spy_ok = bool(market_regime.get("above_ma200")) and (
+                        market_regime.get("above_ma50") is not False
+                    )
+                    if live_spy_ok != bool(market_themes.get("risk_on")):
+                        market_themes = dict(market_themes)
+                        market_themes["risk_on"] = live_spy_ok
+                        old_summary = str(market_themes.get("summary") or "")
+                        if old_summary:
+                            if live_spy_ok:
+                                market_themes["summary"] = old_summary.replace(
+                                    "risk-off / 震荡（指数未同时站上 MA50 与 MA200）",
+                                    "risk-on（指数在 MA50/MA200 上方）",
+                                )
+                            else:
+                                market_themes["summary"] = old_summary.replace(
+                                    "risk-on（指数在 MA50/MA200 上方）",
+                                    "risk-off / 震荡（指数未同时站上 MA50 与 MA200）",
+                                )
+                        new_benches = []
+                        for brow in market_themes.get("benchmarks") or []:
+                            if isinstance(brow, dict) and str(brow.get("symbol") or "").upper() == "SPY":
+                                brow = dict(brow)
+                                brow["above_ma200"] = bool(market_regime.get("above_ma200"))
+                                if market_regime.get("above_ma50") is not None:
+                                    brow["above_ma50"] = bool(market_regime.get("above_ma50"))
+                            new_benches.append(brow)
+                        market_themes["benchmarks"] = new_benches
             except Exception as exc:
                 logger.debug("[%s] 基准状态获取失败: %s", code, exc)
 
@@ -1532,6 +1578,10 @@ class StockAnalysisPipeline:
                     prev_yesterday=agent_analysis_context.get("yesterday") if isinstance(agent_analysis_context.get("yesterday"), dict) else {},
                     orig_date_iso=agent_orig_date,
                 )
+            agent_analysis_context["market"] = market_for_code or "cn"
+            agent_analysis_context["market_session"] = effective_session
+            agent_analysis_context["before_regular_open"] = initial_context["before_regular_open"]
+            agent_analysis_context["is_intraday"] = effective_session == "trading"
             if isinstance(extended_session, dict) and extended_session:
                 agent_analysis_context["extended_session"] = extended_session
                 initial_context["extended_session"] = extended_session
@@ -1539,6 +1589,7 @@ class StockAnalysisPipeline:
                 agent_analysis_context["options_positioning"] = options_positioning
                 initial_context["options_positioning"] = options_positioning
             if isinstance(us_macro_context, dict) and us_macro_context:
+                agent_analysis_context["us_macro_context"] = us_macro_context
                 initial_context["us_macro_context"] = us_macro_context
             if isinstance(position_context, dict) and position_context:
                 agent_analysis_context["position_context"] = position_context
@@ -1547,19 +1598,24 @@ class StockAnalysisPipeline:
                 initial_context["institutional_signals"] = institutional_signals
             if isinstance(social_sentiment, dict) and social_sentiment:
                 initial_context["social_sentiment"] = social_sentiment
-            initial_context["money_flow"] = compute_daily_money_flow(
+            computed_flow = compute_daily_money_flow(
                 agent_analysis_context.get("history") or []
             )
+            agent_analysis_context["money_flow"] = computed_flow
+            initial_context["money_flow"] = computed_flow
             trade_plan_reference = self._build_trade_plan_reference(
                 code, trend_result, agent_eff_quote, context=agent_analysis_context
             )
             initial_context["trade_plan_reference"] = trade_plan_reference
-            initial_context["relative_strength"] = self._compute_relative_strength(
+            computed_rs = self._compute_relative_strength(
                 agent_analysis_context, agent_eff_quote, market_regime
             )
+            agent_analysis_context["relative_strength"] = computed_rs
+            initial_context["relative_strength"] = computed_rs
             if isinstance(market_themes, dict) and market_themes:
                 initial_context["market_themes"] = market_themes
             if isinstance(market_regime, dict) and market_regime:
+                agent_analysis_context["market_regime"] = market_regime
                 initial_context["market_regime"] = market_regime
             if isinstance(market_context, dict) and market_context:
                 initial_context["market_context"] = market_context
@@ -1630,6 +1686,16 @@ class StockAnalysisPipeline:
                 result.market_themes = market_themes if isinstance(market_themes, dict) else None
                 # 模型漏掉的入场/止损/卖出条件用规则计划补齐，保证报告和回测都有可执行点位
                 if result.success:
+                    if market_for_code == "us" and getattr(result, "parse_mode", "structured") == "structured":
+                        from src.analyzer import GeminiAnalyzer
+
+                        agent_quant = GeminiAnalyzer._compute_us_quant_anchor(agent_analysis_context)
+                        if agent_quant:
+                            GeminiAnalyzer._apply_us_quant_anchor_guardrail(
+                                result,
+                                agent_quant,
+                                has_position=known_has_pos,
+                            )
                     apply_trade_plan_fallback(result, trade_plan_reference)
             # Agent weak integrity: placeholder fill only, no LLM retry
             # 只有拿到模型结论时才做完整性补全：失败结果本来就不入库，
@@ -2599,10 +2665,24 @@ class StockAnalysisPipeline:
         results: List[AnalysisResult],
         report_type: ReportType = ReportType.SIMPLE,
     ) -> None:
-        """保存分析报告到本地文件（与通知推送解耦）"""
+        """保存分析报告到本地文件（与通知推送解耦；美股按盘前/盘后拆分归档避免覆盖）"""
         try:
             report = self._generate_aggregate_report(results, report_type)
-            filepath = self.notifier.save_report_to_file(report)
+            codes = [getattr(r, "code", "") for r in (results or []) if getattr(r, "code", "")]
+            is_us_only = bool(codes) and all((get_market_for_stock(c) or "") == "us" for c in codes)
+            if is_us_only:
+                us_session = get_market_session("us")
+                us_today = get_market_today("us")
+                us_date_str = us_today.strftime("%Y%m%d")
+                if self._is_before_regular_open("us", us_today, us_session):
+                    suffix = "_pre"
+                elif us_session == "trading":
+                    suffix = "_intraday"
+                else:
+                    suffix = "_post"
+                filepath = self.notifier.save_report_to_file(report, f"report_{us_date_str}{suffix}.md")
+            else:
+                filepath = self.notifier.save_report_to_file(report)
             logger.info(f"决策仪表盘日报已保存: {filepath}")
         except Exception as e:
             logger.error(f"保存本地报告失败: {e}")

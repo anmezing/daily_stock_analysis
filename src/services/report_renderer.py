@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from src.analyzer import AnalysisResult, get_result_signal_level
 from src.config import get_config
+from src.report_language import get_market_snapshot_labels
 
 logger = logging.getLogger(__name__)
 
@@ -219,6 +220,8 @@ def render(
             loader=FileSystemLoader(str(templates_dir)),
             autoescape=select_autoescape(default=False),
         )
+        # Globals stay visible inside macros imported without context (e.g. _macros.j2)
+        env.globals["market_snapshot_labels"] = get_market_snapshot_labels
         template = env.get_template(template_name)
         return template.render(**context)
     except Exception as e:

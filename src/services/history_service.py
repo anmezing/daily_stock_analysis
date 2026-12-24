@@ -17,6 +17,7 @@ from typing import Optional, Dict, Any, List, Tuple, TYPE_CHECKING
 
 from src.storage import DatabaseManager
 from src.core.trade_plan import render_trade_plan_lines
+from src.report_language import get_market_snapshot_labels
 from src.utils.data_processing import normalize_model_used, parse_json_field
 
 if TYPE_CHECKING:
@@ -841,8 +842,10 @@ class HistoryService:
         if not snapshot:
             return
 
+        labels = get_market_snapshot_labels(snapshot)
+        columns = labels["columns"]
         lines.extend([
-            "### 📈 行情快照",
+            f"### {labels['history_heading']}",
             "",
             "| 指标 | 数值 |",
             "|------|------|",
@@ -861,16 +864,28 @@ class HistoryService:
 
         # Other metrics
         metrics = [
-            ("开盘价", "open", ".2f"),
-            ("最高价", "high", ".2f"),
-            ("最低价", "low", ".2f"),
-            ("成交量", "volume", ",.0f"),
-            ("成交额", "amount", ",.0f"),
+            (f"{columns['open']}价", "open", ".2f"),
+            (f"{columns['high']}价", "high", ".2f"),
+            (f"{columns['low']}价", "low", ".2f"),
+            (columns["volume"], "volume", ",.0f"),
+            (columns["amount"], "amount", ",.0f"),
         ]
         for label, key, fmt in metrics:
             value = snapshot.get(key)
             if value is not None:
                 formatted = HistoryService._safe_format_number(value, fmt)
                 lines.append(f"| {label} | {formatted} |")
+
+        prev = snapshot.get('prev_session')
+        if isinstance(prev, dict) and labels["prev_heading"]:
+            lines.append(
+                f"| {labels['prev_heading']} 开/高/低/收 | "
+                f"{prev.get('open', 'N/A')} / {prev.get('high', 'N/A')} / "
+                f"{prev.get('low', 'N/A')} / {prev.get('close', 'N/A')} |"
+            )
+            if labels["prev_note"]:
+                lines.append(f"| 注 | {labels['prev_note']} |")
+        elif labels["prev_warning"]:
+            lines.append(f"| ⚠️ 上一交易日日线 | {labels['prev_warning']} |")
 
         lines.extend(["", "---", ""])

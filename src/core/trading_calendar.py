@@ -124,6 +124,12 @@ def is_market_open(market: str, check_date: date) -> bool:
         return True
 
 
+def has_exchange_calendar() -> bool:
+    """True when exchange-calendars is installed, i.e. ``is_market_open`` reflects real holidays
+    instead of failing open."""
+    return _XCALS_AVAILABLE
+
+
 def count_trading_sessions(start: date, end: date, market: str = "us") -> int:
     """Count trading sessions in ``(start, end]`` for the given market.
 

@@ -1,10 +1,10 @@
 {# Shared macros for report templates #}
 {% macro market_snapshot(result) %}
 {% set snapshot = result.market_snapshot if result.market_snapshot else {} %}
-{% if snapshot %}
-### 📈 当日行情
+{% if snapshot %}{% set lb = market_snapshot_labels(snapshot) if market_snapshot_labels is defined else {'heading': '📈 当日行情', 'header_row': '| 收盘 | 昨收 | 开盘 | 最高 | 最低 | 涨跌幅 | 涨跌额 | 振幅 | 成交量 | 成交额 |', 'prev_heading': ''} %}
+### {{ lb.heading }}
 
-| 收盘 | 昨收 | 开盘 | 最高 | 最低 | 涨跌幅 | 涨跌额 | 振幅 | 成交量 | 成交额 |
+{{ lb.header_row }}
 |------|------|------|------|------|-------|-------|------|--------|--------|
 | {{ snapshot.get('close', 'N/A') }} | {{ snapshot.get('prev_close', 'N/A') }} | {{ snapshot.get('open', 'N/A') }} | {{ snapshot.get('high', 'N/A') }} | {{ snapshot.get('low', 'N/A') }} | {{ snapshot.get('pct_chg', 'N/A') }} | {{ snapshot.get('change_amount', 'N/A') }} | {{ snapshot.get('amplitude', 'N/A') }} | {{ snapshot.get('volume', 'N/A') }} | {{ snapshot.get('amount', 'N/A') }} |
 {% if snapshot.get('price') %}
@@ -12,7 +12,17 @@
 | 当前价 | 量比 | 换手率 | 行情来源 |
 |-------|------|--------|----------|
 | {{ snapshot.get('price', 'N/A') }} | {{ snapshot.get('volume_ratio', 'N/A') }} | {{ snapshot.get('turnover_rate', 'N/A') }} | {{ display_source(snapshot.get('source', 'N/A')) if display_source is defined else snapshot.get('source', 'N/A') }} |
-{% endif %}
+{% endif %}{% set prev = snapshot.get('prev_session') %}{% if prev and lb.prev_heading %}
+
+**{{ lb.prev_heading }}**
+
+| 开盘 | 最高 | 最低 | 收盘 | 成交量 |
+|------|------|------|------|--------|
+| {{ prev.get('open', 'N/A') }} | {{ prev.get('high', 'N/A') }} | {{ prev.get('low', 'N/A') }} | {{ prev.get('close', 'N/A') }} | {{ prev.get('volume', 'N/A') }} |{% if lb.prev_note %}
+
+注：{{ lb.prev_note }}{% endif %}{% elif lb.prev_warning %}
+
+⚠️ {{ lb.prev_warning }}{% endif %}
 
 {% endif %}
 {% endmacro %}

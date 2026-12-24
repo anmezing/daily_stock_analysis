@@ -313,6 +313,7 @@ def analyze_us_intraday_bars(
     # Resolve previous regular close from actual prior regular-session 5m bars first,
     # falling back to caller-supplied prev_regular_close only when 5m history lacks prior sessions.
     resolved_prev_close: Optional[float] = None
+    resolved_prev_date: Optional[date] = None
     for d in reversed(sorted(prior_days_map.keys())):
         reg_prev = prior_days_map[d][
             (prior_days_map[d]["_mod"] >= _REG_OPEN_MIN)
@@ -322,6 +323,7 @@ def analyze_us_intraday_bars(
             cand_close = _safe_float(reg_prev["Close"].iloc[-1])
             if cand_close and cand_close > 0:
                 resolved_prev_close = cand_close
+                resolved_prev_date = d
                 break
     if resolved_prev_close is None or resolved_prev_close <= 0:
         resolved_prev_close = _safe_float(prev_regular_close)
@@ -335,6 +337,8 @@ def analyze_us_intraday_bars(
         "status": "ok" if has_any_today else "prev_close_only",
         "session_date": target_date.isoformat(),
         "prev_regular_close": _round_opt(resolved_prev_close, 2),
+        # 仅元数据：前收取自哪个交易日的 5 分钟线（回退到调用方传入的前收时为 None），供展示层校验日线日期
+        "prev_regular_session_date": resolved_prev_date.isoformat() if resolved_prev_date else None,
         "has_premarket": not pre_df.empty,
         "has_regular": not reg_df.empty,
         "has_postmarket": not post_df.empty,

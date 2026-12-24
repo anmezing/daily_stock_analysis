@@ -555,3 +555,85 @@ def get_sentiment_label(score: int, language: Optional[str]) -> str:
     if score >= 20:
         return "悲观"
     return "极度悲观"
+
+
+_SNAPSHOT_COLUMN_KEYS = (
+    "close", "prev_close", "open", "high", "low",
+    "pct_chg", "change_amount", "amplitude", "volume", "amount",
+)
+
+_SNAPSHOT_LABELS_BY_SESSION: Dict[str, Dict[str, str]] = {
+    # 收盘后 / 休市 / 旧历史记录（无 session 字段）：保持原有展示
+    "default": {
+        "close": "收盘", "prev_close": "昨收", "open": "开盘", "high": "最高", "low": "最低",
+        "pct_chg": "涨跌幅", "change_amount": "涨跌额", "amplitude": "振幅",
+        "volume": "成交量", "amount": "成交额",
+    },
+    # 盘前：开高低收与成交量都来自当日盘前时段，不是上一交易日的全天行情
+    "pre_market": {
+        "close": "盘前最新价", "prev_close": "昨收", "open": "盘前开盘", "high": "盘前最高", "low": "盘前最低",
+        "pct_chg": "涨跌幅", "change_amount": "涨跌额", "amplitude": "盘前振幅",
+        "volume": "盘前成交量", "amount": "盘前成交额",
+    },
+    # 盘中：最新成交价不是收盘价，成交量为截至分析时点的累计（半日市 13:00 后时段判定仍为 trading，不写"盘中"）
+    "trading": {
+        "close": "最新价", "prev_close": "昨收", "open": "开盘", "high": "最高", "low": "最低",
+        "pct_chg": "涨跌幅", "change_amount": "涨跌额", "amplitude": "振幅",
+        "volume": "成交量（截至分析时点）", "amount": "成交额（截至分析时点）",
+    },
+}
+
+
+def get_market_snapshot_labels(snapshot: Any) -> Dict[str, Any]:
+    """Return session-aware headings and column labels for the market snapshot table.
+
+    ``snapshot['session']`` is only set for pre-market / intraday analyses whose
+    OHLC comes from the live session (see ``GeminiAnalyzer._build_market_snapshot``).
+    Snapshots without it (post-close analyses and older history records) keep the
+    original "当日行情" labels unchanged.
+    """
+    snap = snapshot if isinstance(snapshot, dict) else {}
+    session = str(snap.get("session") or "").strip()
+    if session not in ("pre_market", "trading"):
+        session = "default"
+    columns = dict(_SNAPSHOT_LABELS_BY_SESSION[session])
+
+    if session == "pre_market":
+        window = str(snap.get("session_window") or "").strip()
+        scope = f"（{window}，截至分析时点）" if window else "（截至分析时点）"
+        heading = f"📈 盘前行情{scope}"
+        history_heading = f"📈 盘前行情快照{scope}"
+    elif session == "trading":
+        # 不写"盘中/尚未收盘"：半日市 13:00 后时段判定仍为 trading
+        heading = "📈 实时行情（截至分析时点）"
+        history_heading = "📈 实时行情快照（截至分析时点）"
+    else:
+        heading = "📈 当日行情"
+        history_heading = "📈 行情快照"
+
+    prev = snap.get("prev_session") if isinstance(snap.get("prev_session"), dict) else None
+    prev_heading = ""
+    prev_note = ""
+    prev_warning = ""
+    if session != "default":
+        if prev:
+            prev_date = str(prev.get("date") or "").strip() or "N/A"
+            prev_heading = f"上一交易日（{prev_date}）日线"
+            prev_note = str(prev.get("note") or "").strip()
+        else:
+            prev_warning = str(snap.get("prev_session_warning") or "").strip()
+            if prev_warning:
+                # "昨收/涨跌额"取自这根未能确认的数据库日线，数值不改，只如实标注
+                columns["prev_close"] = "数据库昨收（未确认）"
+                columns["change_amount"] = "涨跌额（按数据库昨收）"
+
+    return {
+        "session": session,
+        "heading": heading,
+        "history_heading": history_heading,
+        "columns": columns,
+        "header_row": "| " + " | ".join(columns[k] for k in _SNAPSHOT_COLUMN_KEYS) + " |",
+        "prev_heading": prev_heading,
+        "prev_note": prev_note,
+        "prev_warning": prev_warning,
+    }

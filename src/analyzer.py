@@ -16,6 +16,7 @@ import math
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from typing import Callable, Optional, Dict, Any, List, Tuple
 
 try:
@@ -35,7 +36,7 @@ from src.config import Config, get_config, get_api_keys_for_model, extra_litellm
 from src.core.llm_rate_limiter import get_llm_rate_limiter, get_rate_limit_bucket
 from src.core.signal_semantics import infer_signal
 from src.core.trade_plan import TIME_STOP_TRADING_DAYS, apply_trade_plan_fallback, build_trade_plan
-from src.core.trading_calendar import get_market_for_stock
+from src.core.trading_calendar import get_market_for_stock, has_exchange_calendar, is_market_open
 from src.storage import persist_llm_usage
 from src.data.stock_mapping import STOCK_NAME_MAP
 from src.schemas.report_schema import AnalysisReportSchema
@@ -2465,6 +2466,52 @@ class GeminiAnalyzer:
         is_post_close = self._is_post_close_context(context)
         price_label = "最新价（分析时点快照，非收盘价）" if (quote_injected and not is_post_close) else "收盘价"
         volume_label = "成交量（盘中累计，非全天）" if is_intraday else "成交量"
+        quote_section_title = "今日行情"
+        open_label, high_label, low_label = "开盘价", "最高价", "最低价"
+        pct_label, amount_label = "涨跌幅", "成交额"
+        open_text = f"{self._format_price(today.get('open'))} {currency}"
+        high_text = f"{self._format_price(today.get('high'))} {currency}"
+        low_text = f"{self._format_price(today.get('low'))} {currency}"
+        session_note = ""
+        prev_session_block = ""
+        # 美股盘前注入的 today 是当日盘前时段（美东 04:00 起）的开高低与成交量，不是任何交易日的全天行情；
+        # 必须如实标注，否则模型会把稀薄的盘前高低点当成当日关键阻力/支撑。
+        live_view = self._resolve_live_quote_view(context, market)
+        quote_session = live_view["session"]
+        if quote_session == 'pre_market':
+            quote_section_title = "今日盘前行情（常规盘尚未开盘；本表为当日盘前时段数据，非全天行情）"
+            price_label = "盘前最新价（分析时点快照，非收盘价）"
+            open_label, high_label, low_label = "盘前开盘价", "盘前最高价", "盘前最低价"
+            pct_label = "涨跌幅（较前一交易日收盘）"
+            volume_label, amount_label = "盘前成交量", "盘前成交额"
+            missing_text = "N/A（盘前区间缺失，仅有最新价）"
+            session_note = "；「今日盘前行情」表为当日盘前时段数据"
+        elif quote_session == 'trading':
+            # 不写"尚未收盘"：半日市 13:00 后时段判定仍为 trading，只陈述"截至分析时点"这一必然成立的事实
+            quote_section_title = "今日行情（实时快照，截至分析时点）"
+            high_label, low_label = "最高价（截至分析时点）", "最低价（截至分析时点）"
+            missing_text = "N/A（数据源未提供）"
+        if quote_session:
+            if not live_view["open_ok"]:
+                open_text = missing_text
+            if not live_view["high_ok"]:
+                high_text = missing_text
+            if not live_view["low_ok"]:
+                low_text = missing_text
+            prev_bar = live_view["prev"]
+            if prev_bar:
+                prev_session_block = (
+                    f"\n\n### 上一交易日日线（{prev_bar['date']}，{currency}）\n"
+                    "| 开盘 | 最高 | 最低 | 收盘 |\n"
+                    "|------|------|------|------|\n"
+                    f"| {prev_bar['open']} | {prev_bar['high']} | {prev_bar['low']} | {prev_bar['close']} |"
+                )
+                if prev_bar.get("note"):
+                    prev_session_block += f"\n\n> 注：{prev_bar['note']}"
+                if quote_session == 'pre_market':
+                    session_note += "，前一交易日行情见「上一交易日日线」表"
+            elif live_view["prev_warning"]:
+                prev_session_block = f"\n\n> ⚠️ {live_view['prev_warning']}"
         
         # ========== 构建决策仪表盘格式的输入 ==========
         prompt = f"""# 决策仪表盘分析请求
@@ -2495,17 +2542,17 @@ class GeminiAnalyzer:
 
 ## 技术面数据
 
-### 今日行情
+### {quote_section_title}
 | 指标 | 数值 |
 |------|------|
 | **数据日期** | **{self._display_optional(today.get('date'), context.get('date', '未知'))}**（若落后于分析日期，说明数据源未更新，技术指标可能不代表当前市场） |
 | {price_label} | {self._format_price(today.get('close'))} {currency} |
-| 开盘价 | {self._format_price(today.get('open'))} {currency} |
-| 最高价 | {self._format_price(today.get('high'))} {currency} |
-| 最低价 | {self._format_price(today.get('low'))} {currency} |
-| 涨跌幅 | {self._format_percent(today.get('pct_chg'))} |
+| {open_label} | {open_text} |
+| {high_label} | {high_text} |
+| {low_label} | {low_text} |
+| {pct_label} | {self._format_percent(today.get('pct_chg'))} |
 | {volume_label} | {self._format_volume(today.get('volume'), market)} |
-| 成交额 | {self._format_amount(today.get('amount'), currency, market)} |
+| {amount_label} | {self._format_amount(today.get('amount'), currency, market)} |{prev_session_block}
 
 ### 均线系统（关键判断指标）
 | 均线 | 数值 | 说明 |
@@ -2533,7 +2580,7 @@ class GeminiAnalyzer:
             prompt += f"""
 ### 实时行情增强数据
 > **数据时效**：{session_label}
-> 说明：上方行情行若标注为"最新价"，是分析时点的最新成交价，不是当日收盘价；盘中价格还会变化，不要把它当成已确认的收盘/突破。量比已按已开市分钟数归一化；换手率为数据源口径；成交量若标注"盘中累计"则不可与全天均量直接比较。
+> 说明：上方行情行若标注为"最新价"，是分析时点的最新成交价，不是当日收盘价；盘中价格还会变化，不要把它当成已确认的收盘/突破。量比已按已开市分钟数归一化；换手率为数据源口径；成交量若标注"盘中累计"则不可与全天均量直接比较{session_note}。
 
 | 指标 | 数值 | 解读 |
 |------|------|------|
@@ -3678,7 +3725,153 @@ class GeminiAnalyzer:
                 "source": getattr(realtime.get('source'), 'value', realtime.get('source', 'N/A')),
             })
 
+        # 盘前/盘中分析时，pipeline 已用实时报价覆盖 today（盘前为当日盘前时段的开高低收与成交量），
+        # 上一交易日的完整日线在 yesterday 中。标注时段并附上上一交易日常规时段行情，
+        # 避免报告把盘前高低点显示成"当日/昨日"全天行情。收盘后与旧记录不写这些字段，展示保持不变。
+        live_view = self._resolve_live_quote_view(context, market)
+        session = live_view["session"]
+        if session:
+            snapshot["session"] = session
+            # 数据源没给出的开/高/低（pipeline 会用最新价合成占位）一律显示 N/A，不冒充真实区间
+            if not live_view["open_ok"]:
+                snapshot["open"] = "N/A"
+            if not live_view["high_ok"]:
+                snapshot["high"] = "N/A"
+            if not live_view["low_ok"]:
+                snapshot["low"] = "N/A"
+            if not (live_view["high_ok"] and live_view["low_ok"]):
+                snapshot["amplitude"] = "N/A"
+            if session == 'pre_market' and live_view["high_ok"] and live_view["low_ok"]:
+                snapshot["session_window"] = "美东 04:00 起"
+            if live_view["prev"]:
+                snapshot["prev_session"] = live_view["prev"]
+            elif live_view["prev_warning"]:
+                snapshot["prev_session_warning"] = live_view["prev_warning"]
+
         return snapshot
+
+    def _resolve_live_quote_view(self, context: Dict[str, Any], market: str) -> Dict[str, Any]:
+        """美股盘前/盘中注入实时报价时，判定时段、哪些开高低是数据源真实给出的、上一交易日日线是否可信。
+
+        报告表格与喂给大模型的行情表共用这一份判定，保证两边口径一致。
+        非美股、未注入实时报价、收盘后/休市一律返回空 session，展示保持原样。
+        """
+        view: Dict[str, Any] = {
+            "session": "", "open_ok": True, "high_ok": True, "low_ok": True, "prev": None, "prev_warning": "",
+        }
+        if market != "us" or not context.get('quote_injected'):
+            return view
+        session = str(context.get('market_session') or '').strip()
+        if session not in ('pre_market', 'trading'):
+            return view
+        view["session"] = session
+
+        def _positive(value: Any) -> Optional[float]:
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                return None
+            return number if number > 0 and not math.isnan(number) else None
+
+        ext = context.get('extended_session') if isinstance(context.get('extended_session'), dict) else {}
+        # 扩展快照可能是限流冷却期返回的旧缓存：只有其 session_date 等于分析日时，它的盘前区间与前收日期才算今天的
+        analysis_day = str(context.get('date') or '')[:10]
+        ext_is_today = bool(analysis_day) and str(ext.get('session_date') or '')[:10] == analysis_day
+        if session == 'pre_market':
+            # 只有扩展快照给出当日盘前 5 分钟线区间时才是真实盘前开高低；否则 pipeline 用最新价合成 high=low=price
+            has_pm = bool(ext.get('has_premarket')) and ext_is_today
+            view["open_ok"] = has_pm and _positive(ext.get('premarket_open')) is not None
+            view["high_ok"] = has_pm and _positive(ext.get('premarket_high')) is not None
+            view["low_ok"] = has_pm and _positive(ext.get('premarket_low')) is not None
+        else:
+            flags = context.get('quote_ohlc_available')
+            if isinstance(flags, dict):
+                view["open_ok"] = bool(flags.get('open'))
+                view["high_ok"] = bool(flags.get('high'))
+                view["low_ok"] = bool(flags.get('low'))
+
+        yesterday = context.get('yesterday')
+        bar = self._build_prev_session_snapshot(yesterday, market)
+        if not bar:
+            return view
+
+        # 是否展示只看日期：上一交易日取「扩展快照前收所在交易日」与「交易所日历推算」中较新者。
+        # 两者都不可用（如未装 exchange-calendars 且扩展快照缺失）时照常展示，但注明未能校验，绝不凭猜测隐藏。
+        candidates: List[str] = []
+        ref_date = str(ext.get('prev_regular_session_date') or '')[:10]
+        if ext_is_today and len(ref_date) == 10:
+            candidates.append(ref_date)
+        calendar_checked = False
+        if has_exchange_calendar():
+            cal_expected = self._expected_prev_us_session(context.get('date'))
+            if cal_expected:
+                candidates.append(cal_expected)
+                calendar_checked = True
+        expected = max(candidates) if candidates else None
+        if expected and not calendar_checked and expected < bar["date"] < analysis_day:
+            # 仅凭扩展快照推断、且数据库日线比它更新：快照前收所在日可能偏旧（如冷门股前一交易日缺 5 分钟线），
+            # 不能据此隐藏，按"未能校验"处理
+            expected = None
+        if expected and bar["date"] != expected:
+            view["prev_warning"] = (
+                f"数据库最近日线为 {bar['date']}，上一交易日应为 {expected}，已不展示上一交易日日线；"
+                "昨收与均线等技术指标可能滞后"
+            )
+            return view
+
+        notes: List[str] = []
+        if not expected:
+            notes.append("未能校验该日线是否为上一交易日")
+        ref_close = _positive(ext.get('prev_regular_close'))
+        bar_close = _positive(yesterday.get('close')) if isinstance(yesterday, dict) else None
+        if ref_close is not None and bar_close is not None:
+            diff_pct = (bar_close - ref_close) / ref_close * 100.0
+            # IEX/SIP 口径差通常只有几个基点（如 154.91 vs 154.94）；更大的差异只提示，不隐藏
+            if abs(diff_pct) > 0.3:
+                notes.append(f"收盘价与行情源前收 {ref_close:.2f} 相差 {diff_pct:+.2f}%（可能为收盘竞价或复权口径差）")
+        if notes:
+            bar = {**bar, "note": "；".join(notes)}
+        view["prev"] = bar
+        return view
+
+    @staticmethod
+    def _expected_prev_us_session(analysis_date: Any) -> Optional[str]:
+        """分析日之前最近一个美股交易日（ISO）；无法解析时返回 None。"""
+        try:
+            current = date.fromisoformat(str(analysis_date)[:10])
+        except (TypeError, ValueError):
+            return None
+        candidate = current
+        for _ in range(10):
+            candidate = candidate - timedelta(days=1)
+            if candidate.weekday() >= 5:
+                continue
+            if is_market_open("us", candidate):
+                return candidate.isoformat()
+        return None
+
+    def _build_prev_session_snapshot(self, yesterday: Any, market: str) -> Optional[Dict[str, Any]]:
+        """上一交易日日线 OHLC（展示用）；数据不完整时返回 None，不做任何推断补齐。"""
+        if not isinstance(yesterday, dict):
+            return None
+        if any(yesterday.get(key) is None for key in ('open', 'high', 'low', 'close')):
+            return None
+        raw_date = yesterday.get('date')
+        volume = yesterday.get('volume')
+        try:
+            volume = float(volume) if volume is not None else None
+            if volume is not None and math.isnan(volume):
+                volume = None
+        except (TypeError, ValueError):
+            volume = None
+        return {
+            "date": str(raw_date)[:10] if raw_date else "N/A",
+            "open": self._format_price(yesterday.get('open')),
+            "high": self._format_price(yesterday.get('high')),
+            "low": self._format_price(yesterday.get('low')),
+            "close": self._format_price(yesterday.get('close')),
+            "volume": self._format_volume(volume, market),
+        }
 
     def _check_content_integrity(self, result: AnalysisResult) -> Tuple[bool, List[str]]:
         """Delegate to module-level check_content_integrity."""

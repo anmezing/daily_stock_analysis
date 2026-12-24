@@ -23,6 +23,7 @@ from src.config import get_config
 from src.analyzer import AnalysisResult, get_result_signal_level
 from src.core.trade_plan import render_trade_plan_lines
 from src.enums import ReportType
+from src.report_language import get_market_snapshot_labels
 from bot.models import BotMessage
 from src.utils.data_processing import normalize_model_used
 from src.notification_sender import (
@@ -1660,10 +1661,11 @@ class NotificationService(
         if not snapshot:
             return
 
+        labels = get_market_snapshot_labels(snapshot)
         lines.extend([
-            "### 📈 当日行情",
+            f"### {labels['heading']}",
             "",
-            "| 收盘 | 昨收 | 开盘 | 最高 | 最低 | 涨跌幅 | 涨跌额 | 振幅 | 成交量 | 成交额 |",
+            labels["header_row"],
             "|------|------|------|------|------|-------|-------|------|--------|--------|",
             f"| {snapshot.get('close', 'N/A')} | {snapshot.get('prev_close', 'N/A')} | "
             f"{snapshot.get('open', 'N/A')} | {snapshot.get('high', 'N/A')} | "
@@ -1682,6 +1684,22 @@ class NotificationService(
                 f"| {snapshot.get('price', 'N/A')} | {snapshot.get('volume_ratio', 'N/A')} | "
                 f"{snapshot.get('turnover_rate', 'N/A')} | {display_source} |",
             ])
+
+        prev = snapshot.get('prev_session')
+        if isinstance(prev, dict) and labels["prev_heading"]:
+            lines.extend([
+                "",
+                f"**{labels['prev_heading']}**",
+                "",
+                "| 开盘 | 最高 | 最低 | 收盘 | 成交量 |",
+                "|------|------|------|------|--------|",
+                f"| {prev.get('open', 'N/A')} | {prev.get('high', 'N/A')} | {prev.get('low', 'N/A')} | "
+                f"{prev.get('close', 'N/A')} | {prev.get('volume', 'N/A')} |",
+            ])
+            if labels["prev_note"]:
+                lines.extend(["", f"注：{labels['prev_note']}"])
+        elif labels["prev_warning"]:
+            lines.extend(["", f"⚠️ {labels['prev_warning']}"])
 
         lines.append("")
 

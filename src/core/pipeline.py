@@ -1085,6 +1085,18 @@ class StockAnalysisPipeline:
                             realtime_today[k] = v
                 enhanced['today'] = realtime_today
                 enhanced['quote_injected'] = True
+                # 仅标记：开/高/低是否由数据源真实给出（缺失时上面用最新价/昨收合成占位），供展示层标 N/A，不改任何数值
+                open_is_real = bool(raw_open is not None and raw_open > 0)
+                # 高/低只有在最终取值来自真实数据（数据源高低点、最新价或真实开盘价）时才算可用；
+                # 若被用昨收合成的开盘价顶替，则同样视为数据源未提供
+                real_anchors = [float(price)] + ([float(raw_open)] if open_is_real else [])
+                high_is_real = bool(raw_high is not None and raw_high > 0) and any(
+                    abs(high_p - a) < 1e-9 for a in real_anchors + [float(raw_high)]
+                )
+                low_is_real = bool(raw_low is not None and raw_low > 0) and any(
+                    abs(low_p - a) < 1e-9 for a in real_anchors + [float(raw_low)]
+                )
+                enhanced['quote_ohlc_available'] = {'open': open_is_real, 'high': high_is_real, 'low': low_is_real}
                 enhanced['ma_status'] = self._compute_ma_status(
                     price, trend_result.ma5, trend_result.ma10, trend_result.ma20
                 )

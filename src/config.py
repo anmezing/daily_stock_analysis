@@ -604,6 +604,7 @@ class Config:
     intraday_anomaly_pct: float = 3.0  # 15-minute move (%) threshold to trigger intraday emergency AI diagnosis
     afterhours_earnings_sentinel_enabled: bool = True  # Enable 16:05–17:30 ET earnings & >=4% post-market shock flash
     weekly_review_enabled: bool = True  # Enable Saturday >=09:00 ET automatic weekly position & backtest review
+    signal_ledger_enabled: bool = True  # Record every US intraday-sentinel alert into sentinel_alert_log (record-only)
     alpaca_api_key: Optional[str] = None  # Optional Alpaca Markets free IEX real-time 5m bars hot-standby key
     alpaca_api_secret: Optional[str] = None  # Optional Alpaca Markets API secret
     fred_api_key: Optional[str] = None  # Optional St. Louis Fed FRED API key for CPI/NFP/PCE release calendar & yield spread
@@ -1338,6 +1339,7 @@ class Config:
             ),
             afterhours_earnings_sentinel_enabled=os.getenv('AFTERHOURS_EARNINGS_SENTINEL_ENABLED', 'true').lower() in ('true', '1', 'yes'),
             weekly_review_enabled=os.getenv('WEEKLY_REVIEW_ENABLED', 'true').lower() in ('true', '1', 'yes'),
+            signal_ledger_enabled=os.getenv('SIGNAL_LEDGER_ENABLED', 'true').lower() in ('true', '1', 'yes'),
             alpaca_api_key=(os.getenv('ALPACA_API_KEY') or '').strip() or None,
             alpaca_api_secret=(os.getenv('ALPACA_API_SECRET') or '').strip() or None,
             fred_api_key=(os.getenv('FRED_API_KEY') or '').strip() or None,
@@ -2065,6 +2067,8 @@ class Config:
             self.afterhours_earnings_sentinel_enabled = str(vals.get("AFTERHOURS_EARNINGS_SENTINEL_ENABLED") or "true").strip().lower() in ("true", "1", "yes")
         if "WEEKLY_REVIEW_ENABLED" in vals:
             self.weekly_review_enabled = str(vals.get("WEEKLY_REVIEW_ENABLED") or "true").strip().lower() in ("true", "1", "yes")
+        if "SIGNAL_LEDGER_ENABLED" in vals:
+            self.signal_ledger_enabled = str(vals.get("SIGNAL_LEDGER_ENABLED") or "true").strip().lower() in ("true", "1", "yes")
         if "ALPACA_API_KEY" in vals:
             self.alpaca_api_key = str(vals.get("ALPACA_API_KEY") or "").strip() or None
         if "ALPACA_API_SECRET" in vals:

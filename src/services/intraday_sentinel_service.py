@@ -48,6 +48,7 @@ from src.core.trading_calendar import (
     is_market_open,
 )
 from src.notification_sender.telegram_sender import escape_telegram_markdown_v1
+from src.services import signal_ledger_service as signal_ledger
 from src.services.position_tracker_service import PositionTrackerService, get_position_tracker
 
 logger = logging.getLogger(__name__)
@@ -493,6 +494,12 @@ class IntradaySentinelService:
             "registered_ts": round(time.time(), 3),
             "updated_at": now_ny.isoformat(),
         }
+        # Signal ledger passive fields: which entry levels came from this analysis, and which analysis
+        entry["level_origin"] = {
+            "breakout_buy": "analysis" if entry["breakout_buy"] else "none",
+            "pullback": "analysis" if (entry["pullback_buy_low"] and entry["pullback_buy_high"]) else "none",
+        }
+        entry["source_query_id"] = getattr(result, "query_id", None)
 
         with _SENTINEL_LOCK:
             state = self._load_state(trading_day=trading_day)
@@ -719,6 +726,8 @@ class IntradaySentinelService:
                 prev_stopped_out = bool(watch.get("stopped_out_today"))
                 prev_for_next = bool(watch.get("for_next_session"))
                 prev_reg_ts = _safe_float(watch.get("registered_ts"))
+                prev_query_id = watch.get("source_query_id")
+                prev_level_origin = watch.get("level_origin") if isinstance(watch.get("level_origin"), dict) else {}
 
                 realized_pct = _safe_float(position.get("realized_pnl_pct"))
                 filled_p = _safe_float(position.get("filled_price"))
@@ -749,6 +758,21 @@ class IntradaySentinelService:
                     watch["for_next_session"] = True
                 if prev_reg_ts is not None:
                     watch["registered_ts"] = prev_reg_ts
+                # Signal ledger passive fields: restored levels keep their origin, the rest are now rule-based
+                watch["level_origin"] = {
+                    "breakout_buy": (
+                        str(prev_level_origin.get("breakout_buy") or "unknown")
+                        if (prev_bo and prev_bo > 0)
+                        else "bootstrap"
+                    ),
+                    "pullback": (
+                        str(prev_level_origin.get("pullback") or "unknown")
+                        if (prev_pb_l and prev_pb_h and 0 < prev_pb_l <= prev_pb_h)
+                        else "bootstrap"
+                    ),
+                }
+                if prev_query_id:
+                    watch["source_query_id"] = prev_query_id
                 if prev_invalidated and not prev_for_next:
                     watch["pullback_invalidated"] = True
                 if prev_stopped_out and not prev_for_next:
@@ -947,6 +971,7 @@ class IntradaySentinelService:
                 live_positions=live_positions,
                 trading_day=trading_day,
                 now_ts=time.time(),
+                now_et=current_et,
             )
 
         macro_ctx = self.fetcher.get_us_macro_and_index_context()
@@ -979,6 +1004,7 @@ class IntradaySentinelService:
             return []
 
         triggered_events: List[Dict[str, Any]] = []
+        ledger_round: Dict[str, Any] = {}  # shared by every symbol of this sweep (signal ledger)
 
         for sym, snap in snapshots.items():
             price = float(snap["regular_price"])
@@ -989,6 +1015,10 @@ class IntradaySentinelService:
                 if not isinstance(watch, dict) or not watch:
                     watch = self._bootstrap_watch_entry(sym, snap=snap, position=pos)
                     state["watches"][sym] = watch
+
+                # Signal ledger: plan in force before this round's evaluation (passive copy, never raises)
+                ledger_watch_before = signal_ledger.snapshot(watch)
+                ledger_trail_before = signal_ledger.snapshot((state.get("position_trails") or {}).get(sym))
 
                 events = self._evaluate_symbol(
                     sym=sym,
@@ -1009,9 +1039,27 @@ class IntradaySentinelService:
                 )
                 self._save_state(state)
 
+            if events:
+                signal_ledger.annotate_events(
+                    events,
+                    trading_day=trading_day,
+                    triggered_at=current_et,
+                    watch_before=ledger_watch_before,
+                    trail_before=ledger_trail_before,
+                    extra_details={
+                        "reg_high": snap.get("regular_high"),
+                        "reg_low": snap.get("regular_low"),
+                        "intraday_vwap": snap.get("intraday_vwap"),
+                        "intraday_rvol": snap.get("intraday_rvol"),
+                        "macro_banner": macro_high_risk_banner or None,
+                    },
+                )
+
             for ev in events:
                 self._dispatch_alert(ev)
                 triggered_events.append(ev)
+            if events:
+                signal_ledger.record_sentinel_alerts(events, ledger_round)
 
         return triggered_events
 
@@ -1170,7 +1218,10 @@ class IntradaySentinelService:
                         f"• 盘中资金：{vwap_note}\n"
                         f"• 建议动作：趋势走弱已触发移动锁利保护，建议果断止盈落袋或至少减半仓，绝不把到手利润吐回！"
                     )
-                    events.append(self._build_event(sym, "trailing_profit_exit", price, msg, buttons_mode="holding_trim"))
+                    events.append(self._build_event(
+                        sym, "trailing_profit_exit", price, msg, buttons_mode="holding_trim",
+                        details={"shown_stop": hard_stop, "avg_cost": avg_cost, "peak_price": peak_p},
+                    ))
                 else:
                     msg = (
                         f"🔴 *【盘中止损警报】* {name} ({safe_sym})\n"
@@ -1179,7 +1230,10 @@ class IntradaySentinelService:
                         f"• 盘中资金：{vwap_note}\n"
                         f"• 建议动作：严格执行纪律减仓或止损离场，点击下方按钮同步持仓状态"
                     )
-                    events.append(self._build_event(sym, "hard_stop", price, msg, buttons_mode="holding_exit"))
+                    events.append(self._build_event(
+                        sym, "hard_stop", price, msg, buttons_mode="holding_exit",
+                        details={"shown_stop": hard_stop, "avg_cost": avg_cost},
+                    ))
                 return events
 
             # Update multi-day high-water mark after confirming floor wasn't breached
@@ -1213,7 +1267,11 @@ class IntradaySentinelService:
                             f"• 移动止盈线已自动跟随上移至 *${cand_stop:.2f}*（至少锁定 *{locked_pct:+.2f}%* 实盘利润）\n"
                             f"• 操作指引：不破 ${cand_stop:.2f} 继续安心拿住吃满主升浪！"
                         )
-                        events.append(self._build_event(sym, "trailing_stop_up", price, msg, buttons_mode="holding_trim"))
+                        events.append(self._build_event(
+                            sym, "trailing_stop_up", price, msg, buttons_mode="holding_trim",
+                            details={"shown_stop": cand_stop, "peak_price": highest_price, "avg_cost": avg_cost},
+                            sub_kind="tier3",
+                        ))
             elif tp1 and price >= tp1 and pnl_pct >= 1.0 and f"{sym}:take_profit_1" not in alerts_sent:
                 alerts_sent[f"{sym}:take_profit_1"] = now_ts
                 new_floor = min(
@@ -1233,7 +1291,10 @@ class IntradaySentinelService:
                     f"• 盘中资金：日内 VWAP {vwap_text}，同刻量比 {rvol_text}\n"
                     f"• 建议动作：可分批止盈减半锁住利润；剩余仓位移动止损线已自动上移至 *${watch['hard_stop']:.2f}*"
                 )
-                events.append(self._build_event(sym, "take_profit_1", price, msg, buttons_mode="holding_trim"))
+                events.append(self._build_event(
+                    sym, "take_profit_1", price, msg, buttons_mode="holding_trim",
+                    details={"shown_target": tp1, "shown_stop": watch.get("hard_stop"), "avg_cost": avg_cost},
+                ))
             elif peak_pnl_pct >= 8.0 and cur_tier < 2 and f"{sym}:trail_tier2" not in alerts_sent:
                 cand_stop = min(
                     round(max(avg_cost * 1.04, highest_price * 0.965), 2),
@@ -1252,7 +1313,11 @@ class IntradaySentinelService:
                         f"• 现价：*${price:.2f}*（较成本 ${avg_cost:.2f} 浮盈 *{pnl_pct:+.2f}%*）\n"
                         f"• 服务器已将盘中移动止盈线上移至 *${cand_stop:.2f}*（保底锁死 *{locked_pct:+.2f}%* 利润），告别坐过山车！"
                     )
-                    events.append(self._build_event(sym, "trailing_stop_up", price, msg, buttons_mode="holding_trim"))
+                    events.append(self._build_event(
+                        sym, "trailing_stop_up", price, msg, buttons_mode="holding_trim",
+                        details={"shown_stop": cand_stop, "peak_price": highest_price, "avg_cost": avg_cost},
+                        sub_kind="tier2",
+                    ))
             elif (
                 pnl_pct >= 4.5
                 and (hard_stop is None or hard_stop < avg_cost)
@@ -1270,7 +1335,10 @@ class IntradaySentinelService:
                     f"• 现价：*${price:.2f}*（较成本 ${avg_cost:.2f} 浮盈 *{pnl_pct:+.2f}%*）\n"
                     f"• 服务器已自动将该股盘中硬止损位上移至保本位 *${be_stop:.2f}*，确保本笔交易不由盈转亏"
                 )
-                events.append(self._build_event(sym, "breakeven_guard", price, msg, buttons_mode="holding_trim"))
+                events.append(self._build_event(
+                    sym, "breakeven_guard", price, msg, buttons_mode="holding_trim",
+                    details={"shown_stop": be_stop, "avg_cost": avg_cost},
+                ))
 
         # --- Branch B: Flat Watchlist Entry Detection (FLAT) ---
         else:
@@ -1420,7 +1488,15 @@ class IntradaySentinelService:
                         f"{size_line}{sec_line}{macro_line}\n"
                         f"• 若你已下单成交，点击下方按钮一键记入持仓并切换自动止损护航"
                     )
-                    events.append(self._build_event(sym, "breakout_buy", price, msg, buttons_mode="entry_buy"))
+                    events.append(self._build_event(
+                        sym, "breakout_buy", price, msg, buttons_mode="entry_buy",
+                        details={
+                            "shown_stop": stop_ref,
+                            "shown_target": tp_ref,
+                            "sizing_summary": sizing.get("summary_text") if sizing.get("ready") else None,
+                            "breakout_trigger": breakout_buy,
+                        },
+                    ))
 
                 # B2. Support Pullback Stabilization (B2a) & Dip-Test VWAP/EMA20 Reclaim (B2b)
                 elif allow_pullback_entry and pb_low and pb_high:
@@ -1538,7 +1614,17 @@ class IntradaySentinelService:
                             f"• 执行参考：可按低吸计划试仓；跌破 *${stop_ref:.2f}* 止损，目标位 *${tp_ref:.2f}*"
                             f"{size_line}{sec_line}{macro_line}"
                         )
-                        events.append(self._build_event(sym, "pullback_buy", price, msg, buttons_mode="entry_buy"))
+                        events.append(self._build_event(
+                            sym, "pullback_buy", price, msg, buttons_mode="entry_buy",
+                            details={
+                                "shown_stop": stop_ref,
+                                "shown_target": tp_ref,
+                                "sizing_summary": sizing.get("summary_text") if sizing.get("ready") else None,
+                                "pullback_low": pb_low,
+                                "pullback_high": pb_high,
+                                "setup": "dip_reclaim" if dip_reclaim_entry else "support_stabilized",
+                            },
+                        ))
                     elif (
                         not watch.get("stopped_out_today")
                         and price < pb_low * 0.992
@@ -1563,7 +1649,10 @@ class IntradaySentinelService:
                             f"{tech_line}\n"
                             f"• 系统已自动撤销今日低吸计划，切勿盲目抄底接飞刀"
                         )
-                        events.append(self._build_event(sym, "knife_intercept", price, msg, buttons_mode="observe_only"))
+                        events.append(self._build_event(
+                            sym, "knife_intercept", price, msg, buttons_mode="observe_only",
+                            details={"pullback_low": pb_low, "pullback_high": pb_high},
+                        ))
 
         # --- Branch C: 15m Sharp Anomaly or Breaking News AI Emergency Diagnosis ---
         cooldown_ts = float(state["anomaly_cooldowns"].get(sym) or 0.0)
@@ -1592,6 +1681,7 @@ class IntradaySentinelService:
             )
             if is_price_spike or breaking_headline:
                 state["anomaly_cooldowns"][sym] = now_ts
+                diagnosis_meta: Dict[str, Any] = {}
                 emergency_msg = self._build_emergency_diagnosis(
                     sym=sym,
                     raw_name=raw_name,
@@ -1604,6 +1694,7 @@ class IntradaySentinelService:
                     pos=pos,
                     headline=breaking_headline,
                     tech_5m_summary=tech_5m_summary,
+                    meta=diagnosis_meta,
                 )
                 if has_pos:
                     btn_mode = "holding_trim"
@@ -1611,7 +1702,16 @@ class IntradaySentinelService:
                     btn_mode = "entry_buy"
                 else:
                     btn_mode = "observe_only"
-                events.append(self._build_event(sym, "intraday_emergency", price, emergency_msg, buttons_mode=btn_mode))
+                events.append(self._build_event(
+                    sym, "intraday_emergency", price, emergency_msg, buttons_mode=btn_mode,
+                    details={
+                        "ret_15m": ret_15m,
+                        "headline": breaking_headline,
+                        "is_price_spike": bool(is_price_spike),
+                        "ai_fallback": diagnosis_meta.get("ai_fallback"),
+                        "avg_cost": avg_cost if has_pos else None,
+                    },
+                ))
 
         return events
 
@@ -1626,8 +1726,12 @@ class IntradaySentinelService:
         live_positions: Dict[str, Dict[str, Any]],
         trading_day: str,
         now_ts: float,
+        now_et: Optional[datetime] = None,
     ) -> List[Dict[str, Any]]:
         """Monitor 16:05–17:30 ET earnings releases & >=4% post-market shocks."""
+        if now_et is None:
+            now_et = datetime.now(_NY_TZ)
+        ledger_round: Dict[str, Any] = {}  # shared by every symbol of this sweep (signal ledger)
         candidates: List[Tuple[str, Dict[str, Any], Dict[str, Any], float, float]] = []
         for sym in symbols:
             snap = self.fetcher.get_us_extended_session(sym)
@@ -1674,6 +1778,8 @@ class IntradaySentinelService:
                     continue
                 state["alerts_sent"][f"{sym}:afterhours_flash"] = now_ts
                 watch = state["watches"].get(sym) or {}
+                ledger_watch_before = signal_ledger.snapshot(watch)
+                ledger_trail_before = signal_ledger.snapshot((state.get("position_trails") or {}).get(sym))
                 raw_name = str(watch.get("name") or sym)
                 headline = self._check_breaking_headline(sym, raw_name, state, allow_quota_search=True)
                 self._save_state(state)
@@ -1724,9 +1830,25 @@ class IntradaySentinelService:
                 post_price,
                 msg,
                 buttons_mode="holding_trim" if has_pos else "observe_only",
+                details={
+                    "post_price": post_price,
+                    "reg_close": reg_close,
+                    "ah_gap_pct": ah_gap_pct,
+                    "earnings": earn,
+                    "headline": headline,
+                    "avg_cost": _safe_float(pos.get("avg_cost")) if has_pos else None,
+                },
+            )
+            signal_ledger.annotate_events(
+                [ev],
+                trading_day=trading_day,
+                triggered_at=now_et,
+                watch_before=ledger_watch_before,
+                trail_before=ledger_trail_before,
             )
             self._dispatch_alert(ev)
             triggered.append(ev)
+            signal_ledger.record_sentinel_alerts([ev], ledger_round)
 
         return triggered
 
@@ -1875,6 +1997,7 @@ class IntradaySentinelService:
         pos: Dict[str, Any],
         headline: Optional[str],
         tech_5m_summary: str = "",
+        meta: Optional[Dict[str, Any]] = None,
     ) -> str:
         move_desc = f"15分钟异动 {ret_15m:+.2f}%" if ret_15m is not None else "突发重要情报"
         pos_desc = (
@@ -1913,6 +2036,8 @@ class IntradaySentinelService:
         except Exception as exc:
             logger.debug("[IntradaySentinel] Emergency LLM fallback for %s: %s", sym, exc)
 
+        if isinstance(meta, dict):
+            meta["ai_fallback"] = not bool(ai_advice)
         if not ai_advice:
             if (ret_15m or 0) > 0 and above_vwap is not False:
                 ai_advice = "盘中买盘短线急拉且位于 VWAP 上方：持仓可继续拿并上移保护损，空仓勿在急拉尖点追涨，等5分钟回踩 VWAP 不破再跟。"
@@ -1990,6 +2115,8 @@ class IntradaySentinelService:
             "take_profit_1": _safe_float(rules.get("take_profit_1")),
             "min_rvol": _safe_float(rules.get("min_rvol")) or 1.3,
             "updated_at": datetime.now(_NY_TZ).isoformat(),
+            # Signal ledger passive field: these entry levels are rule-based, not from an analysis
+            "level_origin": {"breakout_buy": "bootstrap", "pullback": "bootstrap"},
         }
 
     @staticmethod
@@ -2000,6 +2127,8 @@ class IntradaySentinelService:
         message: str,
         *,
         buttons_mode: str,
+        details: Optional[Dict[str, Any]] = None,
+        sub_kind: Optional[str] = None,
     ) -> Dict[str, Any]:
         keyboard: List[List[Dict[str, str]]] = []
         if buttons_mode == "entry_buy":
@@ -2047,23 +2176,32 @@ class IntradaySentinelService:
             if valid_row:
                 valid_keyboard.append(valid_row)
 
-        return {
+        event: Dict[str, Any] = {
             "symbol": sym,
             "kind": kind,
             "price": price,
             "message": message,
             "inline_keyboard": valid_keyboard,
         }
+        # Ledger-only passive fields (docs/signal-ledger.md); no decision reads them
+        if details is not None or sub_kind:
+            event["details"] = dict(details or {})
+            event["sub_kind"] = sub_kind
+            event["buttons_mode"] = buttons_mode
+        return event
 
     def _dispatch_alert(self, event: Dict[str, Any]) -> None:
+        # Initialised before anything can raise so the ledger write-back in `finally` is always safe
+        sent_tg = False
+        sent_other = False
         msg = event.get("message") or ""
         keyboard = event.get("inline_keyboard") or []
         if not msg:
+            event["sent_with_keyboard"] = False
+            event["sent_broadcast"] = False
             return
         try:
             notifier = self.notifier
-            sent_tg = False
-            sent_other = False
             if keyboard and hasattr(notifier, "send_telegram_with_keyboard") and notifier._is_telegram_configured():
                 sent_tg = bool(notifier.send_telegram_with_keyboard(msg, keyboard))
             if not sent_tg:
@@ -2084,6 +2222,13 @@ class IntradaySentinelService:
                 )
         except Exception as exc:
             logger.warning("[IntradaySentinel] Alert send failed for %s: %s", event.get("symbol"), exc)
+        finally:
+            # Ledger-only send outcome (docs/signal-ledger.md)
+            try:
+                event["sent_with_keyboard"] = bool(sent_tg)
+                event["sent_broadcast"] = bool(sent_other)
+            except Exception:
+                pass
 
 
 _SENTINEL_SINGLETON: Optional[IntradaySentinelService] = None

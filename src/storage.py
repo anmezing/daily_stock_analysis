@@ -739,6 +739,30 @@ class LLMUsage(Base):
     called_at = Column(DateTime, default=datetime.now, index=True)
 
 
+class SentinelAlertLog(Base):
+    """美股盘中哨兵每条提醒的事实记录（只记录、不参与任何判断），见 docs/signal-ledger.md。"""
+
+    __tablename__ = 'sentinel_alert_log'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    triggered_at_utc = Column(DateTime, index=True)  # 本轮哨兵时刻（UTC，naive 存储）
+    trading_day = Column(String(10), index=True)  # 美东交易日 YYYY-MM-DD
+    symbol = Column(String(32), nullable=False, index=True)
+    kind = Column(String(32), nullable=False, index=True)
+    sub_kind = Column(String(32))
+    price = Column(Float)
+    message = Column(Text)  # 发送前的提醒原文
+    details_json = Column(Text)
+    watch_before_json = Column(Text)
+    trail_before_json = Column(Text)
+    trigger_level_origin = Column(String(16))  # analysis / bootstrap / unknown（仅入场提醒）
+    source_query_id = Column(String(64), index=True)
+    buttons_mode = Column(String(32))
+    sent_with_keyboard = Column(Boolean, nullable=True)
+    sent_broadcast = Column(Boolean, nullable=True)
+    created_at = Column(DateTime, default=datetime.now)
+
+
 def _install_postgres_read_write_handler(engine) -> None:
     """确保 PostgreSQL 连接可以写入。
 

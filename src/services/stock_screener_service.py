@@ -190,6 +190,16 @@ def _momentum_6_1(closes: Sequence[float]) -> Optional[float]:
     return round((end / base - 1.0) * 100.0, 2)
 
 
+def _index_day(value: Any) -> str:
+    """Normalize a pandas index / date cell to an ISO date string."""
+    if hasattr(value, "date") and callable(getattr(value, "date")):
+        try:
+            return value.date().isoformat()
+        except Exception:
+            pass
+    return str(value)[:10]
+
+
 def _return_pct_at(closes: Sequence[float], index: int, days: int) -> Optional[float]:
     if index < days or index >= len(closes) or days <= 0:
         return None
@@ -489,6 +499,8 @@ class StockScreenerService:
             [item.symbol for item in candidates]
             + [row["symbol"] for row in leaders]
             + list(SECTOR_KEYS)
+            # 历史验证以 SPY 为基准，必须一起请求，否则验证永远"基准历史不足"
+            + (["SPY"] if backtest else [])
         ))
         history = self._history_provider(symbols) or {}
 
@@ -635,6 +647,7 @@ class StockScreenerService:
                 history=history,
                 top_n=max(3, min(int(top_n or 10), 5)),
                 risk_on=risk_on,
+                min_score=effective_min_score,
             )
 
         summary = self._build_summary(leaders, picks, deferred_watch_count=len(extended_watch_deferred))
@@ -851,16 +864,21 @@ class StockScreenerService:
         history: Dict[str, Dict[str, List[float]]],
         top_n: int = 5,
         risk_on: bool = True,
+        min_score: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Lightweight walk-forward check of the scoring rules.
+
+        ``risk_on`` is kept for call compatibility; each historical date now
+        recomputes its own risk state from SPY.
 
         Uses the current candidate pool (survivorship-biased) and forward
         10-day excess return vs SPY.  It is a sanity check, not a production
         backtest; transaction costs and earnings filters are excluded.
         """
-        spy = (history.get("SPY") or {}).get("close") or []
+        spy_payload = history.get("SPY") or {}
+        spy = spy_payload.get("close") or []
         if len(spy) < 90:
-            return {"status": "insufficient", "reason": "基准历史不足"}
+            return {"status": "insufficient", "reason": "基准 SPY 历史不足"}
         sector_etfs = [
             etf for etf in SECTOR_KEYS
             if (history.get(etf) or {}).get("close")
@@ -868,54 +886,111 @@ class StockScreenerService:
         if not sector_etfs:
             return {"status": "insufficient", "reason": "板块 ETF 历史不足"}
 
+        # 各标的按日期对齐到 SPY 的交易日；没有日期时按"序列末尾对齐"兜底
+        # （过去按数组下标对齐，上市晚或缺行的标的会和 SPY 落在不同日期上）
+        spy_dates = spy_payload.get("dates") if len(spy_payload.get("dates") or []) == len(spy) else None
+        index_maps: Dict[str, Optional[Dict[str, int]]] = {}
+
+        def locate(symbol: str, spy_index: int) -> Optional[int]:
+            payload = history.get(symbol) or {}
+            closes = payload.get("close") or []
+            if symbol not in index_maps:
+                dates = payload.get("dates")
+                index_maps[symbol] = (
+                    {str(day): pos for pos, day in enumerate(dates)}
+                    if spy_dates and dates and len(dates) == len(closes)
+                    else None
+                )
+            mapping = index_maps[symbol]
+            if mapping is not None:
+                return mapping.get(str(spy_dates[spy_index]))
+            pos = spy_index - (len(spy) - len(closes))
+            return pos if 0 <= pos < len(closes) else None
+
+        def risk_on_at(spy_index: int) -> bool:
+            # 与 market_themes_service 同口径：SPY 同时站上 MA50 / MA200（数据够时），否则看 20 日涨跌
+            window = spy[: spy_index + 1]
+            checks = []
+            for length in (50, 200):
+                if len(window) >= length:
+                    checks.append(window[-1] >= sum(window[-length:]) / length)
+            if checks:
+                return all(checks)
+            ret_20 = _return_pct_at(spy, spy_index, 20)
+            return bool(ret_20 is not None and ret_20 > 0)
+
+        threshold = float(min_score) if min_score is not None else 60.0
         start = max(70, len(spy) - 90)
         end = len(spy) - 11
         samples: List[float] = []
         for index in range(start, end, 5):
             sector_stats = []
             for etf in sector_etfs:
+                pos = locate(etf, index)
+                if pos is None:
+                    continue
                 closes = history[etf]["close"]
-                ret_5 = _return_pct_at(closes, index, 5)
-                ret_20 = _return_pct_at(closes, index, 20)
+                ret_5 = _return_pct_at(closes, pos, 5)
+                ret_20 = _return_pct_at(closes, pos, 20)
                 if ret_5 is None or ret_20 is None:
                     continue
-                sector_stats.append((etf, ret_5 * 0.6 + ret_20 * 0.4, ret_5, ret_20))
+                sector_stats.append((
+                    etf,
+                    ret_5 * 0.6 + ret_20 * 0.4,
+                    _return_pct_at(closes, pos, 15),
+                    _return_pct_at(closes, pos, 30),
+                    _momentum_6_1([float(v) for v in closes[: pos + 1] if _to_float(v)]),
+                ))
             sector_stats.sort(key=lambda item: item[1], reverse=True)
             top_sectors = {item[0]: item for item in sector_stats[:3]}
-            rank_map = {item[0]: index for index, item in enumerate(sector_stats[:3], start=1)}
+            rank_map = {item[0]: rank for rank, item in enumerate(sector_stats[:3], start=1)}
             if not top_sectors:
                 continue
+            day_risk_on = risk_on_at(index)
 
             date_picks = []
             for candidate in candidates:
                 if candidate.sector_etf not in top_sectors:
                     continue
+                pos = locate(candidate.symbol, index)
+                if pos is None:
+                    continue
                 payload = history.get(candidate.symbol) or {}
                 sliced = {
-                    key: (values[: index + 1] if isinstance(values, list) else values)
+                    key: (values[: pos + 1] if isinstance(values, list) else values)
                     for key, values in payload.items()
                 }
                 metrics = self._build_metrics(sliced)
                 if not metrics:
                     continue
                 sector = top_sectors[candidate.sector_etf]
-                if metrics.get("return_15d") is None:
+                # 与实盘选股同口径：相对强弱用板块同周期 15/30 日收益
+                if metrics.get("return_15d") is None or sector[2] is None:
                     continue
                 metrics["rs_15d"] = metrics["return_15d"] - sector[2]
                 metrics["rs_30d"] = (
                     metrics["return_30d"] - sector[3]
-                    if metrics.get("return_30d") is not None
+                    if metrics.get("return_30d") is not None and sector[3] is not None
                     else None
                 )
-                score = score_metrics(metrics, rank_map.get(candidate.sector_etf, 3), risk_on=risk_on)
-                if score["score"] >= 60:
-                    date_picks.append((score["score"], candidate.symbol))
+                stock_mom = metrics.get("momentum_6_1")
+                metrics["rs_6_1"] = (
+                    stock_mom - sector[4] if stock_mom is not None and sector[4] is not None else None
+                )
+                score = score_metrics(metrics, rank_map.get(candidate.sector_etf, 3), risk_on=day_risk_on)
+                if score["score"] <= 0 or score["score"] < threshold:
+                    continue
+                if metrics["rs_6_1"] is not None and metrics["rs_6_1"] <= 0:
+                    continue
+                date_picks.append((score["score"], candidate.symbol))
             date_picks.sort(reverse=True)
             for _, symbol in date_picks[:top_n]:
                 closes = (history.get(symbol) or {}).get("close") or []
-                if index + 10 >= len(closes) or closes[index] <= 0:
+                pos = locate(symbol, index)
+                pos_forward = locate(symbol, index + 10)
+                if pos is None or pos_forward is None or closes[pos] <= 0 or spy[index] <= 0:
                     continue
-                stock_forward = (closes[index + 10] / closes[index] - 1.0) * 100.0
+                stock_forward = (closes[pos_forward] / closes[pos] - 1.0) * 100.0
                 spy_forward = (spy[index + 10] / spy[index] - 1.0) * 100.0
                 samples.append(stock_forward - spy_forward)
 
@@ -927,7 +1002,10 @@ class StockScreenerService:
             "samples": len(samples),
             "hit_rate_10d": round(wins / len(samples) * 100, 1),
             "avg_excess_10d": round(sum(samples) / len(samples), 2),
-            "note": "基于当前成分股池，存在幸存者偏差；未计交易成本与财报过滤",
+            "note": (
+                "逐日还原板块排名、15/30 日相对强弱、中期动量门槛、当日风险状态与入选分数线；"
+                "仍基于当前成分股池（幸存者偏差），未计交易成本与财报/基本面过滤，仅作粗筛参考"
+            ),
         }
 
     # ------------------------------------------------------------------
@@ -1273,13 +1351,17 @@ class StockScreenerService:
         columns = getattr(frame, "columns", None)
         multi = getattr(columns, "nlevels", 1) > 1
         result: Dict[str, Dict[str, List[float]]] = {}
+        fields = ("Close", "High", "Low", "Volume")
         for symbol in symbols:
             try:
                 sub = frame[symbol] if multi else frame
-                payload = {}
-                for field in ("Close", "High", "Low", "Volume"):
-                    series = sub[field].dropna()
-                    payload[field.lower()] = [float(item) for item in series.tolist()]
+                # 按整行删缺失：分列删空会让收盘价与成交量错位到不同日期
+                clean = sub[list(fields)].dropna(how="any")
+                payload = {
+                    field.lower(): [float(item) for item in clean[field].tolist()]
+                    for field in fields
+                }
+                payload["dates"] = [_index_day(index) for index in clean.index]
                 if len(payload["close"]) >= 2:
                     result[symbol] = payload
             except Exception:
@@ -1301,13 +1383,18 @@ class StockScreenerService:
                     frame, _ = fetcher.get_daily_data(symbol, days=260)
                     if frame is None or getattr(frame, "empty", True):
                         continue
-                    payload = {}
-                    for field in ("close", "high", "low", "volume"):
-                        if field not in frame.columns:
-                            payload = {}
-                            break
-                        payload[field] = [float(item) for item in frame[field].dropna().tolist()]
-                    if payload and len(payload["close"]) >= 2:
+                    fields = ["close", "high", "low", "volume"]
+                    if any(field not in frame.columns for field in fields):
+                        continue
+                    clean = frame.dropna(subset=fields)
+                    payload = {
+                        field: [float(item) for item in clean[field].tolist()]
+                        for field in fields
+                    }
+                    date_column = "date" if "date" in clean.columns else None
+                    if date_column:
+                        payload["dates"] = [_index_day(value) for value in clean[date_column].tolist()]
+                    if len(payload["close"]) >= 2:
                         result[symbol] = payload
                 except Exception:
                     continue
@@ -1412,6 +1499,13 @@ class StockScreenerService:
                 f"10日胜率 {validation.get('hit_rate_10d')}% | "
                 f"平均超额 {validation.get('avg_excess_10d')}%",
                 f"- {validation.get('note')}",
+            ])
+        elif isinstance(validation, dict):
+            # 请求了验证却没有结果时要写明原因，不能只展示成功的部分
+            lines.extend([
+                "",
+                "### 历史验证（粗略）",
+                f"- 未完成：{validation.get('reason') or validation.get('status') or '未知原因'}",
             ])
 
         lines.extend(["", "### 交易计划", ""])

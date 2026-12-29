@@ -15,7 +15,12 @@ from src.core.signal_semantics import infer_direction, infer_position
 
 
 OVERALL_SENTINEL_CODE = "__overall__"
-EXECUTION_LOGIC_REVISION = "x3"
+# x4: 持有期每天先判开盘跳空再判日内区间；缺开盘价待补而不是改用收盘价；
+#     同日同时触及止损止盈记为 ambiguous、不计胜负；基准与个股共用入场/退出时点；
+#     同股同信号日同时段只保留最新一条分析的回测结果。
+EXECUTION_LOGIC_REVISION = "x4"
+# 入场 K 线缺开盘价：保持待补，下一次增量回测重试（不并入 insufficient_data，单独计数）
+MISSING_OPEN_STATUS = "missing_open"
 
 
 class DailyBarLike(Protocol):
@@ -130,7 +135,12 @@ class BacktestEngine:
         Notes:
         - Daily bars cannot determine intraday ordering. If stop-loss and
           take-profit are both touched in the same bar, we record
-          first_hit="ambiguous" and assume stop-loss first for simulated exit.
+          first_hit="ambiguous" and outcome="ambiguous" (excluded from
+          win/loss); the simulated exit conservatively assumes stop-loss first.
+        - Each holding day checks the open before the intraday range: an open
+          that gaps through a level exits at that open, not at the level.
+        - ``next_open`` entries whose first bar has no open are returned as
+          ``missing_open`` (retried later) instead of silently entering at close.
         - A next-bar open that gaps through a target valid versus the analysis
           close exits at that open. The target is not discarded.
         - Long outcome follows the simulated fill. direction_correct still
@@ -162,6 +172,19 @@ class BacktestEngine:
 
         window_bars = list(forward_bars[:eval_days])
         entry_mode = cls._normalize_entry_mode(config.entry_mode)
+        if entry_mode == "next_open":
+            first_open = getattr(window_bars[0], "open", None)
+            if first_open is None or first_open <= 0:
+                # 改用收盘价入场等于换了交易策略，且会让当天更早的高低点误判止损止盈
+                return {
+                    "analysis_date": analysis_date,
+                    "operation_advice": operation_advice,
+                    "position_recommendation": cls.infer_position_recommendation(operation_advice),
+                    "direction_expected": cls.infer_direction_expected(operation_advice),
+                    "eval_status": MISSING_OPEN_STATUS,
+                    "eval_window_days": eval_days,
+                    "entry_mode": entry_mode,
+                }
         entry_price = cls._resolve_entry_price(
             entry_mode=entry_mode,
             analysis_close=start_price,
@@ -241,6 +264,8 @@ class BacktestEngine:
                 # next_close 模式在首根 K 线收盘价入场，该 K 线的
                 # 最高/最低发生在入场之前，不能用来判断止盈止损。
                 skip_first_bar=(entry_mode == "next_close"),
+                # next_open 在首根 K 线开盘入场：这根的开盘跳空已由 _resolve_gap_exit 处理
+                entry_at_first_open=(entry_mode == "next_open"),
             )
         else:
             (
@@ -287,7 +312,10 @@ class BacktestEngine:
                 mae_pct = (mae_value - entry_price) / entry_price * 100
                 days_to_mae = mae_idx
 
-        if position == "long" and simulated_return_pct is not None:
+        if position == "long" and first_hit == "ambiguous":
+            # 日线无法判断同一天先碰止损还是止盈：收益按先止损的保守口径记录，但不计入胜负
+            outcome = "ambiguous"
+        elif position == "long" and simulated_return_pct is not None:
             outcome, _ = cls._classify_outcome(
                 stock_return_pct=simulated_return_pct,
                 direction_expected=direction_expected,
@@ -471,6 +499,8 @@ class BacktestEngine:
 
         advice_breakdown = cls._compute_advice_breakdown(completed)
         diagnostics = cls._compute_diagnostics(results_list)
+        # Web / Telegram / 周报共用的口径说明：分母、中性数量、正收益率分开给
+        diagnostics["scoreboard"] = cls.signal_scoreboard(completed)
 
         return {
             "scope": scope,
@@ -506,6 +536,92 @@ class BacktestEngine:
             "advice_breakdown": advice_breakdown,
             "diagnostics": diagnostics,
         }
+
+    @staticmethod
+    def signal_scoreboard(rows: Iterable[Any]) -> Dict[str, Any]:
+        """One shared definition of the headline numbers for completed rows of ONE horizon.
+
+        - ``positive_rate_pct``: long trades whose net simulated return > 0 (any size).
+        - ``win_rate_pct``: long trades scored win / (win + loss) by the neutral band;
+          small moves inside the band are ``neutral`` and excluded.
+        - ``direction_rate_pct``: hits / decidable signals; ``direction_undecided`` are
+          signals whose move stayed inside the band (not a miss, not a hit).
+        Each rate ships with its denominator so a 0/1 and a 2/3 are not compared blindly.
+        """
+        rows = [row for row in rows if (getattr(row, "eval_status", None) or "completed") == "completed"]
+        long_rows = [
+            row for row in rows
+            if (getattr(row, "position_recommendation", None) or "") == "long"
+            and getattr(row, "simulated_return_pct", None) is not None
+        ]
+        positive = sum(1 for row in long_rows if float(row.simulated_return_pct) > 0)
+        wins = sum(1 for row in long_rows if (getattr(row, "outcome", None) or "") == "win")
+        losses = sum(1 for row in long_rows if (getattr(row, "outcome", None) or "") == "loss")
+        neutral = sum(1 for row in long_rows if (getattr(row, "outcome", None) or "") == "neutral")
+        ambiguous = sum(1 for row in long_rows if (getattr(row, "outcome", None) or "") == "ambiguous")
+        decidable = [row for row in rows if getattr(row, "direction_correct", None) is not None]
+        hits = sum(1 for row in decidable if row.direction_correct is True)
+
+        def _rate(numerator: int, denominator: int) -> Optional[float]:
+            return round(numerator / denominator * 100.0, 1) if denominator else None
+
+        windows = sorted({int(getattr(row, "eval_window_days", 0) or 0) for row in rows} - {0})
+        days = sorted(
+            str(getattr(row, "analysis_date", None))[:10]
+            for row in rows
+            if getattr(row, "analysis_date", None)
+        )
+        with_benchmark = sum(1 for row in rows if getattr(row, "excess_return_pct", None) is not None)
+        return {
+            "total": len(rows),
+            "windows": windows,
+            "date_from": days[0] if days else None,
+            "date_to": days[-1] if days else None,
+            "benchmark_count": with_benchmark,
+            "benchmark_coverage_pct": _rate(with_benchmark, len(rows)),
+            "long_count": len(long_rows),
+            "positive_count": positive,
+            "positive_rate_pct": _rate(positive, len(long_rows)),
+            "win_count": wins,
+            "loss_count": losses,
+            "neutral_count": neutral,
+            "ambiguous_count": ambiguous,
+            "win_rate_pct": _rate(wins, wins + losses),
+            "direction_hits": hits,
+            "direction_decidable": len(decidable),
+            "direction_undecided": len(rows) - len(decidable),
+            "direction_rate_pct": _rate(hits, len(decidable)),
+        }
+
+    @staticmethod
+    def format_scoreboard(board: Dict[str, Any], *, window_days: Optional[int] = None) -> str:
+        """Plain-text headline shared by Telegram panel and weekly review."""
+        parts: List[str] = []
+        if window_days:
+            parts.append(f"期限 {window_days} 日")
+        if board.get("long_count"):
+            parts.append(
+                f"做多正收益 {board['positive_count']}/{board['long_count']}（{board['positive_rate_pct']}%）"
+            )
+            decided = int(board.get("win_count") or 0) + int(board.get("loss_count") or 0)
+            if decided:
+                parts.append(f"区间胜率 {board['win_count']}/{decided}（{board['win_rate_pct']}%）")
+            skipped = int(board.get("neutral_count") or 0) + int(board.get("ambiguous_count") or 0)
+            if skipped:
+                parts.append(f"中性/歧义 {skipped} 笔不计胜负")
+        if board.get("direction_decidable"):
+            parts.append(
+                f"方向命中 {board['direction_hits']}/{board['direction_decidable']}（{board['direction_rate_pct']}%）"
+            )
+        total = int(board.get("total") or 0)
+        if total and int(board.get("benchmark_count") or 0) < total:
+            parts.append(f"基准覆盖 {board.get('benchmark_count') or 0}/{total}")
+        if board.get("date_from"):
+            span = board["date_from"] if board["date_from"] == board.get("date_to") else (
+                f"{board['date_from']}~{board.get('date_to')}"
+            )
+            parts.append(f"信号日 {span}")
+        return "｜".join(parts)
 
     @classmethod
     def classify_direction(
@@ -738,6 +854,7 @@ class BacktestEngine:
         window_bars: List[DailyBarLike],
         end_close: Optional[float],
         skip_first_bar: bool = False,
+        entry_at_first_open: bool = False,
     ) -> tuple[
         Optional[bool],
         Optional[bool],
@@ -782,6 +899,25 @@ class BacktestEngine:
             if skip_first_bar and idx == 1:
                 # 入场发生在该 bar 收盘，盘中的高低点不可用
                 continue
+            # 持仓过夜后先看开盘：跳空越过止损/止盈时只能按开盘价成交，
+            # 不能假装在更有利的止损价/止盈价离场
+            bar_open = getattr(bar, "open", None)
+            if bar_open is not None and bar_open > 0 and not (entry_at_first_open and idx == 1):
+                gap_stop = stop_loss is not None and bar_open <= stop_loss
+                gap_tp = take_profit is not None and bar_open >= take_profit
+                if gap_stop or gap_tp:
+                    if gap_stop:
+                        hit_sl = True
+                        first_hit = "stop_loss"
+                        exit_reason = "gap_stop"
+                    else:
+                        hit_tp = True
+                        first_hit = "take_profit"
+                        exit_reason = "gap_take_profit"
+                    first_hit_date = bar.date
+                    first_hit_days = idx
+                    exit_price = float(bar_open)
+                    break
             low = bar.low
             high = bar.high
             stop_hit = stop_loss is not None and low is not None and low <= stop_loss

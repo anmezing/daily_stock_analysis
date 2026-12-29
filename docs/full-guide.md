@@ -817,6 +817,14 @@ python main.py --debug
 
 `lift > 0` 说明校准确实在提升准确率；`lift <= 0` 且配对样本数达到 `ANALYSIS_LEARNING_MIN_SAMPLES` 时，校准层会在下一次分析前自动暂停（不再改结论），等新样本证明有效后再恢复。这样"自动进化"是可被回测证伪的，而不是只靠感觉。
 
+> **默认只记录、不生效**：`ANALYSIS_CALIBRATION_APPLY_ENABLED=false`（默认）时，训练、预测和双轨回测照常进行，校准候选写入 `calibration_info`（`pre_calibration` 校准前结论、`candidate` 候选、`final` 最终结论、`reason` 原因、`record_only=true`），但不改变买卖观望、分数、报告和盯盘计划，升级和降级都一样。
+> 设为 `true` 后，还必须同时满足：① 回测汇总里配对样本达到 `ANALYSIS_LEARNING_MIN_SAMPLES` 且 `lift > 0`（汇总缺失或样本不足时视为未证明，继续只记录）；② 学习模型的验证集全局至少 12 条、分市场至少 6 条，准确率同时高于多数类基准和"不校准的原始信号"；③ 不覆盖买入禁令（如高开低走、盘前缩量跳空，记录在 `dashboard.entry_guard`）、已确认的止损/清仓、数据质量不合格和价位顺序不合法的入场计划，被拦下时 `blocked_by` 写明原因。
+> 学习标签：动作标签只看本股在主窗口内**扣除往返成本后的绝对收益**（超过 ±`ANALYSIS_LEARNING_LABEL_BAND_PCT` 为 buy/sell，其余 hold），不再随同批样本数量减横截面中位数；相对基准的表现（`label_relative`，基准缺失为 `unknown`）和最大浮亏（`mae_pct`）单独记录，不直接当作交易动作。
+
+### 新提示词、新决策层与离线对照
+
+`ANALYSIS_PROMPT_VERSION`（默认 `v1`）、`DECISION_ENGINE`（默认 `legacy`）与 `ANALYSIS_CALIBRATION_APPLY_ENABLED`（默认 `false`）三个开关相互独立，默认都保持旧行为；新决策层的结果写入 `dashboard.decision_v2` 作影子对照。A/B/C/D 离线对照（`python -m src.services.decision_experiment_service`）与盘中提醒的分钟级回测（`python -m src.services.intraday_signal_backtest`）的口径、指标和开启条件见 [决策层与离线对照](decision-experiments.md)。
+
 ### 成本、路径与基准
 
 每条回测记录同时保留：
@@ -871,8 +879,27 @@ python main.py --debug
 
 > 入场次日开盘若已跳空穿越止盈/止损，按开盘价成交（`gap_stop` / `gap_take_profit`），不会丢弃目标价继续持有到窗口结束。
 > `analysis_close` 模式用「信号日最终收盘价」入场：盘中生成的信号，收盘晚于决策时点，成交本身可实现；但止损/止盈是模型按分析时点价格给出的，若当日尾盘已越过目标，目标会被判定为失效并丢弃。默认 `next_open` 不受此影响。
-> 未完成记录（`insufficient_data` / `error`）会在后续运行中自动重试，不需要先执行 `force`。
-> 引擎写入版本号会追加逻辑修订后缀（如 `v1@no-x3`），旧口径结果与新口径结果不会混在同一份汇总里。
+> 持有期每天先看开盘：开盘已跳空越过止损/止盈时按该开盘价离场（`gap_stop` / `gap_take_profit`），再看当天高低点；不会按更有利的止损价成交。
+> 默认 `next_open` 入场时若首根 K 线缺开盘价，记录写成 `eval_status=missing_open` 等待补数，下一次增量回测自动重试，不会改用收盘价入场（运行结果单独给出 `missing_open` 计数）。
+> 同一天既触及止损又触及止盈、日线无法判断先后时，`outcome=ambiguous`：收益按先止损的保守口径计入平均收益，但不计入胜负（`ambiguous_rate` 单独展示）。
+> 基准收益与个股共用入场与退出时点：`next_open` 时基准也从同一根 K 线的开盘算到窗口末收盘；基准缺少对应日期时超额记为空，不取相邻日期。
+> 同一股票、同一信号日、同一时段只保留最新一条分析的回测结果；新分析结算后会删除旧分析在同一窗口的结果，重复运行增量回测不会改变样本数。
+> 未完成记录（`insufficient_data` / `missing_open` / `error`）会在后续运行中自动重试，不需要先执行 `force`。
+> 引擎写入版本号会追加逻辑修订后缀（当前为 `v1@no-x4`），旧口径结果与新口径结果不会混在同一份汇总里；升级后汇总与学习样本从 0 重新累计，旧结果保留在库中。
+
+> 评估时基准缺对应日期会先补数一次；之后每次回测运行还会补算"已完成但基准为空"的记录。结果记录 `window_end_date`（窗口最后一根 K 线日期），学习模型按它隔离训练与验证集；模型文件记录训练口径（引擎修订与标签期限），口径变化时旧模型归档停用。
+
+### 胜率口径（Web / Telegram / 周报一致）
+
+三处都只看**同一个期限**（默认 `BACKTEST_EVAL_WINDOW_DAYS`，未指定期限的查询也用它；该期限暂无样本时如实显示，不换用其他窗口），并分开给出分母，同时注明基准覆盖率与信号日区间：
+
+| 指标 | 定义 |
+|------|------|
+| 做多正收益 | long 模拟成交中净收益 > 0 的笔数 / long 笔数 |
+| 区间胜率（`win_rate_pct`） | win /（win + loss），收益落在 ±中性带内记 `neutral`、日内歧义记 `ambiguous`，都不计胜负 |
+| 方向命中 | `direction_correct=True` / 可判定笔数；落在中性带内的信号不算命中也不算失误 |
+
+例如三笔买入净收益 +1%、+1%、−3%（中性带 2%）：做多正收益 2/3，区间胜率 0/1（另 2 笔中性）。
 
 ### 操作建议映射
 

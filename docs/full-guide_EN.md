@@ -620,9 +620,21 @@ The backtesting module automatically validates historical AI analysis records ag
 4. Resolves the entry price from `BACKTEST_ENTRY_MODE` (next open by default), evaluates stop-loss/take-profit hits and simulates execution returns
 5. Aggregates into overall and per-stock performance metrics
 
-> If the next-bar open already gaps through a take-profit/stop-loss, the trade exits at that open (`gap_stop` / `gap_take_profit`) instead of discarding the target and holding to window end.
-> Incomplete rows (`insufficient_data` / `error`) are retried on later runs; `force` is not required.
-> The stored engine version carries a logic revision suffix (e.g. `v1@no-x3`) so old and new metric definitions never share one summary.
+> If the next-bar open already gaps through a take-profit/stop-loss, the trade exits at that open (`gap_stop` / `gap_take_profit`) instead of discarding the target and holding to window end. The same open-first check runs on every holding day, so an overnight gap below the stop exits at that open, not at the stop price.
+> With the default `next_open` entry, a first bar without an open is stored as `eval_status=missing_open` and retried later; the engine no longer falls back to the close.
+> When one bar touches both stop and target, `outcome=ambiguous`: the return conservatively assumes the stop, but the row is excluded from win/loss.
+> The benchmark uses the same entry and exit timestamps as the stock (next open → window-end close); a missing benchmark date leaves excess return empty.
+> Only the latest analysis per stock, signal day and session is evaluated; repeated incremental runs do not change the sample count.
+> Incomplete rows (`insufficient_data` / `missing_open` / `error`) are retried on later runs; `force` is not required.
+> The stored engine version carries a logic revision suffix (currently `v1@no-x4`) so old and new metric definitions never share one summary; after an upgrade, summaries and learning samples restart from zero while old rows stay in the database.
+> Web, Telegram and the weekly review use one horizon (`BACKTEST_EVAL_WINDOW_DAYS`, also the default when a query gives no window; if it has no samples they say so instead of switching windows) and report positive-return rate, band win rate (neutral/ambiguous excluded) and direction hit rate separately, each with its denominator, plus benchmark coverage and the signal-date range.
+> A missing benchmark endpoint triggers one download; later runs backfill completed rows whose benchmark is still empty. Results store `window_end_date` (last bar of the window), which the learning model uses to purge training labels from the validation period; model files record the engine revision and label horizon they were trained on, and a mismatching model is archived and disabled.
+> Calibration is **record-only by default** (`ANALYSIS_CALIBRATION_APPLY_ENABLED=false`): training, prediction and the dual-track backtest keep running, and the candidate is stored in `calibration_info` (`pre_calibration`, `candidate`, `final`, `reason`, `record_only=true`), but the action, score, report and watch plan stay unchanged, for upgrades and downgrades alike. With `true`, it applies only when the backtest summary shows positive lift on at least `ANALYSIS_LEARNING_MIN_SAMPLES` pairs (a missing summary counts as unproven), the model's validation set (≥12 global, ≥6 per market) beats both the majority class and the uncalibrated raw signal, and no deterministic limit is hit: buy bans (`dashboard.entry_guard`, e.g. gap-and-fade or thin pre-market gap), confirmed stop-loss/clear advice, failed data-quality checks, or an entry plan with illegal level order (`blocked_by` lists the reason).
+> Learning labels use the stock's own **net absolute return** over the primary window (round-trip cost deducted; beyond ±`ANALYSIS_LEARNING_LABEL_BAND_PCT` is buy/sell, otherwise hold) and no longer subtract a cross-sectional median that changed with cohort size. Relative performance (`label_relative`, `unknown` without a benchmark) and drawdown (`mae_pct`) are recorded separately and are not used as trading actions.
+
+### New prompt, decision layer and offline experiments
+
+`ANALYSIS_PROMPT_VERSION` (default `v1`), `DECISION_ENGINE` (default `legacy`) and `ANALYSIS_CALIBRATION_APPLY_ENABLED` (default `false`) are independent switches and all keep the old behaviour by default; the new decision layer's result is stored in `dashboard.decision_v2` as a shadow. The A/B/C/D offline comparison (`python -m src.services.decision_experiment_service`) and the minute-level backtest of intraday alerts (`python -m src.services.intraday_signal_backtest`, using 5m bars archived under `INTRADAY_BAR_ARCHIVE_DIR`) are described in [decision-experiments.md](decision-experiments.md) (Chinese).
 
 ### Operation Advice Mapping
 

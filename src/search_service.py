@@ -170,6 +170,98 @@ def _resolve_market_tz_and_today(market: Optional[str]) -> Tuple[Any, date]:
     return (local_now.tzinfo or timezone.utc), local_now.date()
 
 
+def _market_now_ts() -> float:
+    """Wall-clock reference for news ages (separate function so tests can pin it)."""
+    return time.time()
+
+
+# 时间戳晚于"现在"超过该小时数视为未来发布时间（只容忍几分钟的时钟误差）。
+# 决策时点之后才发布的内容不能作为分析输入，否则等于用了未来信息。
+_NEWS_FUTURE_TOLERANCE_HOURS = 5.0 / 60.0
+
+
+def is_future_news(published_ts: Any, published_date: Any, *, now_ts: float, today: date) -> bool:
+    """True when an item claims to be published after the decision time."""
+    if isinstance(published_ts, (int, float)) and not isinstance(published_ts, bool) and published_ts > 0:
+        return (float(published_ts) - now_ts) / 3600.0 > _NEWS_FUTURE_TOLERANCE_HOURS
+    text = str(published_date or "")[:10]
+    if len(text) == 10:
+        try:
+            return date.fromisoformat(text) > today
+        except ValueError:
+            return False
+    return False
+
+
+def _news_freshness_badge(
+    *,
+    published_ts: Optional[float],
+    pub_date: Optional[date],
+    today_local: date,
+    prev_us_session: Optional[date],
+    now_ts: float,
+) -> str:
+    """Freshness label shown to the LLM.
+
+    Only an exact timestamp can support "近24h"; a date-only item is labelled by
+    calendar day. Timestamps in the future are isolated instead of being
+    treated as the freshest catalyst.
+    """
+    if published_ts is not None:
+        age_hours = (now_ts - float(published_ts)) / 3600.0
+        if age_hours < -_NEWS_FUTURE_TOLERANCE_HOURS:
+            return " | ⚠️发布时间晚于当前，时间存疑需核实"
+        if age_hours <= 24:  # 未来时间已在上一分支隔离，这里只剩几分钟内的时钟误差
+            return " | 近24h新催化"
+    if pub_date is None:
+        return ""
+    age_days = (today_local - pub_date).days
+    if age_days < 0:
+        return " | ⚠️日期晚于今天，时间存疑需核实"
+    if published_ts is None:
+        if age_days == 0:
+            return " | 今日消息（仅日期，无具体时刻）"
+        if age_days == 1:
+            if prev_us_session is not None and pub_date >= prev_us_session:
+                return " | 上一交易日消息（仅日期）"
+            return " | 昨日消息（仅日期）"
+    if prev_us_session is not None and pub_date >= prev_us_session:
+        return " | 周末/休市未开盘新催化"
+    if age_days >= 1:
+        return f" | {max(age_days, 1)}天前消息-需核查是否已定价"
+    return ""
+
+
+# 只剥离可识别的来源后缀；通用"短横线后一段"规则会把 "guidance - raised" / "guidance - cut" 合并成一条
+_KNOWN_NEWS_SOURCES = (
+    "reuters", "bloomberg", "yahoo finance", "yahoo", "cnbc", "marketwatch", "seeking alpha",
+    "benzinga", "investing.com", "the wall street journal", "wall street journal", "wsj", "barron's",
+    "barrons", "the motley fool", "motley fool", "zacks", "nasdaq", "business wire", "businesswire",
+    "pr newswire", "prnewswire", "globenewswire", "globe newswire", "associated press", "ap news",
+    "cnn", "cnn business", "fox business", "tipranks", "financial times", "ft", "forbes",
+    "the information", "axios", "techcrunch", "the verge", "investor's business daily", "ibd",
+    "新浪财经", "东方财富", "东方财富网", "财联社", "证券时报", "华尔街见闻", "第一财经", "格隆汇",
+    "智通财经", "富途牛牛", "雪球", "金十数据", "中国证券报", "上海证券报", "经济观察报", "21世纪经济报道",
+)
+
+
+def _news_title_key(title: str, source: Optional[str] = None) -> str:
+    """Normalized title used to merge syndicated copies of the same story."""
+    text = re.sub(r"\s+", " ", str(title or "")).strip().lower()
+    match = re.search(r"\s*[-|–—]\s*([^-|–—]{2,40})$", text)
+    if match:
+        suffix = match.group(1).strip()
+        known = {name.lower() for name in _KNOWN_NEWS_SOURCES}
+        source_text = str(source or "").strip().lower()
+        if source_text:
+            known.add(source_text)
+            # 来源字段常是域名（如 reuters.com）
+            known.add(re.sub(r"^www\.|\.(com|net|org|cn|co|io)(\.\w+)?$", "", source_text))
+        if suffix in known:
+            text = text[: match.start()]
+    return re.sub(r"[^\w\u4e00-\u9fff]+", "", text)
+
+
 def _previous_us_trading_session(us_today: date) -> date:
     """Return the most recent US trading session date strictly before ``us_today``."""
     try:
@@ -3683,6 +3775,12 @@ class SearchService:
             if published > latest:
                 dropped_future += 1
                 continue
+            # 有精确时间戳且晚于当前：决策时点之后才发布，不能作为输入
+            if valid_pub_ts is not None and is_future_news(
+                valid_pub_ts, None, now_ts=_market_now_ts(), today=today
+            ):
+                dropped_future += 1
+                continue
 
             filtered.append(
                 SearchResult(
@@ -3768,6 +3866,10 @@ class SearchService:
                     continue
                 if earliest is not None and normalized_date < earliest:
                     continue
+            if valid_pub_ts is not None and is_future_news(
+                valid_pub_ts, None, now_ts=_market_now_ts(), today=today
+            ):
+                continue  # 决策时点之后才发布的条目不作为输入
             normalized_results.append(
                 SearchResult(
                     title=clean_title,
@@ -4589,6 +4691,11 @@ class SearchService:
         # 只输出有实际结果的维度，跳过搜索失败/无结果的维度，
         # 避免将错误信息（如 "余额不足"、"HTTP 403"）浪费 LLM token。
         skipped_dims: List[str] = []
+        now_ts = _market_now_ts()
+        # 同一事件的转载只展示一次，避免多篇转载被模型当作多条独立证据
+        seen_titles: Dict[str, str] = {}
+        merged_duplicates = 0
+        isolated_future = 0
 
         for dim_name in display_order:
             if dim_name not in intel_results:
@@ -4604,7 +4711,24 @@ class SearchService:
                 continue
 
             lines.append(f"\n{dim_desc} (来源: {resp.provider}):")
-            for i, r in enumerate(resp.results[:4], 1):
+            shown = 0
+            for r in resp.results:
+                if shown >= 4:
+                    break
+                # 发布时间晚于决策时点：不进入分析正文，只在末尾计数提示
+                if dim_name in _FRESHNESS_TAG_DIMS and is_future_news(
+                    getattr(r, "published_ts", None), r.published_date, now_ts=now_ts, today=today_local
+                ):
+                    isolated_future += 1
+                    continue
+                title_key = _news_title_key(r.title, getattr(r, "source", None))
+                if title_key and title_key in seen_titles:
+                    merged_duplicates += 1
+                    continue
+                if title_key:
+                    seen_titles[title_key] = dim_name
+                shown += 1
+                i = shown
                 date_str = ""
                 if r.published_date:
                     badge = ""
@@ -4613,19 +4737,31 @@ class SearchService:
                             r.published_date,
                             target_tz=report_tz if inferred_report_market else None,
                         )
-                        if pub_date is not None:
-                            age_days = (today_local - pub_date).days
-                            if age_days <= 1:
-                                badge = " | 近24h新催化"
-                            elif prev_us_session is not None and pub_date >= prev_us_session:
-                                badge = " | 周末/休市未开盘新催化"
-                            elif age_days >= 2:
-                                badge = f" | {age_days}天前消息-需核查是否已定价"
+                        raw_ts = getattr(r, "published_ts", None)
+                        valid_ts = (
+                            float(raw_ts)
+                            if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and raw_ts > 0
+                            else None
+                        )
+                        badge = _news_freshness_badge(
+                            published_ts=valid_ts,
+                            pub_date=pub_date,
+                            today_local=today_local,
+                            prev_us_session=prev_us_session,
+                            now_ts=now_ts,
+                        )
                     date_str = f" [{r.published_date}{badge}]"
                 lines.append(f"  {i}. {r.title}{date_str}")
                 snippet = r.snippet[:150] if len(r.snippet) > 20 else r.snippet
                 lines.append(f"     {snippet}...")
 
+        if merged_duplicates:
+            logger.info("[情报格式化] %s: 合并 %d 条重复转载标题", stock_name, merged_duplicates)
+        if isolated_future:
+            logger.warning("[情报格式化] %s: 隔离 %d 条发布时间晚于当前的新闻", stock_name, isolated_future)
+            lines.append(
+                f"\n⚠️ 另有 {isolated_future} 条新闻的发布时间晚于当前分析时点，时间异常，已隔离、未作为分析依据。"
+            )
         if skipped_dims:
             logger.info(
                 "[情报格式化] %s: 跳过无效维度 (%d/%d): %s",

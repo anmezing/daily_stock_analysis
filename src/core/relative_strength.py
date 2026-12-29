@@ -26,15 +26,27 @@ def _to_float(value: Any) -> Optional[float]:
     return number
 
 
+def _date_key(value: Any) -> Optional[str]:
+    text = str(value or "").strip()[:10]
+    return text if len(text) == 10 and text[4] == "-" and text[7] == "-" else None
+
+
 def _closes_from_history(history: Sequence[Dict[str, Any]]) -> List[float]:
+    closes, _ = _closes_and_last_date(history)
+    return closes
+
+
+def _closes_and_last_date(history: Sequence[Dict[str, Any]]) -> "tuple[List[float], Optional[str]]":
     closes: List[float] = []
+    last_date: Optional[str] = None
     for bar in history or []:
         if not isinstance(bar, dict):
             continue
         close = _to_float(bar.get("close"))
         if close is not None and close > 0:
             closes.append(close)
-    return closes
+            last_date = _date_key(bar.get("date"))
+    return closes, last_date
 
 
 def _return_pct(closes: Sequence[float], days: int) -> Optional[float]:
@@ -63,17 +75,25 @@ def compute_relative_strength(
     benchmark: str = "SPY",
     benchmark_return_20d: Any = None,
     benchmark_return_60d: Any = None,
+    current_date: Any = None,
 ) -> Dict[str, Any]:
     """Return 20d/60d excess return versus the benchmark.
 
     ``history`` is ascending and normally excludes today; ``current_close`` is
     appended when present so the comparison includes the analysis day.
+    Duplicates are detected by **date** (``current_date`` vs the last bar's
+    ``date``): a flat close equal to yesterday's is still a new day, and the
+    old price-equality check dropped it and shifted the whole window by one day.
     """
-    closes = _closes_from_history(history)
+    closes, last_date = _closes_and_last_date(history)
     close = _to_float(current_close)
     if close is not None and close > 0:
-        # Avoid double-counting when the caller already included today.
-        if not closes or abs(closes[-1] - close) > 1e-9:
+        today_key = _date_key(current_date)
+        if today_key is not None and last_date is not None and last_date >= today_key:
+            # 历史已含当天（或更晚）：用当前价更新当天收盘，不重复追加
+            if last_date == today_key:
+                closes[-1] = close
+        else:
             closes.append(close)
     if len(closes) < 6:
         return {}

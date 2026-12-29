@@ -40,6 +40,7 @@ from src.notification_sender.telegram_sender import (
     sanitize_telegram_code_span,
 )
 from src.services.intraday_sentinel_service import IntradaySentinelService, get_intraday_sentinel
+from src.services.portfolio_service import PortfolioConflictError
 from src.services.position_tracker_service import PositionTrackerService, get_position_tracker
 
 logger = logging.getLogger(__name__)
@@ -75,6 +76,8 @@ class TelegramBotPoller:
         self._offset: int = 0
         # chat_id -> (mode, symbol, created_ts)
         self._pending_inputs: Dict[str, Tuple[str, str, float]] = {}
+        # chat_id -> alert event id of a pending custom-price buy (binds the fill to that alert's plan)
+        self._pending_event_ids: Dict[str, str] = {}
 
     @property
     def tracker(self) -> PositionTrackerService:
@@ -300,15 +303,40 @@ class TelegramBotPoller:
 
         sym = canonical_stock_code(parts[2]) if len(parts) >= 3 else ""
         price = self._parse_positive_float(parts[3]) if len(parts) >= 4 else None
+        # 盘中提醒的按钮带事件号：pos:buy|half|clear:SYM:PRICE:EID，pos:askbuy:SYM:EID
+        if action == "askbuy":
+            event_id = parts[3] if len(parts) >= 4 and parts[3] else None
+        else:
+            event_id = parts[4] if len(parts) >= 5 and parts[4] else None
 
         if action == "buy" and sym and price:
-            return self._execute_buy(sym, price, quantity=1.0, quick_button=True)
+            return self._execute_buy(sym, price, quantity=1.0, quick_button=True, event_id=event_id)
         if action == "askbuy" and sym:
             self._pending_inputs[chat_id] = ("buy", sym, time.time())
+            if event_id:
+                self._pending_event_ids[chat_id] = event_id
+            else:
+                self._pending_event_ids.pop(chat_id, None)
             return (
                 f"✏️ 请直接回复 *{sym}* 的实际买入价格（可附带股数，例如：`140.6` 或 `140.6 50`，发 `取消` 退出）：",
                 None,
             )
+        if action in ("half", "clear") and sym and event_id:
+            status, event_plan = self._claim(event_id, action, sym)
+            if status == "duplicate":
+                # 已入账：只补做尚未完成的盯盘同步，不重复卖出
+                return self._duplicate_reply(event_id, action, sym, event_plan), None
+            refusal = self._claim_refusal(status, action, sym)
+            if refusal:
+                return refusal, None
+            ended = self._button_holding_ended(event_plan, sym)
+            if ended:
+                self.sentinel.release_event_action(event_id, action)
+                return ended, None
+            uid = f"tg:{event_id}:{action}"
+            if action == "half" and price:
+                return self._execute_sell(sym, price, sell_ratio=0.5, trade_uid=uid, event_id=event_id)
+            return self._execute_clear(sym, price=price, trade_uid=uid, event_id=event_id)
         if action == "half" and sym and price:
             return self._execute_sell(sym, price, sell_ratio=0.5)
         if action == "clear" and sym:
@@ -341,9 +369,11 @@ class TelegramBotPoller:
             mode, sym, created_ts = pending
             if text in ("取消", "cancel", "/cancel"):
                 self._pending_inputs.pop(chat_id, None)
+                self._pending_event_ids.pop(chat_id, None)
                 return f"已取消 {sym} 的价格录入。", None
             if (time.time() - created_ts) > PENDING_INPUT_TTL_SECONDS:
                 self._pending_inputs.pop(chat_id, None)
+                self._pending_event_ids.pop(chat_id, None)
             else:
                 m_pure_nums = re.fullmatch(
                     r"\$?\s*(\d+(?:\.\d+)?)(?:[\s,，]+(\d+(?:\.\d+)?))?\s*",
@@ -351,13 +381,15 @@ class TelegramBotPoller:
                 )
                 if m_pure_nums:
                     self._pending_inputs.pop(chat_id, None)
+                    pending_eid = self._pending_event_ids.pop(chat_id, None)
                     price = float(m_pure_nums.group(1))
                     qty = float(m_pure_nums.group(2)) if m_pure_nums.group(2) else 1.0
                     if mode == "buy":
-                        return self._execute_buy(sym, price, quantity=qty)
+                        return self._execute_buy(sym, price, quantity=qty, event_id=pending_eid)
                     return self._execute_sell(sym, price, quantity=qty)
                 # User sent a new command instead of a price — clear stale dialog and route normally
                 self._pending_inputs.pop(chat_id, None)
+                self._pending_event_ids.pop(chat_id, None)
 
         # 2. Help / Start
         if text.lower() in ("/start", "/help", "帮助", "菜单", "help"):
@@ -456,40 +488,178 @@ class TelegramBotPoller:
         price: float,
         quantity: float = 1.0,
         quick_button: bool = False,
+        event_id: Optional[str] = None,
     ) -> Tuple[str, Optional[List[List[Dict[str, str]]]]]:
         if not sym or get_market_for_stock(sym) is None or ":" in sym:
             return f"❌ 无法识别股票代码：`{sanitize_telegram_code_span(sym)}`", None
+        event_plan: Optional[Dict[str, Any]] = None
+        trade_uid: Optional[str] = None
+        if event_id:
+            status, event_plan = self._claim(event_id, "buy", sym)
+            if status == "duplicate":
+                return self._duplicate_reply(event_id, "buy", sym, event_plan), None
+            refusal = self._claim_refusal(status, "buy", sym)
+            if refusal:
+                return refusal, None
+            if isinstance(event_plan, dict):
+                event_plan["event_id"] = event_id
+            # 同一提醒的同一动作在持仓表里有唯一 trade_uid：与成交写入在同一事务内去重，进程重启后仍有效
+            trade_uid = f"tg:{event_id}:buy"
         try:
-            updated = self.tracker.record_buy(sym, price=price, quantity=quantity)
-            watch = self.sentinel.on_position_changed(sym, updated)
-            stop_p = watch.get("hard_stop")
-            tp_p = watch.get("take_profit_1")
-            stop_txt = f"${float(stop_p):.2f}" if stop_p else "自动跟踪"
-            tp_txt = f"${float(tp_p):.2f}" if tp_p else "自动跟踪"
-            tip = (
-                f"\n💡 如需补充股数或加仓，可随时发：`买 {sym} 价格 股数`"
-                if quick_button
-                else ""
-            )
-            msg = (
-                f"✅ *已记入买入 {sym}*\n"
-                f"• 本次成交：${price:.2f} × {quantity:g} 股\n"
-                f"• 当前总持仓：*{updated['quantity']:g} 股*｜最新加权成本：*${updated['avg_cost']:.2f}*\n"
-                f"• 盘中盯盘已实时切换为【持仓护航模式】：\n"
-                f"  - 硬止损告警线：*{stop_txt}*\n"
-                f"  - 第一止盈目标：*{tp_txt}*"
-                f"{tip}"
-            )
-            clear_cb = f"pos:clear:{sym}"
-            kb = [
-                [
-                    {"text": "📊 查看全部持仓", "callback_data": "pos:list"},
-                    *([{"text": f"🔴 一键清仓 {sym}", "callback_data": clear_cb}] if len(clear_cb.encode("utf-8")) <= 64 else []),
-                ]
-            ]
-            return msg, kb
+            updated = self.tracker.record_buy(sym, price=price, quantity=quantity, trade_uid=trade_uid)
+        except PortfolioConflictError:
+            return self._duplicate_reply(event_id, "buy", sym, event_plan), None
         except Exception as exc:
+            # 写入本身失败（事务回滚、没有成交入账）：释放按钮，允许重试
+            if event_id:
+                self.sentinel.release_event_action(event_id, "buy")
             return f"❌ 记入买入失败：{escape_telegram_markdown_v1(exc)}", None
+
+        sync_note = ""
+        try:
+            watch = self.sentinel.on_position_changed(sym, updated, event_plan=event_plan)
+            if event_id:
+                self.sentinel.mark_event_sync(event_id, "buy", pending=False)
+        except Exception as exc:
+            # 已入账：不释放按钮、不回滚成交，只标记盯盘同步待重试
+            logger.warning("[TelegramPoller] %s 买入已入账但盯盘同步失败: %s", sym, exc)
+            watch = {}
+            sync_note = "\n• ⚠️ 已入账，但盯盘保护同步失败：再点一次同一按钮会只补做同步，不会重复记入"
+            if event_id:
+                try:
+                    self.sentinel.mark_event_sync(event_id, "buy", pending=True)
+                except Exception:
+                    pass
+        stop_p = watch.get("hard_stop")
+        tp_p = watch.get("take_profit_1")
+        stop_txt = f"${float(stop_p):.2f}" if stop_p else "自动跟踪"
+        tp_txt = f"${float(tp_p):.2f}" if tp_p else "自动跟踪"
+        tip = f"\n💡 如需补充股数或加仓，可随时发：`买 {sym} 价格 股数`" if quick_button else ""
+        plan_line = self._fill_plan_line(watch, event_plan, event_id, price)
+        msg = (
+            f"✅ *已记入买入 {sym}*\n"
+            f"• 本次成交：${price:.2f} × {quantity:g} 股\n"
+            f"• 当前总持仓：*{updated['quantity']:g} 股*｜最新加权成本：*${updated['avg_cost']:.2f}*\n"
+            f"• 盘中盯盘已实时切换为【持仓护航模式】：\n"
+            f"  - 硬止损告警线：*{stop_txt}*\n"
+            f"  - 第一止盈目标：*{tp_txt}*"
+            f"{plan_line}"
+            f"{sync_note}"
+            f"{tip}"
+        )
+        clear_cb = f"pos:clear:{sym}"
+        kb = [
+            [
+                {"text": "📊 查看全部持仓", "callback_data": "pos:list"},
+                *([{"text": f"🔴 一键清仓 {sym}", "callback_data": clear_cb}] if len(clear_cb.encode("utf-8")) <= 64 else []),
+            ]
+        ]
+        return msg, kb
+
+    @staticmethod
+    def _fill_plan_line(watch: Dict[str, Any], event_plan: Optional[Dict[str, Any]], event_id: Optional[str], price: float) -> str:
+        fill_plan = watch.get("fill_plan") if isinstance(watch.get("fill_plan"), dict) else None
+        if event_plan and fill_plan and fill_plan.get("event_id") == event_id:
+            alert_p = fill_plan.get("alert_price")
+            alert_rr = fill_plan.get("alert_reward_risk")
+            fill_rr = fill_plan.get("fill_reward_risk")
+            rr_txt = f"{fill_rr:.2f}" if isinstance(fill_rr, (int, float)) else "无有效目标"
+            line = f"\n• 止损/目标沿用该提醒的计划；按成交价含成本盈亏比 {rr_txt}"
+            if isinstance(alert_p, (int, float)) and abs(float(alert_p) - price) >= 0.01:
+                alert_rr_txt = f"{alert_rr:.2f}" if isinstance(alert_rr, (int, float)) else "N/A"
+                line += f"（提醒价 ${float(alert_p):.2f} 时为 {alert_rr_txt}）"
+            return line
+        if event_plan and watch:
+            return "\n• ⚠️ 成交价已不在该提醒的止损/目标之间，改按持仓规则重算保护线，请核对"
+        return ""
+
+    def _button_holding_ended(self, event_plan: Optional[Dict[str, Any]], sym: str) -> Optional[str]:
+        """Refusal text when a sell button belongs to an earlier, already ended holding of ``sym``.
+
+        The alert stores the holding period it was issued for; if the current holding is a
+        different one (all lots of the old one closed), the old button must not sell the
+        new position. Plans without a recorded period (written before this check) keep
+        the previous behaviour.
+        """
+        plan_epoch = (event_plan or {}).get("position_epoch")
+        if not plan_epoch:
+            return None
+        try:
+            from src.services.intraday_sentinel_service import is_new_position_epoch
+
+            current = self.tracker.get_position(sym)
+        except Exception as exc:
+            logger.warning("[TelegramPoller] %s 未能核对按钮的持仓周期: %s", sym, exc)
+            return f"⚠️ 暂时无法核对 {sym} 的持仓，未登记卖出。请稍后重试。"
+        if current.get("has_position") and not current.get("position_epoch"):
+            return f"⚠️ 暂时无法核对 {sym} 的持仓周期，未登记卖出。请稍后重试。"
+        if current.get("has_position") and is_new_position_epoch(plan_epoch, current.get("position_epoch")):
+            return (
+                f"⚠️ 这条提醒属于已经结束的上一笔 {sym} 持仓，当前是新开的仓位，按钮未改动持仓。"
+                f"\n如新仓确有卖出成交，请发 `卖 {sym} 价格 股数` 按实际成交单独登记。"
+            )
+        return None
+
+    def _claim(self, event_id: str, action: str, sym: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Claim one button action of one alert. A state error does not block the trade:
+        the portfolio ``trade_uid`` still guarantees one fill per alert action."""
+        try:
+            return self.sentinel.claim_event_action(event_id, action, sym)
+        except Exception as exc:
+            logger.warning("[TelegramPoller] 提醒事件校验失败 %s %s（改由成交唯一号去重）: %s", sym, event_id, exc)
+            return "unchecked", None
+
+    @staticmethod
+    def _claim_refusal(status: str, action: str, sym: str) -> Optional[str]:
+        verb_buy = action == "buy"
+        if status == "duplicate":
+            verb = {"buy": "买入", "half": "减半仓", "clear": "清仓"}.get(action, action)
+            return (
+                f"ℹ️ 这条提醒的「{verb}」已登记过，本次未重复记入 {sym}。"
+                f"\n如确有追加成交，请发 `{'买' if verb_buy else '卖'} {sym} 价格 股数` 单独登记。"
+            )
+        if status == "expired":
+            return (
+                f"⏳ 这条提醒的按钮已过期（跨交易日或提醒已失效），未改动 {sym} 的持仓。"
+                f"\n如确已成交，请发 `{'买' if verb_buy else '卖'} {sym} 价格 股数` 手动登记。"
+            )
+        if status == "mismatch":
+            return f"❌ 按钮与股票 {sym} 不匹配，未改动持仓。"
+        return None
+
+    def _duplicate_reply(
+        self,
+        event_id: Optional[str],
+        action: str,
+        sym: str,
+        event_plan: Optional[Dict[str, Any]],
+    ) -> str:
+        """Second press of an already-recorded alert action: never re-record; finish a pending watch sync."""
+        base = self._claim_refusal("duplicate", action, sym) or ""
+        pending = isinstance(event_plan, dict) and bool((event_plan.get("sync_pending") or {}).get(action))
+        if not (event_id and pending):
+            return base
+        try:
+            position = self.tracker.get_position(sym)
+            fill = ((event_plan or {}).get("sync_fill") or {}).get(action)
+            if action != "buy" and isinstance(fill, dict) and not position.get("has_position") \
+                    and position.get("status") == "flat":
+                # 已确认空仓：补上这次卖出入账时返回的成交事实（前成本、所属持仓周期、入账时刻），
+                # 补同步与即时同步得到同一个止损记录；剩余股数只用真实回读，不用估算值。
+                # 这次卖出没有结束持仓（如减半）时，它的成交价不是离场价，不补
+                facts = {k: v for k, v in fill.items() if v is not None and k != "closes_position"}
+                if not fill.get("closes_position"):
+                    facts = {k: v for k, v in facts.items() if k not in self._CLOSING_ONLY_FACTS}
+                position = {**position, **facts}
+            plan = dict(event_plan or {}, event_id=event_id)
+            watch = self.sentinel.on_position_changed(sym, position, event_plan=plan if action == "buy" else None)
+            self.sentinel.mark_event_sync(event_id, action, pending=False)
+        except Exception as exc:
+            logger.warning("[TelegramPoller] %s 盯盘同步重试失败: %s", sym, exc)
+            return base + "\n• ⚠️ 盯盘保护同步仍未成功，请稍后再试"
+        stop_p = watch.get("hard_stop")
+        stop_txt = f"${float(stop_p):.2f}" if stop_p else "自动跟踪"
+        return base + f"\n• 已补做盯盘保护同步：当前保护线 *{stop_txt}*"
 
     def _execute_sell(
         self,
@@ -497,53 +667,141 @@ class TelegramBotPoller:
         price: float,
         quantity: Optional[float] = None,
         sell_ratio: Optional[float] = None,
+        trade_uid: Optional[str] = None,
+        event_id: Optional[str] = None,
     ) -> Tuple[str, Optional[List[List[Dict[str, str]]]]]:
+        action = "half" if sell_ratio == 0.5 and trade_uid else "sell"
         try:
-            updated = self.tracker.record_sell(sym, price=price, quantity=quantity, sell_ratio=sell_ratio)
-            if not updated.get("ok"):
-                return f"ℹ️ {escape_telegram_markdown_v1(updated.get('message') or f'当前未持有 {sym}')}", None
-            watch = self.sentinel.on_position_changed(sym, updated)
-            pnl_pct = updated.get("realized_pnl_pct")
-            pnl_txt = f"（本笔盈亏 *{pnl_pct:+.2f}%*）" if pnl_pct is not None else ""
-            if updated.get("has_position"):
-                stop_p = watch.get("hard_stop")
-                stop_txt = f"${float(stop_p):.2f}" if stop_p else "自动跟踪"
-                msg = (
-                    f"🟠 *已记入减仓 {sym}* {pnl_txt}\n"
-                    f"• 本次卖出：${price:.2f} × {updated['filled_quantity']:g} 股\n"
-                    f"• 剩余持仓：*{updated['quantity']:g} 股*（成本均价 ${updated['avg_cost']:.2f}）\n"
-                    f"• 剩余仓位盘中防守止损线：*{stop_txt}*"
-                )
-            else:
-                msg = (
-                    f"🔴 *已清仓 {sym}* {pnl_txt}\n"
-                    f"• 卖出均价：${price:.2f}（原成本 ${updated.get('prev_avg_cost', 0):.2f}）\n"
-                    f"• 盘中盯盘已自动切回【空仓观察买点模式】"
-                )
-            return msg, None
+            updated = self.tracker.record_sell(
+                sym, price=price, quantity=quantity, sell_ratio=sell_ratio, trade_uid=trade_uid
+            )
+        except PortfolioConflictError:
+            return self._duplicate_reply(event_id, action, sym, None), None
         except Exception as exc:
+            if event_id:
+                self.sentinel.release_event_action(event_id, action)
             return f"❌ 记入卖出失败：{escape_telegram_markdown_v1(exc)}", None
+        if not updated.get("ok"):
+            if event_id:
+                self.sentinel.release_event_action(event_id, action)
+            return f"ℹ️ {escape_telegram_markdown_v1(updated.get('message') or f'当前未持有 {sym}')}", None
+        if updated.get("position_refresh_failed"):
+            return self._refresh_pending_reply(sym, price, updated, event_id, action), None
+        sync_note = ""
+        try:
+            watch = self.sentinel.on_position_changed(sym, updated)
+        except Exception as exc:
+            logger.warning("[TelegramPoller] %s 卖出已入账但盯盘同步失败: %s", sym, exc)
+            watch = {}
+            sync_note = self._sell_sync_note(event_id, action, updated)
+        pnl_pct = updated.get("realized_pnl_pct")
+        pnl_txt = f"（本笔盈亏 *{pnl_pct:+.2f}%*）" if pnl_pct is not None else ""
+        if updated.get("has_position"):
+            stop_p = watch.get("hard_stop")
+            stop_txt = f"${float(stop_p):.2f}" if stop_p else "自动跟踪"
+            msg = (
+                f"🟠 *已记入减仓 {sym}* {pnl_txt}\n"
+                f"• 本次卖出：${price:.2f} × {updated['filled_quantity']:g} 股\n"
+                f"• 剩余持仓：*{updated['quantity']:g} 股*（成本均价 ${updated['avg_cost']:.2f}）\n"
+                f"• 剩余仓位盘中防守止损线：*{stop_txt}*"
+            )
+        else:
+            msg = (
+                f"🔴 *已清仓 {sym}* {pnl_txt}\n"
+                f"• 卖出均价：${price:.2f}（原成本 ${updated.get('prev_avg_cost', 0):.2f}）\n"
+                f"• 盘中盯盘已自动切回【空仓观察买点模式】"
+            )
+        return msg + sync_note, None
+
+    _FILL_FACTS = ("prev_avg_cost", "filled_price", "filled_quantity", "realized_pnl_pct", "realized_pnl_amount",
+                   "sold_position_epoch")
+    # 只有结束了这笔持仓的卖出才能提供离场价与实现盈亏；部分卖出（减半）只提供成本与所属周期
+    _CLOSING_ONLY_FACTS = ("filled_price", "filled_quantity", "realized_pnl_pct", "realized_pnl_amount")
+
+    def _mark_sell_sync_pending(
+        self, event_id: Optional[str], action: str, updated: Optional[Dict[str, Any]] = None
+    ) -> bool:
+        """A recorded sell whose watch sync failed: keep the button claimed, retry only the sync.
+
+        The facts of the recorded fill are kept with the pending mark so the retry can
+        rebuild the same stop-out record (an estimated remaining quantity is never kept).
+        """
+        if not event_id:
+            return False
+        fill = {k: (updated or {}).get(k) for k in self._FILL_FACTS if (updated or {}).get(k) is not None}
+        if fill:
+            fill["closes_position"] = (updated or {}).get("action") == "clear"
+            fill["fill_recorded_at"] = time.time()
+        try:
+            self.sentinel.mark_event_sync(event_id, action, pending=True, fill=fill or None)
+            return True
+        except Exception:
+            return False
+
+    def _sell_sync_note(self, event_id: Optional[str], action: str, updated: Optional[Dict[str, Any]] = None) -> str:
+        if self._mark_sell_sync_pending(event_id, action, updated):
+            return "\n• ⚠️ 已入账，但盯盘保护同步失败：再点一次同一按钮只补做同步，不会重复记入"
+        return "\n• ⚠️ 已入账，但盯盘保护同步失败，下一轮哨兵会按最新持仓接管"
+
+    def _refresh_pending_reply(
+        self,
+        sym: str,
+        price: Optional[float],
+        updated: Dict[str, Any],
+        event_id: Optional[str],
+        action: str,
+    ) -> str:
+        """Sell committed but the position could not be re-read: report it as recorded, never as failed."""
+        retry = self._mark_sell_sync_pending(event_id, action, updated)
+        price_txt = f"${float(price):.2f}" if isinstance(price, (int, float)) else "成交价"
+        est = updated.get("estimated_quantity")
+        est_txt = f"（按入账前持仓估算剩余约 {float(est):g} 股）" if isinstance(est, (int, float)) else ""
+        return (
+            f"🟠 *已记入卖出 {sym}*，最新仓位待刷新\n"
+            f"• 本次卖出：{price_txt} × {float(updated.get('filled_quantity') or 0):g} 股{est_txt}\n"
+            "• 读取最新持仓失败，未同步盯盘保护"
+            + (
+                "：再点一次同一按钮只会重新查询并同步，不会重复记入"
+                if retry
+                else "：可发 `持仓` 重新查询，下一轮哨兵会按最新持仓接管"
+            )
+        )
 
     def _execute_clear(
         self,
         sym: str,
         price: Optional[float] = None,
+        trade_uid: Optional[str] = None,
+        event_id: Optional[str] = None,
     ) -> Tuple[str, Optional[List[List[Dict[str, str]]]]]:
         try:
-            updated = self.tracker.clear_position(sym, price=price)
-            if not updated.get("ok"):
-                return f"ℹ️ {escape_telegram_markdown_v1(updated.get('message') or f'{sym} 当前已是空仓')}", None
-            self.sentinel.on_position_changed(sym, updated)
-            pnl_pct = updated.get("realized_pnl_pct")
-            pnl_txt = f"（实现盈亏 *{pnl_pct:+.2f}%*）" if pnl_pct is not None else ""
-            msg = (
-                f"🔴 *已全部清仓 {sym}* {pnl_txt}\n"
-                f"• 结算价：${updated['filled_price']:.2f}（原成本 ${updated.get('prev_avg_cost', 0):.2f}）\n"
-                f"• 盘中盯盘已自动切回【空仓观察买点模式】"
-            )
-            return msg, None
+            updated = self.tracker.clear_position(sym, price=price, trade_uid=trade_uid)
+        except PortfolioConflictError:
+            return self._duplicate_reply(event_id, "clear", sym, None), None
         except Exception as exc:
+            if event_id:
+                self.sentinel.release_event_action(event_id, "clear")
             return f"❌ 清仓记录失败：{escape_telegram_markdown_v1(exc)}", None
+        if not updated.get("ok"):
+            if event_id:
+                self.sentinel.release_event_action(event_id, "clear")
+            return f"ℹ️ {escape_telegram_markdown_v1(updated.get('message') or f'{sym} 当前已是空仓')}", None
+        if updated.get("position_refresh_failed"):
+            return self._refresh_pending_reply(sym, updated.get("filled_price"), updated, event_id, "clear"), None
+        sync_note = ""
+        try:
+            self.sentinel.on_position_changed(sym, updated)
+        except Exception as exc:
+            logger.warning("[TelegramPoller] %s 清仓已入账但盯盘同步失败: %s", sym, exc)
+            sync_note = self._sell_sync_note(event_id, "clear", updated)
+        pnl_pct = updated.get("realized_pnl_pct")
+        pnl_txt = f"（实现盈亏 *{pnl_pct:+.2f}%*）" if pnl_pct is not None else ""
+        msg = (
+            f"🔴 *已全部清仓 {sym}* {pnl_txt}\n"
+            f"• 结算价：${updated['filled_price']:.2f}（原成本 ${updated.get('prev_avg_cost', 0):.2f}）\n"
+            f"• 盘中盯盘已自动切回【空仓观察买点模式】"
+        )
+        return msg + sync_note, None
 
     def _render_positions_summary(self) -> Tuple[str, Optional[List[List[Dict[str, str]]]]]:
         positions = self.tracker.list_positions()

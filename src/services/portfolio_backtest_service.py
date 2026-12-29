@@ -13,7 +13,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from datetime import date, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from data_provider.base import canonical_stock_code
 from src.core.backtest_engine import BacktestEngine
@@ -44,6 +44,11 @@ class _Signal:
     decision: str
     score: int
     is_premarket: bool = False
+
+
+def _availability_key(signal: _Signal) -> Tuple[date, int]:
+    """When a signal became available: a pre-market call on day D is later than D-1's close."""
+    return (signal.signal_date, 0 if signal.is_premarket else 1)
 
 
 @dataclass
@@ -173,8 +178,9 @@ class PortfolioBacktestService:
         cost_rate = (float(cfg.commission_bps) + float(cfg.slippage_bps)) / 10_000.0
         calendar_index = {day: index for index, day in enumerate(calendar)}
         # 同一天信号按分数排序，选 Top N；买入在下一个可用交易日开盘执行
-        entries_by_day: Dict[date, List[_Signal]] = {}
-        exits_by_day: Dict[date, List[str]] = {}
+        # 同一股票落在同一执行开盘的多条指令，只执行最后可得的那条：
+        # 前一日收盘后的买入 + 次日盘前的卖出都指向次日开盘时，旧买单已被新结论取代
+        latest_order: Dict[Tuple[str, date], _Signal] = {}
         for signal in signals:
             code_bars = bars.get(signal.code, {})
             exec_day = next(
@@ -187,10 +193,18 @@ class PortfolioBacktestService:
             )
             if exec_day is None:
                 continue
+            key = (signal.code, exec_day)
+            current = latest_order.get(key)
+            if current is None or _availability_key(signal) >= _availability_key(current):
+                latest_order[key] = signal
+
+        entries_by_day: Dict[date, List[_Signal]] = {}
+        exits_by_day: Dict[date, List[str]] = {}
+        for (code, exec_day), signal in latest_order.items():
             if signal.decision == "buy" and signal.score >= cfg.min_score:
                 entries_by_day.setdefault(exec_day, []).append(signal)
             elif signal.decision == "sell":
-                exits_by_day.setdefault(exec_day, []).append(signal.code)
+                exits_by_day.setdefault(exec_day, []).append(code)
 
         cash = float(cfg.initial_capital)
         positions: Dict[str, _Position] = {}
@@ -202,9 +216,13 @@ class PortfolioBacktestService:
         previous_equity = cash
         previous_day: Optional[date] = None
 
+        # 停牌/缺价日按最后一个有效收盘估值（而不是回到成本价），并单独计数
+        last_close: Dict[str, float] = {}
+        missing_price_marks = 0
+
         for day in calendar:
             sizing_equity = (
-                cash + self._market_value(positions, bars, previous_day)
+                cash + self._market_value(positions, bars, previous_day, last_close)[0]
                 if previous_day is not None
                 else cash
             )
@@ -255,7 +273,12 @@ class PortfolioBacktestService:
                 positions[signal.code] = position
 
             # 4) 收盘估值
-            market_value = self._market_value(positions, bars, day)
+            for code in positions:
+                bar = bars.get(code, {}).get(day)
+                if bar is not None and bar.close:
+                    last_close[code] = float(bar.close)
+            market_value, missing_today = self._market_value(positions, bars, day, last_close)
+            missing_price_marks += missing_today
             equity = cash + market_value
             if previous_equity > 0:
                 daily_returns.append((equity - previous_equity) / previous_equity)
@@ -277,7 +300,11 @@ class PortfolioBacktestService:
         last_day = calendar[-1]
         for code in list(positions):
             bar = bars.get(code, {}).get(last_day)
-            price = float(bar.close) if bar and bar.close else positions[code].entry_price
+            price = (
+                float(bar.close)
+                if bar and bar.close
+                else last_close.get(code, positions[code].entry_price)
+            )
             cash += self._close_position(positions[code], price, last_day, cost_rate, trades)
             positions.pop(code, None)
 
@@ -293,18 +320,28 @@ class PortfolioBacktestService:
             equity_curve=equity_curve,
             calendar=calendar,
         )
+        metrics["missing_price_marks"] = missing_price_marks
         return PortfolioBacktestResult(metrics=metrics, equity_curve=equity_curve, trades=trades)
 
     @staticmethod
     def _market_value(
-        positions: Dict[str, _Position], bars: Dict[str, Dict[date, Any]], day: date
-    ) -> float:
+        positions: Dict[str, _Position],
+        bars: Dict[str, Dict[date, Any]],
+        day: date,
+        last_close: Optional[Dict[str, float]] = None,
+    ) -> Tuple[float, int]:
+        """Return (market value, number of positions priced without a bar that day)."""
         total = 0.0
+        missing = 0
         for code, position in positions.items():
             bar = bars.get(code, {}).get(day)
-            price = float(bar.close) if bar and bar.close else position.entry_price
+            if bar and bar.close:
+                price = float(bar.close)
+            else:
+                missing += 1
+                price = (last_close or {}).get(code, position.entry_price)
             total += position.shares * price
-        return total
+        return total, missing
 
     @staticmethod
     def _close_position(

@@ -13,9 +13,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import and_, delete, desc, func, select
 
+from src.core.signal_semantics import analysis_quality_issues
 from src.storage import BacktestResult, BacktestSummary, DatabaseManager, AnalysisHistory
 
 logger = logging.getLogger(__name__)
+
+# 候选查询最多扫描的页数（每页 limit 条）：跳过无效/被取代记录后继续往前找有效信号
+_CANDIDATE_SCAN_PAGES = 20
 
 
 class BacktestRepository:
@@ -49,14 +53,8 @@ class BacktestRepository:
 
         if not str(payload.get("model_used") or "").strip():
             return False
-        if payload.get("success") is False:
-            return False
-        if payload.get("numeric_consistency") is False:
-            return False
-        if str(payload.get("parse_mode") or "structured").strip().lower() in {
-            "text_fallback",
-            "truncated",
-        }:
+        # 与盘中盯盘挂载共用同一口径（src/core/signal_semantics.py）
+        if analysis_quality_issues(payload):
             return False
 
         advice = str(
@@ -101,39 +99,123 @@ class BacktestRepository:
                 )
                 query = query.where(AnalysisHistory.id.not_in(existing_ids))
 
-            query = query.order_by(desc(AnalysisHistory.created_at)).limit(limit)
-            rows = session.execute(query).scalars().all()
+            # 稳定顺序 + 分页：被取代的旧分析、占位/降级记录永远不会结算，若先 LIMIT 再过滤，
+            # 它们会一直占住批次名额，挡住更早的有效信号。这里按页读取，直到凑满 limit 条
+            # 有效代表或读完（最多扫描 _CANDIDATE_SCAN_PAGES 页）。
+            query = query.order_by(desc(AnalysisHistory.created_at), desc(AnalysisHistory.id))
 
-        evaluable = [row for row in rows if self._is_evaluable(row)]
-        skipped = len(rows) - len(evaluable)
-        if skipped:
-            logger.info(
-                "回测跳过 %s 条占位/降级分析记录（无 model_used、解析失败或待补充）",
-                skipped,
-            )
-
-        # 同一天同一只股票可能被手动/定时重复分析多次，结论和收益完全相同。
-        # 全部计入会让某一天在统计里被重复加权（还可能是同一天里矛盾的结论）。
-        # rows 已按 created_at 倒序，保留每天最新的一条。
+        page_size = max(int(limit), 1)
         deduped: List[AnalysisHistory] = []
         seen: set = set()
-        for row in evaluable:
-            snap_raw = getattr(row, "context_snapshot", None)
-            signal_day = self.parse_analysis_date_from_snapshot(snap_raw) or (
-                row.created_at.date() if getattr(row, "created_at", None) else None
-            )
-            key = (getattr(row, "code", None), signal_day, self.is_premarket_analysis(snap_raw))
-            if key in seen:
+        skipped_invalid = 0
+        skipped_duplicate = 0
+        for page in range(_CANDIDATE_SCAN_PAGES):
+            with self.db.get_session() as session:
+                rows = list(session.execute(query.offset(page * page_size).limit(page_size)).scalars().all())
+            if not rows:
+                break
+            evaluable = [row for row in rows if self._is_evaluable(row)]
+            skipped_invalid += len(rows) - len(evaluable)
+            if not evaluable:
                 continue
-            seen.add(key)
-            deduped.append(row)
+            # 同一天同一只股票可能被手动/定时重复分析多次，结论和收益完全相同。
+            # 全部计入会让某一天在统计里被重复加权（还可能是同一天里矛盾的结论）。
+            # 先在"全部可评估分析"（含已回测完的）里为每个信号选出最新一条，再排除已完成项：
+            # 只在本批未完成记录里去重时，上次被去重掉的旧分析会在下一轮变成候选，重复计数。
+            latest_by_key, peers_by_key = self._signal_representatives(evaluable, cutoff_dt)
+            for row in evaluable:
+                key = self._signal_key(row)
+                representative = latest_by_key.get(key)
+                if (representative is not None and representative.id != row.id) or key in seen:
+                    skipped_duplicate += 1
+                    continue
+                seen.add(key)
+                row.superseded_analysis_ids = [
+                    peer_id for peer_id in peers_by_key.get(key, []) if peer_id != row.id
+                ]
+                deduped.append(row)
+                if len(deduped) >= int(limit):
+                    break
+            if len(deduped) >= int(limit) or len(rows) < page_size:
+                break
 
-        if len(deduped) != len(evaluable):
+        if skipped_invalid:
             logger.info(
-                "回测跳过 %s 条同一信号日的重复分析",
-                len(evaluable) - len(deduped),
+                "回测跳过 %s 条占位/降级分析记录（无 model_used、解析失败或待补充）",
+                skipped_invalid,
             )
+        if skipped_duplicate:
+            logger.info("回测跳过 %s 条同一信号日的重复分析", skipped_duplicate)
         return deduped
+
+    def _signal_key(self, row: AnalysisHistory) -> Tuple[Any, Any, bool]:
+        snap_raw = getattr(row, "context_snapshot", None)
+        signal_day = self.parse_analysis_date_from_snapshot(snap_raw) or (
+            row.created_at.date() if getattr(row, "created_at", None) else None
+        )
+        return (getattr(row, "code", None), signal_day, self.is_premarket_analysis(snap_raw))
+
+    def _signal_representatives(
+        self,
+        evaluable: List[AnalysisHistory],
+        cutoff_dt: datetime,
+    ) -> Tuple[Dict[Any, AnalysisHistory], Dict[Any, List[int]]]:
+        """Latest evaluable analysis per (code, signal day, session) among all eligible rows.
+
+        Looks at already-evaluated peers too, so the chosen representative does
+        not depend on which rows a previous run happened to complete.
+        """
+        codes = sorted({row.code for row in evaluable if getattr(row, "code", None)})
+        created = [row.created_at for row in evaluable if getattr(row, "created_at", None)]
+        if not codes or not created:
+            return {}, {}
+        # 信号日可能与服务器本地 created_at 相差一天（跨时区），多取几天的同股分析
+        window_start = min(created) - timedelta(days=3)
+        with self.db.get_session() as session:
+            peers = session.execute(
+                select(AnalysisHistory)
+                .where(
+                    and_(
+                        AnalysisHistory.code.in_(codes),
+                        AnalysisHistory.created_at >= window_start,
+                        AnalysisHistory.created_at < cutoff_dt,
+                    )
+                )
+                .order_by(desc(AnalysisHistory.created_at), desc(AnalysisHistory.id))
+            ).scalars().all()
+
+        latest_by_key: Dict[Any, AnalysisHistory] = {}
+        peers_by_key: Dict[Any, List[int]] = {}
+        for peer in peers:
+            if not self._is_evaluable(peer):
+                continue
+            key = self._signal_key(peer)
+            latest_by_key.setdefault(key, peer)
+            peers_by_key.setdefault(key, []).append(peer.id)
+        return latest_by_key, peers_by_key
+
+    def delete_results_for_analyses(
+        self,
+        analysis_ids: List[int],
+        *,
+        eval_window_days: int,
+        engine_version: str,
+    ) -> int:
+        """Remove results of analyses superseded by a newer same-signal analysis."""
+        if not analysis_ids:
+            return 0
+        with self.db.get_session() as session:
+            result = session.execute(
+                delete(BacktestResult).where(
+                    and_(
+                        BacktestResult.analysis_history_id.in_(list(analysis_ids)),
+                        BacktestResult.eval_window_days == int(eval_window_days),
+                        BacktestResult.engine_version == engine_version,
+                    )
+                )
+            )
+            session.commit()
+            return int(result.rowcount or 0)
 
     def save_result(self, result: BacktestResult) -> None:
         with self.db.get_session() as session:
@@ -192,11 +274,14 @@ class BacktestRepository:
         days: Optional[int],
         offset: int,
         limit: int,
+        engine_version: Optional[str] = None,
     ) -> Tuple[List[BacktestResult], int]:
         with self.db.get_session() as session:
             conditions = []
             if code:
                 conditions.append(BacktestResult.code == code)
+            if engine_version:
+                conditions.append(BacktestResult.engine_version == engine_version)
             if eval_window_days is not None:
                 conditions.append(BacktestResult.eval_window_days == eval_window_days)
             if days:
@@ -250,6 +335,13 @@ class BacktestRepository:
                     "neutral_rate_pct",
                     "avg_stock_return_pct",
                     "avg_simulated_return_pct",
+                    # 以下字段此前漏在更新列表外：汇总首次写入后基准/超额/路径指标不再刷新
+                    "avg_simulated_return_pct_gross",
+                    "avg_mfe_pct",
+                    "avg_mae_pct",
+                    "avg_benchmark_return_pct",
+                    "avg_excess_return_pct",
+                    "excess_win_rate_pct",
                     "stop_loss_trigger_rate",
                     "take_profit_trigger_rate",
                     "ambiguous_rate",

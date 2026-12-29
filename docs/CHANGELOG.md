@@ -233,6 +233,121 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [修复] 美股盘前/盘中报告的行情表按时段标注（`src/analyzer.py`、`src/report_language.py`、`src/notification.py`、`src/services/history_service.py`、`src/services/report_renderer.py`、`templates/_macros.j2`、`src/core/pipeline.py`）：盘前分析的"当日行情"表此前把当日盘前时段的开高低与最新价标成"开盘/最高/最低/收盘"，容易误读成上一交易日全天行情（如 SPCX 盘前低 155.84 被当成 12-23 最低价）；现盘前表标为"盘前行情（美东 04:00 起，截至分析时点）"、盘中表标为"实时行情（截至分析时点）"，并附"上一交易日日线"；数据源未给出的开/高/低（原先用最新价或昨收合成占位）显示 N/A；数据库最近日线日期与上一交易日（取扩展快照前收所在交易日与交易所日历推算中较新者）对不上时，不展示上一交易日日线、给出数据滞后提示，并把"昨收/涨跌额"标为按未确认的数据库昨收计算；日期无法校验或收盘价与行情源前收相差超过 0.3% 时照常展示并附注说明。仅美股生效；收盘后报告、A 股/港股与旧历史记录展示不变；`market_snapshot` 仅新增 `session` / `session_window` / `prev_session` / `prev_session_warning` 字段，pipeline 上下文仅新增 `quote_ohlc_available` 标记，扩展快照仅新增 `prev_regular_session_date` 元数据，`trading_calendar` 新增 `has_exchange_calendar()`，价格数值与数据源均未改动。
 - [修复] 喂给大模型的美股行情表按时段如实标注（`src/analyzer.py`，仅普通分析路径；Agent 模式未加时段标注，其提示词中原样序列化的扩展快照会多出 `prev_regular_session_date` 字段）：盘前提示词的"今日行情"改为"今日盘前行情"，开/高/低/量标明为当日盘前时段数据，盘前区间缺失时标 N/A 而不是重复最新价，另附"上一交易日日线"表（此前 12-23 盘前 14 只中 10 只的突破价直接取了稀薄的盘前最高价）；盘中标题改为"实时快照，截至分析时点"、高低点标注"截至分析时点"，缺失的开/高/低标 N/A，并同样附上一交易日日线；日线滞后时改为数据滞后提示；收盘后提示词逐字节不变。
 - [新功能] 信号事实账本（`src/services/signal_ledger_service.py`、`src/services/signal_ledger_report.py`、`src/storage.py`、`src/services/intraday_sentinel_service.py`、`src/config.py`）：美股盘中哨兵每条提醒在发送后写入新表 `sentinel_alert_log`（提醒原文、提醒里展示的止损/目标/仓位、当轮评估前的盯盘计划与持仓轨迹、入场价位来源、关联分析 `query_id`、发送结果），只记录不交易，不改任何触发逻辑，写库失败不影响提醒；新增只读报表 `python -m src.services.signal_ledger_report --since YYYY-MM-DD`，把提醒与分析记录（`analysis_history`，附现有回测结论原文）和之后的日线并排列出，按盘前/盘中/盘后规则避免把信号之前的高低点算进去，只陈述事实不计算胜率；新增开关 `SIGNAL_LEDGER_ENABLED`（默认 `true`，热加载）。设计与已知限制见 `docs/signal-ledger.md`。
+- [修复] 回测校准改变方向后同步重写一句话结论、持仓建议、时效和盯盘模式（`src/services/analysis_calibration_service.py`）：此前简报会同时出现校准后的“观望”和模型原文“立即买入”；模型原观点改存 `dashboard.learning_calibration.original_view`，`analysis_summary` 以“校准前原始分析：”标注保留原文；买入降为观望时盯盘模式改为 `wait_watch`，转为卖出时改为 `trim_or_exit`，价位不变；方向未变的校准不改模型文本。
+- [修复] 截断、文本兜底或价格与输入不一致的分析不再挂载美股盘中盯盘入场点位（`src/core/pipeline.py`、`src/core/signal_semantics.py`、`src/repositories/backtest_repo.py`）：与回测排除条件共用 `analysis_quality_issues`，回测不评估的结果也不会发出新买点；持仓仍由哨兵按规则生成的保护单盯着；Agent 链补上与普通链相同的价格/均线数值核对。
+- [修复] 盘中哨兵在最终使用处检查行情时效（`src/services/intraday_sentinel_service.py`、`src/config.py`）：正规盘最后一根 5 分钟 K 线落后超过新配置 `INTRADAY_QUOTE_MAX_AGE_MINUTES`（默认 20 分钟，热加载）时，暂停该股本轮买点与止损判断，并每天推送一次“盘中行情数据异常”提示；突破买点提醒只有明确站上 VWAP 时才写“稳居日内 VWAP 上方”，指数数据缺失时写“大盘指数数据缺失”而不是“大盘平稳”。
+- [修复] 盘中哨兵提醒发送失败后不再被记为已提醒（`src/services/intraday_sentinel_service.py`）：止损、移动止盈、止盈、突破/低吸买点、低吸失效拦截和盘后快讯在下一轮按最新行情重新判断，条件仍成立才重发，过期买点不会补发；同一提醒每天最多重试 3 次，无可用通知渠道时不重试。信号账本中失败记录之后可能跟一条重试记录，见 `docs/signal-ledger.md`。
+- [修复] 选后监控读取生产流水时不再漏掉全部告警（`src/services/screener_monitor_service.py`、`src/services/screener_learning_service.py`）：`record_picks` 写入的流水没有 `consecutive_days`，监控此前按 1 天处理并跳过止损、目标、财报和 SEC 告警；现按流水中该股的入选日期数判断持续入选，同股多天入选只按最新计划告警一次，SEC 新申报按该股自己的首次入选日判断（修复沿用上一只股票入选日的问题），同日重跑选股保留已写入的告警与关闭状态。
+- [测试] 新增 `tests/test_intraday_sentinel_delivery.py` 与选后监控、回测校准的回归用例；`tests/test_us_premarket_and_sentinel.py` 中复用 10:05 快照、却在 10:30–14:00 评估的夹具补上对应的 K 线时间，避免被行情时效校验跳过。
+- [修复] 个股回测引擎修订升级为 `x4`（`src/core/backtest_engine.py`、`src/services/backtest_service.py`）：持有期每天先判开盘跳空再判日内区间，跳空越过止损/止盈时按开盘价离场（此前次日开 80、最高 85 仍按 95 止损记 −5%）；`next_open` 缺开盘价时记为 `missing_open` 待补并自动重试，不再改用收盘价入场、也不再用当天更早的最低价触发止损；同日同时触及止损止盈记 `outcome=ambiguous`、不计胜负。版本号随之变为 `v1@no-x4`，旧结果保留但不再混入汇总与学习样本，汇总从 0 重新累计。
+- [修复] 回测基准与个股共用入场/退出时点（`src/services/benchmark_service.py`、`src/services/backtest_service.py`）：`next_open` 时基准从同一根 K 线开盘算起，此前从信号日收盘算起，同一路径的超额会被算成 −10 个百分点；基准缺对应日期时超额记为空，不取相邻日期。
+- [修复] 同股同信号日同时段的重复分析不再在增量回测中重复计数（`src/repositories/backtest_repo.py`、`src/services/backtest_service.py`）：先在全部可评估分析里选出最新一条再排除已完成项，新分析结算后删除旧分析在同一窗口的结果，重复运行样本数不变；同时修复 `upsert_summary` 更新已有汇总时漏掉基准、超额、MFE/MAE、毛收益等 6 个字段的问题。
+- [修复] 选股学习按交易日期而不是数组下标对齐个股、SPY 与板块（`src/services/screener_learning_service.py`）：T+N 取 SPY 日历上第 N 个交易日，个股停牌取目标日前最后收盘，基准或个股未更新到目标日时等待补数；此前 SPY 多一条早期记录就会把 0 超额算成 −25%。
+- [修复] `--screen-backtest` 的历史验证（`src/services/stock_screener_service.py`）：显式请求 SPY 基准（此前永远返回"基准历史不足"），按日期对齐各标的，逐日还原板块排名、15/30 日相对强弱、中期动量门槛、当日风险状态和实际入选分数线；验证未完成时在报告中写明原因。选股行情下载改为按整行删缺失并保留日期，避免收盘价与成交量错位。
+- [修复] 美股/港股日线专用链遇到缺 OHLC 列、最新一根缺收盘价或落后超过 7 天的表时先尝试下一数据源，全部不理想才用它兜底（`data_provider/base.py`）；Yahoo 美股日线改为只做拆股调整（`auto_adjust=False`），与主源 Alpaca 的 `adjustment=split` 一致，A 股/港股不变（`data_provider/yfinance_fetcher.py`）。
+- [修复] 未收盘的半截日线不再被旁路写入 `stock_daily`（`src/storage.py`、`src/core/pipeline.py`、`src/services/backtest_service.py`、`src/services/benchmark_service.py`）：`save_daily_data` 新增 `settled_only`，主流程、回测补数、Agent 历史预取、基准下载统一在盘前/盘中丢弃当日 K 线；收盘后若库里当日日线写入于收盘前，主流程会重新获取，不再因为 `has_today_data` 命中而跳过。
+- [修复] 新闻时效标签（`src/search_service.py`）：只有带精确时间戳且在 24 小时内的条目才标"近24h新催化"，仅有日期的条目标"今日/昨日消息（仅日期）"，发布时间晚于当前的条目标"时间存疑需核实"；同一事件的转载（去掉来源后缀后标题相同）只展示一次。
+- [修复] 股池"连续入选"只认紧挨着的下一个交易日（`src/services/screener_pool_service.py`），此前隔一天入选 5 次也会升到 `trigger` 并推送"连续 5 天"；同日重跑选股替换当天的评分/板块/基本面历史，不再重复追加。
+- [修复] 组合回测（`src/services/portfolio_backtest_service.py`）：同一股票落在同一开盘的多条指令只执行最后可得的一条，前一日收盘后的买单不会在次日盘前卖出之后反而开仓；停牌缺价日按最后有效收盘估值（此前回到成本价，掩盖回撤），并在指标中给出 `missing_price_marks`。
+- [修复] 学习标签与校准暂停判定固定使用主回测期限 `BACKTEST_EVAL_WINDOW_DAYS`（`src/services/analysis_calibration_service.py`）：同一分析的 1 日与 10 日结果不再按结算先后互相覆盖；样本按信号日排序；横截面基准按市场 × 信号日 × 时段 × 期限分组。
+- [修复] 学习模型的训练/验证切分按每条训练标签实际结束的交易日隔离（`src/services/analysis_calibration_model.py`），此前按自然日加 N 天，节假日与周末会让最后一批训练标签与验证集共享行情。
+- [改进] Web 回测页、Telegram 快捷面板、每周复盘统一胜率口径（`src/core/backtest_engine.py`、`main.py`、`src/services/weekly_review_service.py`、`apps/dsa-web/src/pages/BacktestPage.tsx`）：三处只看同一期限，分别展示做多正收益、区间胜率（中性/歧义不计）、方向命中及各自分母；汇总 `diagnostics.scoreboard` 新增这些计数；Web 回测明细只列当前引擎版本的记录；周报不再混合不同成熟窗口；组合回测的 Win Rate 改名为 Positive Trades。
+- [改进] Telegram 盯盘快捷面板写明实际轮询范围（`main.py`）：既不在美股自选也没有持仓的标的标注"不在自选，盘中不轮询"，降级分析标注"未挂入场点位"，盘中哨兵未开启时给出提示。
+- [测试] 新增 `tests/test_news_freshness.py`、`tests/test_daily_bar_settlement.py` 及回测引擎/服务、选股学习、股池、组合回测、日线路由的回归用例；`tests/test_backtest_engine.py` 夹具补上开盘价，`tests/test_daily_data_routing.py` 夹具日期改为相对今天；`tests/test_alpaca_fetcher.py` 的异常影线用例冻结时钟，不再随真实日期失效。
+- [修复] 选后监控跨轮次漏报止损（`src/services/screener_monitor_service.py`）：旧流水被标为 superseded 后下一轮只剩 1 天、达不到"持续入选 2 天"门槛，标的未再入选时跌破止损不再告警；现按当前计划（未关闭 + superseded，截止到上次真正退出）的全部入选日判断，并在生效流水上记录 `plan_first_day` / `plan_runs`。
+- [修复] 选后监控告警发送失败不再丢失（`src/services/screener_monitor_service.py`）：计划关闭与通知送达分开记录，未被渠道接受的告警进入 `pending_alerts`，下一轮按告警编号补发，3 天后过期；超过 20 条时分批发送而不是截断，`check()` 返回 `delivered` / `undelivered`。
+- [修复] 回测校准改变方向时一并作废原交易计划（`src/services/analysis_calibration_service.py`、`src/core/trade_plan.py`）：买入降为观望/卖出时改写 `trade_plan.buy_trigger`、`position_strategy` 与 `buy_reason`，交易计划表顶部标注"原计划已因回测校准失效"，原文只保存在 `learning_calibration.original_view`；此前单股报告仍写"现在立即买入全部仓位"。
+- [修复] 盘中哨兵对缺少 K 线时间或 K 线时间晚于当前的行情不再发出买点（`src/services/intraday_sentinel_service.py`）：这类行情只禁止新入场，持仓止损保护照常运行，并在"行情数据异常"提示里分别写明"缺少K线时间 / 时间晚于当前 / 落后超过阈值"。
+- [修复] 发布时间晚于当前的新闻不再进入分析（`src/search_service.py`、`src/services/intraday_sentinel_service.py`）：未来时间容忍从 2 小时收紧到 5 分钟，带时间戳的未来条目在检索过滤阶段丢弃，情报正文只留"另有 N 条已隔离"的提示；盘中突发新闻检查跳过未来条目且不写入已见集合；转载合并只剥离可识别的来源后缀（媒体名或条目自身来源），"guidance - raised" 与 "guidance - cut" 不再被合并。
+- [修复] 选股学习标签不再用相邻日价格代替缺失的目标日价格（`src/services/screener_learning_service.py`）：两端必须是真实收盘价，目标日缺价时在 5 个交易日内等待补数并可重算，之后记 `missing_end`；停牌按最后收盘估值并标为 `halt_last_close`、不进入学习调整；标签增加版本号 `v=2`，旧版本标签自动重算，超出历史下载范围的记为 `expired`。
+- [修复] 增量回测不再被无效或被取代的分析占满批次（`src/repositories/backtest_repo.py`）：候选按时间与 ID 稳定分页，跳过占位/降级/被取代记录继续向前读取，直到凑满 limit 条有效代表或读完；入场 K 线缺开盘价时即使行数足够也会主动补数一次。
+- [修复] 回测基准缺端点时补数并补算超额（`src/services/benchmark_service.py`、`src/services/backtest_service.py`）：精确计价缺端点时按 (市场, 截止日) 下载一次；每次回测运行补算已完成但基准为空的记录；美股基准改为只做拆股调整，与个股日线一致；统计口径新增基准覆盖率与信号日区间。
+- [修复] 训练/验证隔离使用回测记录的真实窗口结束日（`src/storage.py`、`src/services/backtest_service.py`、`src/services/analysis_calibration_model.py`）：`backtest_results` 新增 `window_end_date`（自动迁移），个股缺 K 线时标签实际结束更晚，验证集必须晚于这一天。
+- [修复] 校准模型记录训练口径（引擎修订与标签期限），口径不一致的旧模型启动时归档为 `*.stale-<时间戳>.json` 并停用，攒够新样本后重新训练；策略优先校准也固定使用主回测期限（`src/services/analysis_calibration_service.py`、`src/services/analysis_calibration_model.py`）。
+- [修复] 美股/港股日线回退对每个源（含最后一个）都校验 OHLC 实际取值，列名存在但值全空也算不可用；全部源都不完整时选最新且缺值最少的一份兜底，并在 `df.attrs["data_quality_issue"]` 标注（`data_provider/base.py`）。
+- [改进] 回测统计缺省期限统一为主窗口 `BACKTEST_EVAL_WINDOW_DAYS`（`src/services/backtest_service.py`、`main.py`、`src/services/weekly_review_service.py`）：Web 未指定期限时不再取"最近计算的任意窗口"，Telegram 与周报在主窗口无样本时如实说明而不是换用其他窗口。
+- [测试] 新增跨轮次止损、告警补发与分批、校准后单股报告与交易计划、缺时间/未来时间行情、未来新闻隔离、缺价学习标签、回测批次分页、基准补算、窗口结束日隔离、旧模型归档、缺省期限等回归用例；新增 `tests/_sentinel_clock.py`，为不带 K 线时间的旧哨兵夹具补上"评估时刻前 5 分钟"的行情时间。
+- [修复] 盘中哨兵持仓保护线在同一持仓周期内只升不降（`src/services/intraday_sentinel_service.py`）：第一止盈、重新分析、部分减仓（含在保护线下方减仓）、成本变动都不再降低已有保护线；原保护线已被击穿时保留并继续报告风险。
+- [修复] 行情缺K线时间、缺交易日期或K线时间晚于当前时，持仓不再用该价格更新峰值、保护线或确认止损，低于保护线只发“持仓风险待核验”（`stop_unverified`）；持仓股连续两轮取不到当日行情时提示失联、恢复后再提示（`quote_feed`）。
+- [修复] 止损分两级：首次触及保护线（含两次检查之间盘中曾跌破）发“止损线触线预警”（`stop_touch`），满足原确认条件再发正式止损；跳空跌穿移动保护线到成本下方时标明“已低于成本、未实现亏损”，不再写“锁定实盘浮盈”。
+- [修复] 盘中买点按现价、扣除 `BACKTEST_COMMISSION_BPS + BACKTEST_SLIPPAGE_BPS` 后的盈亏比核对（新配置 `INTRADAY_MIN_REWARD_RISK`，默认 1.0）；目标只取计划值，不再按触发价 ×1.05 / 回踩上沿 ×1.04 外推；不足时不推送，只把候选以 `record_only` 写入信号账本供回测过滤规则本身。
+- [修复] 突破触价时 5 分钟K线未收的提醒标为“触价（收线后再确认）”，收线后复核站稳与赔率，发“突破收线确认 / 未确认”；回踩低吸在跌破计划止损后不再按原支撑报买点；缺 VWAP 的突破在账本中单独标记。
+- [修复] 成交登记绑定提醒（`bot/platforms/telegram_poller.py`）：买入/减半/清仓按钮带事件号，登记买入沿用该提醒展示的止损和目标并显示按成交价的盈亏比；同一提醒的同一动作重复点击只记一次，跨交易日的旧按钮提示过期、不改动持仓；旧格式按钮保持原行为。
+- [修复] 异动诊断改为受约束输出：新闻检索与模型调用放到本轮所有规则风控提醒发出之后；模型只返回原因状态、证据编号、反证、计划状态、允许动作和复核条件，程序校验后写最终消息与按钮（价格必须来自输入、动作必须在允许列表、无证据不得断言资金或机构行为），不合格回退规则版并标明来源；同股同轮已有入场/退出提醒时不再另发诊断；止损仍成立时只允许离场/减仓；禁买时不带买入按钮；VWAP 未知不再写“VWAP 上方”。
+- [修复] 风险提醒发送失败后可靠补报：止损、止盈、保本/阶梯上移、触线预警发送失败且条件消失时，以“此前触发、现状已变”补报（`risk_recap`，跨日保留 3 天）；买点从不补报；带按钮通道抛异常时仍走普通推送；诊断发送失败不占用冷却，冷却期内方向反转、幅度扩大或持仓股出现新利空可再次提醒。
+- [修复] 盘后快讯检查盘后报价自身的时间（超过行情时效阈值不判断），方向反转、幅度再扩大一档或财报实际数据刚公布时再次提醒（每股每天最多 3 条）；盘后窗口与分时分桶按当日真实收盘（提前收盘日 13:00）计算（`src/core/trading_calendar.py`、`src/core/us_intraday_metrics.py`）。
+- [修复] 突发新闻同批全部命中一起排序（公司公告/监管文件优先，其次主流媒体，同级取最新），方向相反的消息一并标出；没有发布时间的内容只作背景，不再当作突发。
+- [修复] 15 分钟涨跌按真实时间戳找锚点，行情有缺口时输出未知；5 分钟K线按开始时刻判断是否收线（09:40 那根在 09:45 前视为未收）。
+- [修复] 信号账本新增 `event_id` / `attempt` / `record_only`（自动迁移），重试归为同一事件，报表合并显示“第 N 次尝试”，只记录候选单独标注（`src/storage.py`、`src/services/signal_ledger_service.py`、`src/services/signal_ledger_report.py`）。
+- [修复] 信号归一化（`src/analyzer.py`）：已持仓“止损/清仓”在震荡分数下保持卖出；空仓给出“清仓/止损/减仓/止盈”改为观望并注明回避；`decision_type=buy` 但文字为观望/等待时先等确认（观望）。
+- [修复] 美股量化先验：盘前缩量跳空与高开低走一样转为观望并把买入禁令记入 `dashboard.entry_guard`；盘后上涨不再撤销日内假突破限制；缺 MA50 不再获得确认加分，缺数据的因子在 `missing_factors` 列出。
+- [修复] 交易计划盈亏比按合并后的最终入场区、止损和第一目标重算，不继承参考计划的旧比值；价位顺序不合法时标 `plan_invalid` 并暂停该分析的盘中入场计划（`src/core/trade_plan.py`、`src/services/intraday_sentinel_service.py`）。
+- [修复] 相对强度按日期去重：平收不再被当成重复日而错位一天，盘中实时价追加为当日、盘前/休市更新最近一根（`src/core/relative_strength.py`、`src/core/pipeline.py`）。
+- [改进] 回测校准默认只记录、不生效（新配置 `ANALYSIS_CALIBRATION_APPLY_ENABLED`，默认 false）：记录校准前结论、候选、最终结论与原因；开启后须回测证明跑赢原始判断（汇总缺失视为未证明）、模型验证集同时跑赢多数类基准与原始信号，且不得覆盖买入禁令、已确认止损、数据质量限制和不合法入场计划（`src/services/analysis_calibration_service.py`、`src/services/analysis_calibration_model.py`）。
+- [修复] 学习动作标签改为本股扣费后的绝对收益，不再在同组 ≥3 只时减横截面中位数（加入一只股票会让 −3% 从卖出变成买入）；相对表现与最大浮亏单独记录。
+- [测试] 新增 `tests/test_accuracy_stage1_regressions.py`，把决策复核与盘中复核探针中的反例改为断言用例；更新相关旧用例的预期（空仓止损为观望、行情缺时间时持仓只发待核验、同批新闻排序、校准用例显式开启应用并提供回测证据）。
+- [新功能] 新决策层（`src/core/decision_engine.py`，开关 `DECISION_ENGINE`，默认 `legacy`）：把趋势、强弱、持仓、数据置信度、止损状态、按现价含成本的盈亏比、买入禁令、追高、大盘环境与计划有效性分开记录，区分买入/加仓/持有/等待/回避/减仓/离场/资料不足；默认只写入 `dashboard.decision_v2` 作影子对照，`v2` 时在校准之后统一改写行动并同步报告与交易计划。
+- [新功能] 提示词版本开关 `ANALYSIS_PROMPT_VERSION`（默认 `v1` 不变）：`v2` 给普通分析、单 Agent 与多 Agent 决策环节追加同一份决策规则（先判断强弱再判断现价是否值得买、持仓与风险优先、反证与预期差、证据不足可观望、数字只来自输入、收盘后只给次日条件计划）（`src/core/decision_prompt.py`）。
+- [新功能] A/B/C/D 离线对照 `python -m src.services.decision_experiment_service`：同一快照、同一回测行比较旧/新提示词 × 旧/新决策层，校准作为独立变量；输出买入成功率、净收益、错误买入率、卖出避免损失、卖早率、观望错失率、期望与回撤、覆盖率、数据不足率、配对翻转与按月分折稳定性；B/D 组用 `--regenerate` 在同一快照上重跑并缓存。
+- [新功能] 盘中提醒分钟级回测 `python -m src.services.intraday_signal_backtest`：入场取提醒（含推送延迟）之后第一根K线开盘，计佣金、滑点与价差，同根K线触及止损和目标标为歧义，缺K线不算对；按触价/收线、实际推送/只记录候选、退出类型分组，输出胜率、期望、假突破率、15/30/60 分钟收益、避免损失、卖早率、推送成功率与延迟、重复率。
+- [新功能] 盘中 5 分钟K线归档（`INTRADAY_BAR_ARCHIVE_DIR`，默认 `data/intraday_bars`，留空关闭）：从现在开始积累分钟级回测样本；信号账本记录推送耗时 `details.dispatch_latency_s`。
+- [文档] 新增 `docs/decision-experiments.md`（开关、决策层规则、提示词要点、校准开启条件、两个离线工具的口径与安全开启步骤），`docs/full-guide.md` / `docs/full-guide_EN.md` 与 `docs/signal-ledger.md` 增加链接与字段说明。
+- [测试] 新增 `tests/test_decision_layer_and_experiments.py`（决策规则、影子/应用两种模式、提示词开关、分钟级回测的成交/歧义/跳空/假突破/重试合并、K线归档、A/B/C/D 指标与重跑缓存）；测试环境把K线归档指向临时目录。
+- [修复] 突破收线确认后若现价已跌回触发位下方，不再发可执行买点（改为黄色“确认（暂不买入）”、仅观察按钮）；触价提醒不再同时写“收线后再确认”和“可分批右侧介入”（`src/services/intraday_sentinel_service.py`）。
+- [修复] 两次轮询之间跌穿保护线的识别改为只看上次检查之后新收线的 5 分钟K线（快照新增 `completed_regular_bar_extremes` / `last_completed_bar_high`），先前的日内低点不再遮住后来的新穿越；峰值同样只取新K线与刷新的当日高点（`src/core/us_intraday_metrics.py`）。
+- [修复] 提醒按钮登记成交写入持仓表时带唯一 `trade_uid`（`tg:<事件号>:<动作>`），与成交在同一事务内去重；已入账但盯盘同步失败时不再释放按钮，再点一次只补做同步，不会重复记入（`bot/platforms/telegram_poller.py`、`src/services/position_tracker_service.py`）。
+- [修复] 突破未确认、低吸失效拦截与异动诊断同股同轮只给一个主结论；冷却期是否放行新利空逐条检查同批新闻，不再只看第一条。
+- [修复] 盯盘每轮分两组处理：持仓股先取价、判断并推送风险提醒，再取纯自选股行情，自选股的慢请求不再拖延持仓止损；报价时效按各组实际检查时刻计算（`src/services/intraday_sentinel_service.py`）。
+- [修复] 分钟级回测：被过滤的候选保存与可执行提醒相同的止损/目标/触发状态；观察、落选候选、发送失败与实际执行分组统计（只有可执行且已送达算交易）；按交易日历裁掉盘后K线、只用已收线K线；离场前缺K线（`data_gap`）、数据在收盘前结束（`incomplete`）、缺展示价位（`missing_levels`）不计胜负；不足完整 30 分钟的假突破为未知；回撤更名为等名义本金累计百分点回撤（`src/services/intraday_signal_backtest.py`）。
+- [修复] A/B/C/D 对照：与 A 组只在双方都可评价的共同样本上比较（含月度分折），样本数量不同不再产生虚假优势；按决策时持仓状态分别评分（已持仓下跌不再算“避免亏损”）；按 `decision_meta` 区分提示词版本，排除失败/空载荷/缺模型记录，已应用决策层的行取改写前结论；被拦下的校准候选等同无校准；重跑缓存绑定股票、日期、快照、模型、提示词与链路指纹（`src/services/decision_experiment_service.py`）。
+- [修复] 新决策层：已确认离场在归一化后仍为卖出（顶层字段先改为与动作一致，归一化后再复核）；持仓价破止损但数据不可信时为“持仓风险待核验”而不是普通持有；加入入场时机判断（回踩区间内、区间上方无收线突破确认、跌破区间下沿）（`src/core/decision_engine.py`）。
+- [修复] 买入禁令按市场条件独立记录（原判为观望时也记录，附解除条件），开启校准后也不能把它升级为买入（`src/analyzer.py`）。
+- [测试] 新增 `tests/test_five_stage_review_regressions.py`，把 2026-12-29 独立复核的 14 条验收检查改为断言用例；本地安装 `requirements.txt` 中的 `exchange-calendars` 后全量复测。
+- [修复] 分析时记录的买入禁令（如高开低走）随计划挂到盘中盯盘：盘后登记的只管下一交易日，生效期间突破需站上 VWAP 且已收线才给买入按钮，触价或 VWAP 未知只观察；没有禁令的计划不受影响。
+- [修复] 当日止损后的“高位重新突破”例外（突破位高于原成本 1% 且高于止损成交价 2.5%）由规则提醒与异动诊断共用同一标记，提醒注明例外规则；其余情况当天仍不再追入。
+- [修复] 跨账户“减半仓”等按钮卖出的各账户记录在同一数据库事务中写入，第二个账户失败时第一个账户一并回滚，重试按原持仓重新分配，不再出现 10 股卖成剩 4 股（`src/services/position_tracker_service.py`、`src/repositories/portfolio_repo.py`）。
+- [修复] 交易计划的盈亏比与 `plan_invalid` 在所有盘后修正（入场区、止损）完成后按最终价位重算（`src/core/trade_plan.py`）。
+- [修复] 突破收线复核只看触价那根K线的收盘：错过轮询时后来的收线不再冒充原触价的确认，记为未确认并注明“重新突破”；收线站上但现价在 VWAP 下方时分别说明收线与 VWAP；跨越上次检查时刻的K线内触及止损写“具体时间待核验”。
+- [修复] 分钟级回测：送达后应有的第一根K线缺失计为 `data_gap`，不拿后面的K线冒充成交；持仓后某根K线跳空开盘越过止损或目标时按开盘价成交，不再记为歧义；止损触线预警与待核验止损按假设退出（`warning`）统计，可执行提醒称“按提醒模拟执行”；买入禁令下的入场、止损后重新突破的入场与未买入的“重新突破”各自单列为对照组（`src/services/intraday_signal_backtest.py`）。
+- [修复] A/B/C/D 对照：先分出数据不足（`abstain` / `risk_check`）与持仓未知，再做买入/持有评分，未知仓位不再进入买入成功率；重跑失败的样本在额度内重试，之前的失败记录保留在缓存 `failed_attempts`（`src/services/decision_experiment_service.py`）。
+- [修复] 新决策层（`DECISION_ENGINE=v2`）：持仓的有效止损取计划止损、持仓保护线与哨兵已上移保护线中的最高者，不再出现决策“加仓”而盘中同价“移动止盈退出”；动作改变时通知正文的持仓/空仓建议、摘要、操作理由、买入条件与仓位策略只从最终动作生成，模型原文存入 `decision_v2.original`。默认 `legacy` 行为不变。
+- [测试] 新增 `tests/test_second_review_regressions.py`，覆盖 2026-12-29 第二轮复核 R1–R17，含真实 SQLite 触发器模拟第二账户写入失败、实际渲染的单股通知正文、从 5 分钟K线到回测的完整行情链路。
+- [文档] `docs/decision-experiments.md`、`docs/signal-ledger.md` 补充有效止损来源、评分顺序、重跑重试、入场缺口与跳空口径，以及 `entry_guard` / `touch_bar` / `touch_timing` / `reentry_after_stopout` 字段。
+- [修复] Telegram “减半仓 / 清仓”按钮：同一提醒的同一动作只要任一账户已入账就不再按剩余仓位重新拆分；成交已提交但读取最新仓位失败时回复“已记入卖出，最新仓位待刷新”且不释放按钮，再点一次只重新查询并同步盯盘，不再出现 10 股减半后剩 3 股（`src/services/position_tracker_service.py`、`bot/platforms/telegram_poller.py`）。
+- [修复] 突破收线复核：行情里缺少触价那根 5 分钟K线（或没有逐根数据且已跳过不止一根）时，不再用后来那根的收盘确认原触价，改为“突破收线待核验”只观察（`touch_bar_verified=false`）；触价那根正常到达时的收线确认不变。
+- [修复] 当日止损后的高位重新突破例外改为按保存的止损成本与离场价、对当前突破位重算：同日重新分析把突破位降到原成本 1% 以内时不再沿用旧例外；规则提醒、异动诊断的可选动作与对照组读同一个结果，1% / 2.5% 门槛不变。
+- [修复] 受买入禁令约束、只观察的突破触价提醒不再同时写“分批介入”和建议仓位，只保留急拉幅度等事实。
+- [修复] 信号账本的盘中提醒时刻改为该股实际判断完成的时刻，另存本轮开始时刻（`round_started_et`）与 `timing_basis`；分钟回测的提醒时刻不早于所用行情那根K线的开始，旧记录无判断时刻时标 `timing_uncertain` 并按组计数，修复持仓组耗时跨过 5 分钟边界时落选候选用判断前开盘价模拟（+1.961% 实为 −4.854%）的前视偏差（`src/services/intraday_sentinel_service.py`、`src/services/intraday_signal_backtest.py`）。
+- [修复] 对照组元数据（`entry_guard`、`reentry_after_stopout`）统一写入所有入场类事件，止损后重新入场的收线确认、禁令下的回踩与落选候选不再混入普通组。
+- [修复] 流水线读取哨兵保护线时按持仓周期判断：清仓后重新建仓不再继承旧周期上移过的保护线（V2 曾因此对新仓给出退出），同一持仓周期内的保护线不降低。
+- [修复] 新决策层（`DECISION_ENGINE=v2`）按动作语义判断是否改写正文：模型“减仓”升级为止损离场、普通观望变为数据不足时，通知正文同样改写；决策记录新增盈亏比计算依据（`reward_risk_stop` 等，只记录）。
+- [改进] 移动止盈的峰值来自跨越上次检查时刻、且不高于上次已见最高价的K线时，提醒注明“具体时间待核验”并记录证据（`peak_timing`），上移算法不变。
+- [测试] 新增 `tests/test_third_review_regressions.py`，覆盖 2026-12-29 第三轮复核 T1–T11 及相邻正例（正常收线确认、高位重新突破例外、正常跨账户拆分、同一持仓周期保护线）。
+- [修复] 盯盘本轮耗时改为从取本轮时刻的那一刻起算，宏观请求与持仓核对的耗时也计入逐股判断时刻，修复宏观请求耗时 12 秒时落选候选提前一根K线入场（−4.854% 被算成 +1.961%）；账本新增 `timing_clock`、`tail_bar_is_partial`，分钟回测对已收线行情以K线结束时刻为下限，计时起点不全的记录标为时点不可确定（`src/services/intraday_sentinel_service.py`、`src/services/intraday_signal_backtest.py`）。
+- [修复] 没有逐根数据的行情源：突破收线复核先按最后一根已收线K线的开始时刻核对是否为触价那根，时间不符时记为待核验而不是确认买入，时间相符时照常确认（`details.touch_bar_evidence`）。
+- [修复] 当日止损后的禁买不再写入“已发送”去重：同日重新分析把突破位提高到满足例外时，新买点不再被旧禁令拦截；突破位降低时仍禁止，真正发出过的同一提醒仍不重发。
+- [修复] 分钟级回测命令在加载 `.env` 之后才确定缺省归档目录（与归档写入同一规则），只在 `.env` 里设置 `INTRADAY_BAR_ARCHIVE_DIR` 时不再读错目录；`--archive-dir` 显式指定仍优先。
+- [改进] 分钟级回测各组新增时点可核验的主样本（`timing_verified`）与剔除数（`timing_uncertain_excluded`），全量口径保留；触价收盘缺失后的再突破单列为 `re_breakout_unverified_touch`，不与触价确认失败后的再突破混组。
+- [测试] 新增 `tests/test_fourth_review_regressions.py`，覆盖 2026-12-29 第四轮复核 V1–V4、O1、O2 及相邻正例；`tests/test_third_review_regressions.py` 改为通过模块引用第二轮测试类，不再重复收集 8 项旧用例（该文件实际新增 24 项）。
+- [测试] `tests/conftest.py` 把哨兵状态文件（`INTRADAY_WATCH_STATE_PATH`）也指向临时目录，并在每个用例前恢复被其他用例移除的隔离变量（`DATABASE_PATH`、`ENV_FILE`、`DATABASE_URL` 等），全量测试不再改写本地 `data/stock_analysis.db` 与 `data/.intraday_watch_state.json`，也不会退回读取开发者 `.env` 中的外部数据库。
+- [修复] 突破收线复核有逐根数据时只按触价那一行判断：补回更早的K线、触价那根尚未收线时继续等待，不再用旧收盘提前确认买入（11:03 确认 11:00 突破、11:05 实际收 99.50 的反例）；触价那根正常收线时照常确认（`src/services/intraday_sentinel_service.py`）。
+- [修复] 分钟K线归档按K线开始时刻合并而不是整份覆盖：稀疏响应不再抹掉已归档的K线，明确返回的修订覆盖旧值；同一时刻多行保留最后一行，归档写入、回测读取与实时解析同一规则，旧文件中的重复行读取时同样处理，多来源按不同时刻数选择且不混合（`src/core/us_intraday_metrics.py`、`src/services/intraday_signal_backtest.py`）。
+- [改进] 止损清仓后满足重新入场例外、只因当日已发过突破买点被去重拦下的机会，不推送、只在账本记一条候选（`dedupe_blocked_reentry`，关联原提醒、止损与新计划），回测单列为 `dedupe_blocked` 组；入场开盘已越过止损或目标的歧义样本单独计数，判定不变。
+- [测试] 新增 `tests/test_fifth_review_regressions.py`，覆盖 2026-12-29 第五轮复核 W1–W3、D1 与入场开盘越界观察及相邻正例；`tests/test_screener_monitor.py` 不再改写仓库 `data/screener_alerts.json`，写文件逻辑改在临时目录验证。
+- [修复] 重新入场去重候选（`dedupe_blocked_reentry`）改为单一样本定义：只有止损前已送达的突破提醒留下的去重挡住了止损后新计划的首次可执行买点才记录。同一计划已推送后的后续轮询、受买入禁令只能观察的触价或 VWAP 未知、去重标记在止损后被改写的情况不再计入；首次真正合格的那一轮才占用名额；止损前提醒没有送达回执的单列为 `dedupe_blocked_undelivered`。推送频率与买卖条件不变（`src/services/intraday_sentinel_service.py`、`src/services/intraday_signal_backtest.py`）。
+- [修复] 分钟K线归档：已有文件读取失败时保持原文件、本次不写，不再用本次响应整份覆盖历史；空文件按新文件处理（`src/core/us_intraday_metrics.py`）。
+- [测试] 新增 `tests/test_sixth_review_regressions.py`，覆盖 2026-12-29 第六轮复核 X1–X4 及相邻正例。
+- [修复] 清仓后补同步不再丢失止损依据：按钮卖出已入账但回读持仓失败时，入账返回的前成本与成交价随待同步标记保存，补同步确认空仓后才使用；同一笔清仓的多次同步只补全缺失证据，不改止损时刻、送达回执和去重标记。修复补同步后原成本 100 被清空、100.50 出现买入按钮，以及已推送的买点在补同步后被记成错失机会（`bot/platforms/telegram_poller.py`、`src/services/intraday_sentinel_service.py`）。
+- [修复] 同日重新建仓后的第二次止损独立记录（按持仓周期判断），成交价未知时保持未知，不再把第二笔成本与第一笔离场价拼在一起。
+- [修复] 分钟级回测把按此前规则写入、或缺少止损时刻 / 去重标记 / 送达回执证据的重新入场候选单列为 `dedupe_blocked_legacy`并计数（`_reentry_candidates`），不再混入主对照组；候选新增样本规则版本 `candidate_rule`（`src/services/intraday_signal_backtest.py`）。
+- [测试] 新增 `tests/test_seventh_review_regressions.py`，覆盖 2026-12-29 第七轮复核 Y1–Y3：回读失败后哨兵先对账再补同步、补同步早于哨兵、晚补同步、不补同步、高位重新入场、同日第二笔止损（成交回调 / 轮询 / 同成本重开）及旧候选排除。
+- [修复] 新仓止损不再被旧仓去重压住：哨兵先看到空仓、再看到新开的仓时按持仓周期识别换仓，重置保护线与旧仓风险去重，新仓跌破保护线时照常推送正式止损；同一持仓的重复轮询仍去重，部分卖出不重置保护线（`src/services/intraday_sentinel_service.py`）。
+- [修复] 上一笔持仓的“减半仓 / 清仓”按钮不再改动新开的仓位：按钮计划记下提醒时的持仓周期，周期已变化时拒绝执行并提示按实际成交登记；同一持仓（含跨账户）的按钮照常执行（`bot/platforms/telegram_poller.py`）。
+- [修复] 按钮补同步按成交所属持仓周期与入账先后归属：旧仓清仓的迟到补同步不再覆盖较新的止损记录（修复补同步后成本 100 / 离场 94 覆盖第二笔 105.50 / 96、错误放行重新入场）；减半等部分卖出的成交价不再被当作离场价；卖出结果新增 `sold_position_epoch`，止损记录不再用成本差判断是否新清仓（`src/services/position_tracker_service.py`）。
+- [测试] 新增 `tests/test_eighth_review_regressions.py`（临时 SQLite + 实际持仓服务），覆盖 2026-12-29 第八轮复核 Z1–Z4 及相邻正例。
+- [修复] 止损归属无法确认时暂停当日重新入场例外，旧仓补同步不再将成本或离场价写进新仓。重新分析先发现清仓或换仓时同步更新止损记录和风险提醒去重。
+- [修复] 盘中急诊与盘后卖出按钮绑定提醒时的持仓周期。已绑定的按钮在暂时无法核验当前持仓时不登记卖出，查询恢复后可重试。
+- [测试] 新增 `tests/test_intraday_position_evidence.py`，通过临时 SQLite 覆盖缺失周期证据、跨仓补同步、重新分析与旧卖出按钮。
 
 ## [3.11.0] - 2026-03-27
 ## [3.12.0] - 2026-04-01

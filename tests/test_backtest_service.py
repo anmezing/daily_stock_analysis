@@ -11,6 +11,7 @@ import os
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from src.config import Config, parse_backtest_min_age_days
@@ -571,6 +572,253 @@ class BacktestServiceTestCase(unittest.TestCase):
         stats = BacktestService(db_manager=self.db).run_backtest()
 
         self.assertEqual(stats["processed"], 1)
+
+    def _add_same_day_analysis(self, created_at: datetime) -> int:
+        with self.db.get_session() as session:
+            row = AnalysisHistory(
+                query_id=f"q-dup-{created_at.isoformat()}",
+                code="600519",
+                name="贵州茅台",
+                report_type="simple",
+                sentiment_score=75,
+                operation_advice="买入",
+                trend_prediction="看多",
+                analysis_summary="同一天另一条分析",
+                raw_result='{"model_used": "gemini/gemini-2.5-flash", "success": true}',
+                stop_loss=95.0,
+                take_profit=110.0,
+                created_at=created_at,
+                context_snapshot='{"enhanced_context": {"date": "2024-01-01"}}',
+            )
+            session.add(row)
+            session.commit()
+            return row.id
+
+    def _result_ids(self) -> list:
+        with self.db.get_session() as session:
+            return sorted(row.analysis_history_id for row in session.query(BacktestResult).all())
+
+    def test_repeated_incremental_runs_keep_one_result_per_signal(self) -> None:
+        """第二次非强制增量回测不能把上次去重掉的旧分析再算一遍。"""
+        newest = self._add_same_day_analysis(datetime(2024, 1, 1, 12, 0, 0))
+        service = BacktestService(db_manager=self.db)
+
+        service.run_backtest(eval_window_days=3, min_age_days=0)
+        self.assertEqual(self._result_ids(), [newest])
+        second = service.run_backtest(eval_window_days=3, min_age_days=0)
+        third = service.run_backtest(eval_window_days=3, min_age_days=0)
+
+        self.assertEqual(second["processed"], 0)
+        self.assertEqual(third["processed"], 0)
+        self.assertEqual(self._result_ids(), [newest])
+        summary = service.get_summary(scope="overall", code=None, eval_window_days=3)
+        self.assertEqual(summary["completed_count"], 1)
+
+    def test_newer_same_day_analysis_replaces_older_result(self) -> None:
+        """旧分析先回测完、同信号日又来一条新分析：结果收敛为新的一条，而不是两条。"""
+        service = BacktestService(db_manager=self.db)
+        service.run_backtest(eval_window_days=3, min_age_days=0)
+        with self.db.get_session() as session:
+            original = session.query(AnalysisHistory).one().id
+        self.assertEqual(self._result_ids(), [original])
+
+        newest = self._add_same_day_analysis(datetime(2024, 1, 1, 12, 0, 0))
+        service.run_backtest(eval_window_days=3, min_age_days=0)
+        service.run_backtest(eval_window_days=3, min_age_days=0)
+
+        self.assertEqual(self._result_ids(), [newest])
+        summary = service.get_summary(scope="overall", code=None, eval_window_days=3)
+        self.assertEqual(summary["completed_count"], 1)
+
+    def test_superseded_duplicates_do_not_starve_older_signals(self) -> None:
+        """最新代表已结算、旧重复项不会再结算：limit=1 时也要找到更早的独立信号。"""
+        self._add_same_day_analysis(datetime(2024, 1, 1, 12, 0, 0))
+        service = BacktestService(db_manager=self.db)
+        service.run_backtest(eval_window_days=3, min_age_days=0)
+        with self.db.get_session() as session:
+            session.add(
+                AnalysisHistory(
+                    query_id="older",
+                    code="600519",
+                    name="older",
+                    report_type="simple",
+                    operation_advice="买入",
+                    raw_result='{"model_used": "mock", "success": true}',
+                    created_at=datetime(2023, 12, 29),
+                    context_snapshot='{"analysis_date": "2023-12-29"}',
+                )
+            )
+            session.commit()
+        version = BacktestService._effective_engine_version("v1", "next_open")
+        for _ in range(2):
+            candidates = service.repo.get_candidates(
+                code=None, min_age_days=0, limit=1, eval_window_days=3, engine_version=version, force=False
+            )
+            self.assertEqual([row.query_id for row in candidates], ["older"])
+
+    def test_missing_entry_open_is_retried_not_filled_with_close(self) -> None:
+        with self.db.get_session() as session:
+            bar = session.query(StockDaily).filter_by(date=date(2024, 1, 2)).one()
+            bar.open = None
+            session.commit()
+        service = BacktestService(db_manager=self.db)
+        with patch.object(service, "_try_fill_daily_data"):
+            stats = service.run_backtest(eval_window_days=3, min_age_days=0)
+        self.assertEqual(stats["missing_open"], 1)
+        self.assertEqual(stats["completed"], 0)
+
+        with self.db.get_session() as session:
+            bar = session.query(StockDaily).filter_by(date=date(2024, 1, 2)).one()
+            bar.open = 100.0
+            session.commit()
+        retry = service.run_backtest(eval_window_days=3, min_age_days=0)
+        self.assertEqual(retry["completed"], 1)
+        with self.db.get_session() as session:
+            self.assertEqual(session.query(BacktestResult).count(), 1)
+
+    def test_benchmark_uses_same_entry_and_exit_as_stock(self) -> None:
+        """个股和基准走同一条路径（前收 100 → 开盘 110 → 收盘 110），超额应为 0。"""
+        with self.db.get_session() as session:
+            session.add_all(
+                [
+                    StockDaily(code="510300", date=date(2024, 1, 1), open=100.0, high=100.0, low=100.0, close=100.0),
+                    StockDaily(code="510300", date=date(2024, 1, 2), open=110.0, high=110.0, low=110.0, close=110.0),
+                    StockDaily(code="510300", date=date(2024, 1, 3), open=110.0, high=110.0, low=110.0, close=110.0),
+                    StockDaily(code="510300", date=date(2024, 1, 4), open=110.0, high=110.0, low=110.0, close=110.0),
+                ]
+            )
+            for day in (2, 3, 4):
+                bar = session.query(StockDaily).filter_by(code="600519", date=date(2024, 1, day)).one()
+                bar.open, bar.high, bar.low, bar.close = 110.0, 110.0, 110.0, 110.0
+            session.commit()
+
+        service = BacktestService(db_manager=self.db)
+        service.benchmark.config = SimpleNamespace(
+            backtest_benchmark_enabled=True, backtest_benchmark_cn="510300"
+        )
+        with patch.object(service.benchmark, "_download", return_value=None):
+            service.run_backtest(eval_window_days=3, min_age_days=0)
+        with self.db.get_session() as session:
+            row = session.query(BacktestResult).one()
+        self.assertAlmostEqual(row.stock_return_pct, 0.0)
+        self.assertAlmostEqual(row.benchmark_return_pct, 0.0)
+        self.assertAlmostEqual(row.excess_return_pct, 0.0)
+
+    def _scoreboard_rows(self, window: int = 10):
+        # 三笔买入净收益 +1%、+1%、-3%：±2% 中性带下为 中性、中性、亏损
+        return [
+            SimpleNamespace(
+                eval_status="completed",
+                eval_window_days=window,
+                position_recommendation="long",
+                simulated_return_pct=ret,
+                outcome=outcome,
+                direction_correct=correct,
+            )
+            for ret, outcome, correct in ((1.0, "neutral", None), (1.0, "neutral", None), (-3.0, "loss", False))
+        ]
+
+    def test_summary_without_window_uses_primary_window(self) -> None:
+        """未指定期限时取主回测窗口（与 Telegram、周报一致），而不是最近算过的任意窗口。"""
+        service = BacktestService(db_manager=self.db)
+        service.run_backtest(eval_window_days=3, min_age_days=0)
+        service.run_backtest(eval_window_days=1, min_age_days=0)  # 1 日汇总后算，computed_at 更新
+        summary = service.get_summary(scope="overall", code=None)
+        self.assertEqual(summary["eval_window_days"], 3)
+
+    def test_missing_benchmark_is_backfilled_on_later_run(self) -> None:
+        with self.db.get_session() as session:
+            for day, price in ((2, 100.0), (3, 101.0), (4, 102.0)):
+                session.add(StockDaily(code="510300", date=date(2024, 1, day), open=price, high=price,
+                                       low=price, close=price))
+            session.commit()
+        service = BacktestService(db_manager=self.db)
+        service.benchmark.config = SimpleNamespace(backtest_benchmark_enabled=True, backtest_benchmark_cn="510300")
+        with patch.object(service.benchmark, "_download", return_value=None):
+            service.run_backtest(eval_window_days=3, min_age_days=0)
+        with self.db.get_session() as session:
+            row = session.query(BacktestResult).one()
+            self.assertIsNotNone(row.benchmark_return_pct)
+            # 模拟评估时基准还没到位：清空后由下一次运行补算
+            row.benchmark_return_pct = None
+            row.excess_return_pct = None
+            session.commit()
+        with patch.object(service.benchmark, "_download", return_value=None):
+            stats = service.run_backtest(eval_window_days=3, min_age_days=0)
+        self.assertEqual(stats["per_window"]["3"].get("benchmark_backfilled"), 1)
+        with self.db.get_session() as session:
+            row = session.query(BacktestResult).one()
+        self.assertEqual(row.benchmark_return_pct, 2.0)
+        self.assertEqual(row.window_end_date, date(2024, 1, 4))
+
+    def test_scoreboard_separates_positive_rate_win_rate_and_denominators(self) -> None:
+        from src.core.backtest_engine import BacktestEngine
+
+        board = BacktestEngine.signal_scoreboard(self._scoreboard_rows())
+        self.assertEqual((board["positive_count"], board["long_count"], board["positive_rate_pct"]), (2, 3, 66.7))
+        self.assertEqual((board["win_count"], board["loss_count"], board["win_rate_pct"]), (0, 1, 0.0))
+        self.assertEqual(board["neutral_count"], 2)
+        self.assertEqual((board["direction_hits"], board["direction_decidable"]), (0, 1))
+        text = BacktestEngine.format_scoreboard(board, window_days=10)
+        self.assertIn("做多正收益 2/3（66.7%）", text)
+        self.assertIn("区间胜率 0/1（0.0%）", text)
+        self.assertIn("中性/歧义 2 笔不计胜负", text)
+        self.assertIn("期限 10 日", text)
+
+    def test_weekly_review_uses_one_window_and_shared_wording(self) -> None:
+        from src.core.backtest_engine import BacktestEngine
+        from src.services.weekly_review_service import WeeklyReviewService
+
+        today = date.today()
+        version = BacktestService._effective_engine_version("v1", BacktestEngine._normalize_entry_mode("next_open"))
+        with self.db.get_session() as session:
+            for offset, (window, ret, outcome) in enumerate(
+                [(10, 1.0, "neutral"), (10, 1.0, "neutral"), (10, -3.0, "loss"), (1, 5.0, "win")]
+            ):
+                history = AnalysisHistory(
+                    query_id=f"weekly-{offset}",
+                    code="AAPL",
+                    name="Apple",
+                    report_type="simple",
+                    sentiment_score=70,
+                    operation_advice="买入",
+                    trend_prediction="看多",
+                    analysis_summary="weekly",
+                    created_at=datetime.now(),
+                )
+                session.add(history)
+                session.flush()
+                session.add(
+                    BacktestResult(
+                        analysis_history_id=history.id,
+                        code="AAPL",
+                        analysis_date=today - timedelta(days=3),
+                        eval_window_days=window,
+                        engine_version=version,
+                        eval_status="completed",
+                        evaluated_at=datetime.now(),
+                        position_recommendation="long",
+                        simulated_return_pct=ret,
+                        outcome=outcome,
+                    )
+                )
+            session.commit()
+
+        tracker = SimpleNamespace(list_positions=lambda **kw: {}, portfolio=None)
+        service = WeeklyReviewService(
+            state_path=os.path.join(self._temp_dir.name, "weekly.json"),
+            position_tracker=tracker,
+            sentinel=SimpleNamespace(),
+            db_manager=self.db,
+            notifier=SimpleNamespace(),
+        )
+        with patch("src.services.weekly_review_service.get_config", return_value=SimpleNamespace(
+            backtest_eval_window_days=10, backtest_entry_mode="next_open", backtest_engine_version="v1"
+        )):
+            report = service.build_weekly_report(as_of_date=today)
+        self.assertIn("近3周已结算 3 笔独立信号", report)
+        self.assertIn("期限 10 日", report)
+        self.assertIn("做多正收益 2/3", report)
 
     def test_placeholder_analyses_are_not_backtested(self) -> None:
         """LLM 未参与 / 文本降级的记录不参与回测，否则准确率被占位结论稀释。"""

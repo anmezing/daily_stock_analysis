@@ -572,7 +572,7 @@ def apply_trade_plan_fallback(
     for key in ("buy_trigger", "wait_condition", "sell_trigger", "invalidation", "time_stop"):
         if _empty_text(trade_plan.get(key)) and plan.get(key):
             trade_plan[key] = plan[key]
-    for key in ("entry_low", "entry_high", "stop_loss", "target_1", "target_2", "risk_reward"):
+    for key in ("entry_low", "entry_high", "stop_loss", "target_1", "target_2"):
         if trade_plan.get(key) is None and plan.get(key) is not None:
             trade_plan[key] = plan[key]
     battle["trade_plan"] = trade_plan
@@ -777,9 +777,33 @@ def apply_trade_plan_fallback(
         battle["sniper_points"] = sniper
         battle["intraday_watch"] = merged_watch
 
+    # 所有修正（含盘后入场区下移、止损修复）完成之后，再按最终价位重算盈亏比与有效性
+    _finalize_plan_levels(trade_plan)
+    battle["trade_plan"] = trade_plan
     dashboard["battle_plan"] = battle
     result.dashboard = dashboard
     return result
+
+
+def _finalize_plan_levels(trade_plan: Dict[str, Any]) -> None:
+    """Recompute ``risk_reward`` and ``plan_invalid`` from the plan's final levels.
+
+    Never inherits the reference plan's ratio (a model target of 101 next to a
+    reference ratio of 2 contradicts itself).
+    """
+    trade_plan["risk_reward"] = None
+    trade_plan.pop("plan_invalid", None)
+    entry_low = _to_float(trade_plan.get("entry_low"))
+    entry_high = _to_float(trade_plan.get("entry_high")) or entry_low
+    stop = _to_float(trade_plan.get("stop_loss"))
+    target = _to_float(trade_plan.get("target_1"))
+    if entry_low and entry_high and stop and target:
+        entry_mid = (entry_low + entry_high) / 2.0
+        if stop < min(entry_low, entry_high) and target > max(entry_low, entry_high):
+            trade_plan["risk_reward"] = round((target - entry_mid) / (entry_mid - stop), 2)
+        else:
+            # 止损不在入场区下方或目标不在上方：入场计划结构不合法，暂停该入场计划
+            trade_plan["plan_invalid"] = "level_order"
 
 
 def render_trade_plan_lines(dashboard: Optional[Dict[str, Any]]) -> List[str]:
@@ -804,9 +828,19 @@ def render_trade_plan_lines(dashboard: Optional[Dict[str, Any]]) -> List[str]:
     lines = [
         "**🧭 交易计划（什么时候买 / 卖 / 等）**",
         "",
+    ]
+    note = plan.get("calibration_note")
+    if not _empty_text(note):
+        # 回测校准改变了方向：先写明原计划已失效，避免与校准后的结论冲突
+        lines.extend([f"> ⚠️ {str(note).strip()}", ""])
+    decision_note = plan.get("decision_note")
+    if not _empty_text(decision_note):
+        # 决策层（DECISION_ENGINE=v2）改变了当前行动：说明原因，表中买入条件只作为将来的触发条件
+        lines.extend([f"> ⚠️ {str(decision_note).strip()}", ""])
+    lines.extend([
         "| 场景 | 触发条件 |",
         "|------|----------|",
-    ]
+    ])
     for label, text in rows:
         lines.append(f"| {label} | {text} |")
     lines.append("")
@@ -815,6 +849,8 @@ def render_trade_plan_lines(dashboard: Optional[Dict[str, Any]]) -> List[str]:
         lines.append(f"- ⏱ **时间止损**: {str(plan['time_stop']).strip()}")
     risk_reward = _to_float(plan.get("risk_reward"))
     if risk_reward is not None:
-        lines.append(f"- ⚖️ **盈亏比**: 1 : {risk_reward:g}")
+        lines.append(f"- ⚖️ **盈亏比**: 1 : {risk_reward:g}（按入场区中点、止损与第一目标计算）")
+    if plan.get("plan_invalid"):
+        lines.append("- ⚠ **入场计划暂停**: 止损/目标与入场区顺序不合法，盘中不按此计划提示买点")
     lines.append("")
     return lines

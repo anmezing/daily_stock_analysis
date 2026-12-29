@@ -29,6 +29,7 @@ class BenchmarkService:
         self.config = config
         self._series_cache: Dict[str, List[Tuple[date, Optional[float], Optional[float]]]] = {}
         self._ensured_until: Dict[str, date] = {}
+        self._endpoint_refreshed: set = set()
 
     def code_for(self, market: str) -> Optional[str]:
         attr = {
@@ -64,7 +65,7 @@ class BenchmarkService:
         self._series_cache[market] = series
         return series
 
-    def _download(self, symbol: str, start: date, end: date) -> Optional[Any]:
+    def _download(self, symbol: str, start: date, end: date, market: Optional[str] = None) -> Optional[Any]:
         try:
             import yfinance as yf
         except Exception:
@@ -74,7 +75,9 @@ class BenchmarkService:
                 symbol,
                 start=start.isoformat(),
                 end=(end + timedelta(days=1)).isoformat(),
-                auto_adjust=True,
+                # 与个股日线同一复权口径：美股只做拆股调整（Alpaca adjustment=split / Yahoo auto_adjust=False），
+                # A 股 / 港股沿用含分红复权
+                auto_adjust=(str(market or "").lower() != "us"),
                 progress=False,
             )
         except Exception as exc:
@@ -111,10 +114,12 @@ class BenchmarkService:
         covered = bool(series) and series[-1][0] >= end - timedelta(days=7)
         if not covered:
             fetch_start = min(start, date.today() - timedelta(days=365))
-            frame = self._download(code, fetch_start, end)
+            frame = self._download(code, fetch_start, end, market=market)
             if frame is not None and not getattr(frame, "empty", True):
                 try:
-                    self.db.save_daily_data(frame, code=normalized, data_source="benchmark:yfinance")
+                    self.db.save_daily_data(
+                        frame, code=normalized, data_source="benchmark:yfinance", settled_only=True
+                    )
                 except Exception as exc:
                     logger.debug("基准数据入库失败 %s: %s", normalized, exc)
                 self._series_cache.pop(market, None)
@@ -126,21 +131,85 @@ class BenchmarkService:
             return normalized
         return normalized if series else None
 
-    def return_pct(self, market: str, start: date, end: date) -> Optional[float]:
-        """Close-to-close benchmark return over the same window."""
-        if not start or not end or end <= start:
+    def _refresh_endpoints(self, market: str, start: date, end: date) -> bool:
+        """Download once per (market, end) when an exact endpoint is missing from the cache.
+
+        ``ensure`` treats a series ending within 7 days as covered, which is fine for
+        regime snapshots but leaves exact-date pricing without the last few days.
+        """
+        if end > date.today():
+            return False
+        key = (market, end)
+        if key in self._endpoint_refreshed:
+            return False
+        self._endpoint_refreshed.add(key)
+        code = self.code_for(market)
+        if not code:
+            return False
+        frame = self._download(code, min(start, date.today() - timedelta(days=365)), end, market=market)
+        if frame is None or getattr(frame, "empty", True):
+            return False
+        try:
+            self.db.save_daily_data(
+                frame, code=self._normalize(code), data_source="benchmark:yfinance", settled_only=True
+            )
+        except Exception as exc:
+            logger.debug("基准数据补数入库失败 %s: %s", code, exc)
+            return False
+        self._series_cache.pop(market, None)
+        return True
+
+    def return_pct(
+        self,
+        market: str,
+        start: date,
+        end: date,
+        *,
+        entry_field: str = "close",
+        exact_dates: bool = False,
+    ) -> Optional[float]:
+        """Benchmark return from ``start`` (its close, or open) to ``end`` close.
+
+        ``entry_field="open"`` + ``exact_dates=True`` lets a backtest price the
+        benchmark with the same entry/exit timestamps as the stock leg (e.g.
+        next-open entry -> window-end close). With ``exact_dates`` a missing
+        endpoint returns None instead of drifting to the nearest bar.
+        """
+        use_open = str(entry_field or "close").strip().lower() == "open"
+        if not start or not end or end < start or (end == start and not use_open):
             return None
         if self.ensure(market, start, end) is None:
             return None
         series = self._load_series(market)
-        if len(series) < 2:
+        if not series:
             return None
-        entry = next((item for item in series if item[0] >= start), None)
-        exit_item = next((item for item in reversed(series) if item[0] <= end), None)
-        if entry is None or exit_item is None or exit_item[0] <= entry[0]:
-            return None
-        entry_price = entry[2] if entry[2] else entry[1]
-        exit_price = exit_item[2] if exit_item[2] else exit_item[1]
+        if exact_dates:
+            by_day = {item[0]: item for item in series}
+            entry = by_day.get(start)
+            exit_item = by_day.get(end)
+            if (entry is None or exit_item is None) and self._refresh_endpoints(market, start, end):
+                series = self._load_series(market)
+                by_day = {item[0]: item for item in series}
+                entry = by_day.get(start)
+                exit_item = by_day.get(end)
+            if entry is None or exit_item is None:
+                return None
+            entry_price = entry[1] if use_open else entry[2]
+            exit_price = exit_item[2]
+        else:
+            if len(series) < 2:
+                return None
+            entry = next((item for item in series if item[0] >= start), None)
+            exit_item = next((item for item in reversed(series) if item[0] <= end), None)
+            if entry is None or exit_item is None or exit_item[0] < entry[0]:
+                return None
+            if exit_item[0] == entry[0] and not use_open:
+                return None
+            if use_open:
+                entry_price = entry[1]
+            else:
+                entry_price = entry[2] if entry[2] else entry[1]
+            exit_price = exit_item[2] if exit_item[2] else exit_item[1]
         try:
             if not entry_price or not exit_price or entry_price <= 0:
                 return None

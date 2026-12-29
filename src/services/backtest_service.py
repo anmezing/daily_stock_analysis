@@ -7,13 +7,14 @@ import json
 import logging
 from dataclasses import replace as _dc_replace
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import and_, select
 
 from src.config import get_config
 from src.core.backtest_engine import (
     EXECUTION_LOGIC_REVISION,
+    MISSING_OPEN_STATUS,
     OVERALL_SENTINEL_CODE,
     BacktestEngine,
     EvaluationConfig,
@@ -73,6 +74,7 @@ class BacktestService:
             "saved": 0,
             "completed": 0,
             "insufficient": 0,
+            "missing_open": 0,
             "errors": 0,
             "data_quality": 0,
         }
@@ -96,6 +98,18 @@ class BacktestService:
                 eval_config=eval_config,
                 neutral_band_pct=neutral_band_pct,
             )
+            backfilled = self._backfill_benchmark(
+                eval_window_days=int(window),
+                effective_engine_version=effective_engine_version,
+                eval_config=eval_config,
+            )
+            if backfilled:
+                stats["benchmark_backfilled"] = backfilled
+                self._recompute_summaries(
+                    touched_codes=[],
+                    eval_window_days=int(window),
+                    engine_version=effective_engine_version,
+                )
             per_window[str(window)] = stats
             for key in totals:
                 totals[key] += int(stats.get(key, 0) or 0)
@@ -105,6 +119,125 @@ class BacktestService:
             "windows": windows,
             "per_window": per_window,
         }
+
+    def _resolve_entry(self, analysis, start_daily, is_premarket: bool, eval_config: EvaluationConfig):
+        """Signal anchor price and the entry mode actually used for this analysis."""
+        signal_start_price = float(start_daily.close)
+        used_postmarket_gap_anchor = False
+        if is_premarket:
+            premarket_ref = self.repo.parse_signal_reference_price(
+                getattr(analysis, "context_snapshot", None),
+                getattr(analysis, "raw_result", None),
+            )
+            if (
+                premarket_ref is not None
+                and abs(premarket_ref - signal_start_price) / signal_start_price <= 0.45
+            ):
+                signal_start_price = premarket_ref
+        else:
+            postmarket_ref = self.repo.parse_postmarket_reference_price(
+                getattr(analysis, "context_snapshot", None),
+            )
+            if (
+                postmarket_ref is not None
+                and 0.01 < abs(postmarket_ref - signal_start_price) / signal_start_price <= 0.45
+            ):
+                signal_start_price = postmarket_ref
+                used_postmarket_gap_anchor = True
+
+        effective_eval_config = (
+            _dc_replace(eval_config, entry_mode="next_open")
+            if ((is_premarket or used_postmarket_gap_anchor) and eval_config.entry_mode == "analysis_close")
+            else eval_config
+        )
+        return signal_start_price, effective_eval_config
+
+    def _benchmark_leg(self, code: str, anchor_day: date, window: List[Any], eval_config: EvaluationConfig) -> Optional[float]:
+        """Benchmark return with the stock leg's entry and exit timestamps.
+
+        Next-open entry -> benchmark from the same bar's open; analysis-close entry
+        -> from the signal day's close; always to the window's last close.
+        """
+        if not window:
+            return None
+        used_mode = BacktestEngine._normalize_entry_mode(eval_config.entry_mode)
+        if used_mode == "next_open":
+            bench_start, bench_field = window[0].date, "open"
+        elif used_mode == "next_close":
+            bench_start, bench_field = window[0].date, "close"
+        else:
+            bench_start, bench_field = anchor_day, "close"
+        return self.benchmark.return_pct(
+            get_market_for_stock(code) or "cn",
+            bench_start,
+            window[-1].date,
+            entry_field=bench_field,
+            exact_dates=True,
+        )
+
+    def _backfill_benchmark(
+        self,
+        *,
+        eval_window_days: int,
+        effective_engine_version: str,
+        eval_config: EvaluationConfig,
+        limit: int = 200,
+    ) -> int:
+        """Fill benchmark / excess for completed rows whose benchmark endpoint was missing.
+
+        Completed rows are never re-evaluated, so without this an endpoint that was
+        not yet cached at evaluation time would leave the excess empty forever.
+        """
+        if not bool(getattr(self.benchmark.config, "backtest_benchmark_enabled", True)):
+            return 0
+        from src.storage import AnalysisHistory
+
+        with self.db.get_session() as session:
+            pairs = session.execute(
+                select(BacktestResult, AnalysisHistory)
+                .join(AnalysisHistory, AnalysisHistory.id == BacktestResult.analysis_history_id)
+                .where(
+                    and_(
+                        BacktestResult.eval_status == "completed",
+                        BacktestResult.engine_version == effective_engine_version,
+                        BacktestResult.eval_window_days == int(eval_window_days),
+                        BacktestResult.benchmark_return_pct.is_(None),
+                        BacktestResult.stock_return_pct.is_not(None),
+                    )
+                )
+                .order_by(BacktestResult.analysis_date.desc())
+                .limit(int(limit))
+            ).all()
+        updates: Dict[int, Tuple[float, float]] = {}
+        for result, analysis in pairs:
+            try:
+                is_premarket = self.repo.is_premarket_analysis(getattr(analysis, "context_snapshot", None))
+                analysis_date = self._resolve_analysis_date(analysis)
+                if analysis_date is None:
+                    continue
+                anchor_date = (analysis_date - timedelta(days=1)) if is_premarket else analysis_date
+                start_daily = self.stock_repo.get_start_daily(code=analysis.code, analysis_date=anchor_date)
+                if start_daily is None or start_daily.close is None:
+                    continue
+                window = self.stock_repo.get_forward_bars(
+                    code=analysis.code, analysis_date=start_daily.date, eval_window_days=int(eval_window_days)
+                )[: int(eval_window_days)]
+                if len(window) < int(eval_window_days):
+                    continue
+                _, effective_config = self._resolve_entry(analysis, start_daily, is_premarket, eval_config)
+                bench = self._benchmark_leg(analysis.code, start_daily.date, window, effective_config)
+                if bench is not None:
+                    updates[result.id] = (bench, round(float(result.stock_return_pct) - bench, 2))
+            except Exception as exc:
+                logger.debug("基准补算跳过 %s#%s: %s", getattr(result, "code", "?"), getattr(result, "id", "?"), exc)
+        if not updates:
+            return 0
+        with self.db.get_session() as session:
+            for row in session.query(BacktestResult).filter(BacktestResult.id.in_(list(updates))):
+                row.benchmark_return_pct, row.excess_return_pct = updates[row.id]
+            session.commit()
+        logger.info("回测补算 %s 条缺失的基准/超额收益", len(updates))
+        return len(updates)
 
     @staticmethod
     def min_age_days_for_window(window: int) -> int:
@@ -190,9 +323,13 @@ class BacktestService:
         processed = 0
         completed = 0
         insufficient = 0
+        missing_open = 0
         errors = 0
         data_quality = 0
         touched_codes: set[str] = set()
+        # 同股同信号日同时段的旧分析：新一条拿到最终结论后删掉旧分析的回测结果，
+        # 保证不论运行几次、先后顺序如何，每个信号只计一次
+        superseded_ids: set[int] = set()
 
         results_to_save: List[BacktestResult] = []
 
@@ -299,34 +436,26 @@ class BacktestService:
                     )
                     continue
 
-                signal_start_price = float(start_daily.close)
-                used_postmarket_gap_anchor = False
-                if is_premarket:
-                    premarket_ref = self.repo.parse_signal_reference_price(
-                        getattr(analysis, "context_snapshot", None),
-                        getattr(analysis, "raw_result", None),
-                    )
-                    if (
-                        premarket_ref is not None
-                        and abs(premarket_ref - signal_start_price) / signal_start_price <= 0.45
-                    ):
-                        signal_start_price = premarket_ref
-                else:
-                    postmarket_ref = self.repo.parse_postmarket_reference_price(
-                        getattr(analysis, "context_snapshot", None),
-                    )
-                    if (
-                        postmarket_ref is not None
-                        and 0.01 < abs(postmarket_ref - signal_start_price) / signal_start_price <= 0.45
-                    ):
-                        signal_start_price = postmarket_ref
-                        used_postmarket_gap_anchor = True
-
-                effective_eval_config = (
-                    _dc_replace(eval_config, entry_mode="next_open")
-                    if ((is_premarket or used_postmarket_gap_anchor) and eval_config.entry_mode == "analysis_close")
-                    else eval_config
+                signal_start_price, effective_eval_config = self._resolve_entry(
+                    analysis, start_daily, is_premarket, eval_config
                 )
+                if (
+                    BacktestEngine._normalize_entry_mode(effective_eval_config.entry_mode) == "next_open"
+                    and len(forward_bars) >= int(eval_window_days)
+                    and not getattr(forward_bars[0], "open", None)
+                ):
+                    # 行数够但入场 K 线缺开盘价：也要主动补数一次，否则只会一直停在 missing_open
+                    self._try_fill_daily_data(
+                        code=analysis.code, analysis_date=start_daily.date, eval_window_days=eval_window_days
+                    )
+                    forward_bars = self._settled_bars(
+                        analysis.code,
+                        self.stock_repo.get_forward_bars(
+                            code=analysis.code,
+                            analysis_date=start_daily.date,
+                            eval_window_days=int(eval_window_days),
+                        ),
+                    )
                 evaluation = BacktestEngine.evaluate_single(
                     operation_advice=analysis.operation_advice,
                     analysis_date=recorded_signal_date,
@@ -366,10 +495,11 @@ class BacktestService:
                 benchmark_return: Optional[float] = None
                 excess_return: Optional[float] = None
                 if status == "completed" and forward_bars:
-                    benchmark_return = self.benchmark.return_pct(
-                        get_market_for_stock(analysis.code) or "cn",
+                    benchmark_return = self._benchmark_leg(
+                        analysis.code,
                         start_daily.date,
-                        forward_bars[-1].date,
+                        forward_bars[: int(eval_window_days)],
+                        effective_eval_config,
                     )
                     if (
                         benchmark_return is not None
@@ -380,6 +510,8 @@ class BacktestService:
                         )
                 if status == "insufficient_data":
                     insufficient += 1
+                elif status == MISSING_OPEN_STATUS:
+                    missing_open += 1
                 elif status == "completed":
                     completed += 1
                 else:
@@ -428,6 +560,11 @@ class BacktestService:
                         days_to_mae=evaluation.get("days_to_mae"),
                         benchmark_return_pct=benchmark_return,
                         excess_return_pct=excess_return,
+                        window_end_date=(
+                            forward_bars[: int(eval_window_days)][-1].date
+                            if status == "completed" and forward_bars
+                            else None
+                        ),
                         strategy_id=getattr(analysis, 'strategy_id', None),
                     )
                 )
@@ -449,11 +586,29 @@ class BacktestService:
                     )
                 )
 
+        final_ids = {
+            row.analysis_history_id
+            for row in results_to_save
+            if row.eval_status in ("completed", "data_quality")
+        }
+        for analysis in candidates:
+            if analysis.id in final_ids:
+                superseded_ids.update(getattr(analysis, "superseded_analysis_ids", None) or [])
+
         saved = 0
         if results_to_save:
             saved = self.repo.save_results_batch(results_to_save, replace_existing=force)
+        removed = 0
+        if superseded_ids:
+            removed = self.repo.delete_results_for_analyses(
+                sorted(superseded_ids),
+                eval_window_days=int(eval_window_days),
+                engine_version=effective_engine_version,
+            )
+            if removed:
+                logger.info("回测移除 %s 条被同信号日新分析取代的旧结果", removed)
 
-        if saved:
+        if saved or removed:
             self._recompute_summaries(
                 touched_codes=sorted(touched_codes),
                 eval_window_days=int(eval_window_days),
@@ -465,13 +620,27 @@ class BacktestService:
             "saved": saved,
             "completed": completed,
             "insufficient": insufficient,
+            "missing_open": missing_open,
             "errors": errors,
             "data_quality": data_quality,
         }
 
     def get_recent_evaluations(self, *, code: Optional[str], eval_window_days: Optional[int] = None, limit: int = 50, page: int = 1) -> Dict[str, Any]:
         offset = max(page - 1, 0) * limit
-        rows, total = self.repo.get_results_paginated(code=code, eval_window_days=eval_window_days, days=None, offset=offset, limit=limit)
+        config = get_config()
+        # 明细与汇总同一引擎版本：否则页面汇总是新口径、下方明细混着旧口径记录
+        engine_version = self._effective_engine_version(
+            str(getattr(config, "backtest_engine_version", "v1")),
+            BacktestEngine._normalize_entry_mode(getattr(config, "backtest_entry_mode", "next_open")),
+        )
+        rows, total = self.repo.get_results_paginated(
+            code=code,
+            eval_window_days=eval_window_days,
+            days=None,
+            offset=offset,
+            limit=limit,
+            engine_version=engine_version,
+        )
         items = [self._result_to_dict(r) for r in rows]
         return {"total": total, "page": page, "limit": limit, "items": items}
 
@@ -484,6 +653,9 @@ class BacktestService:
             str(getattr(config, "backtest_engine_version", "v1")),
             entry_mode,
         )
+        if eval_window_days is None:
+            # 缺省期限与 Telegram 面板、周报一致：主回测窗口，而不是"最近算过的任意窗口"
+            eval_window_days = int(getattr(config, "backtest_eval_window_days", 10) or 10)
         lookup_code = OVERALL_SENTINEL_CODE if scope == "overall" else code
         summary = self.repo.get_summary(
             scope=scope,
@@ -661,7 +833,8 @@ class BacktestService:
             )
             if df is None or df.empty:
                 return
-            self.db.save_daily_data(df, code=code, data_source=source)
+            # 回测补数可能在盘中进行：不能把未收盘的半截日线写进 stock_daily
+            self.db.save_daily_data(df, code=code, data_source=source, settled_only=True)
         except Exception as exc:
             logger.warning(f"补全日线数据失败({code}): {exc}")
 

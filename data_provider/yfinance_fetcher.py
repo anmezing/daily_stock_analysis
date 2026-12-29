@@ -239,6 +239,10 @@ class YfinanceFetcher(BaseFetcher):
 
         logger.debug(f"调用 yfinance.download({yf_code}, {start_date}, {end_date})")
 
+        # 美股与主源 Alpaca（adjustment=split）保持同一复权口径：只做拆股调整、不做分红调整，
+        # 否则同一只股票换源后历史价差出分红金额，均线/支撑位也与实时成交价对不上。
+        # A 股 / 港股沿用原有的含分红复权。
+        split_only = self._is_us_stock(stock_code)
         try:
             # 使用 yfinance 下载数据
             df = yf.download(
@@ -246,7 +250,7 @@ class YfinanceFetcher(BaseFetcher):
                 start=start_date,
                 end=end_date,
                 progress=False,  # 禁止进度条
-                auto_adjust=True,  # 自动调整价格（复权）
+                auto_adjust=not split_only,
                 multi_level_index=True
             )
 

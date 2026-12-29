@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 
 @dataclass(frozen=True)
@@ -119,3 +119,30 @@ def infer_position(value: Optional[str]) -> str:
     """long / cash，无法识别时按 cash 处理（宁可空仓）。"""
     semantics = resolve_advice(value)
     return semantics.position if semantics else "cash"
+
+
+DEGRADED_PARSE_MODES = frozenset({"text_fallback", "truncated"})
+
+
+def analysis_quality_issues(source: Any) -> List[str]:
+    """列出一条分析不能用于"新入场提示 / 回测评估"的原因，空列表表示可用。
+
+    回测（``BacktestRepository._is_evaluable``）和盘中盯盘挂载共用这一份口径：
+    回测排除的结果也不能在盘中发出新的买点，否则发出去的信号无法事后评估。
+    ``source`` 可以是 ``AnalysisResult``，也可以是入库的 ``raw_result`` 字典。
+    """
+    if isinstance(source, Mapping):
+        get = source.get
+    else:
+        def get(key: str, default: Any = None) -> Any:
+            return getattr(source, key, default)
+
+    issues: List[str] = []
+    if get("success") is False:
+        issues.append("not_success")
+    parse_mode = str(get("parse_mode") or "structured").strip().lower()
+    if parse_mode in DEGRADED_PARSE_MODES:
+        issues.append(f"parse_mode:{parse_mode}")
+    if get("numeric_consistency") is False:
+        issues.append("numeric_mismatch")
+    return issues

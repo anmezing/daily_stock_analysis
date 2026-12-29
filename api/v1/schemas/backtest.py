@@ -21,6 +21,7 @@ class BacktestRunResponse(BaseModel):
     saved: int = Field(..., description="写入回测结果数")
     completed: int = Field(..., description="完成回测数")
     insufficient: int = Field(..., description="数据不足数")
+    missing_open: int = Field(0, description="入场 K 线缺开盘价、等待补数后重试的记录数")
     errors: int = Field(..., description="错误数")
     data_quality: int = Field(0, description="疑似拆股/并股而跳过的窗口数")
     windows: List[int] = Field(default_factory=list, description="本次评估的窗口（交易日）")
@@ -87,6 +88,7 @@ class BacktestResultItem(BaseModel):
     days_to_mae: Optional[int] = None
     benchmark_return_pct: Optional[float] = None
     excess_return_pct: Optional[float] = None
+    window_end_date: Optional[str] = Field(None, description="评估窗口最后一根 K 线日期（标签可得时间）")
     strategy_id: Optional[str] = None
 
 

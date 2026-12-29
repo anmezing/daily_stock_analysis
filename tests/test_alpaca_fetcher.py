@@ -499,7 +499,20 @@ class TestAlpacaFetcherAndUSPriorityChain(unittest.TestCase):
             "regular_low": 781.66,
             "regular_price": 786.38,
         }
-        with patch("src.core.us_intraday_metrics.fetch_us_extended_snapshot", return_value=fake_ext):
+        import data_provider.alpaca_fetcher as alpaca_module
+
+        real_datetime = alpaca_module.datetime
+
+        class _FrozenDatetime(real_datetime):
+            """坏点修正只看最近 5 天的 K 线：冻结在样例当天盘后，避免用例随真实日期失效。"""
+
+            @classmethod
+            def now(cls, tz=None):
+                frozen = real_datetime(2026, 12, 21, 17, 0, tzinfo=alpaca_module._NY_TZ)
+                return frozen.astimezone(tz) if tz is not None else frozen.replace(tzinfo=None)
+
+        with patch("src.core.us_intraday_metrics.fetch_us_extended_snapshot", return_value=fake_ext), \
+             patch.object(alpaca_module, "datetime", _FrozenDatetime):
             norm = fetcher._normalize_data(raw_df, "MU")
         self.assertEqual(len(norm), 2)
         self.assertAlmostEqual(float(norm.iloc[-1]["low"]), 781.66, places=2)

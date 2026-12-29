@@ -387,6 +387,9 @@ class BacktestResult(Base):
     benchmark_return_pct = Column(Float)
     excess_return_pct = Column(Float)
 
+    # 评估窗口实际最后一根 K 线的日期（标签在该日收盘后才可得；个股缺行时晚于按日历推算的日期）
+    window_end_date = Column(Date, nullable=True)
+
     __table_args__ = (
         UniqueConstraint(
             'analysis_history_id',
@@ -443,6 +446,7 @@ class BacktestResult(Base):
             "days_to_mae": self.days_to_mae,
             "benchmark_return_pct": self.benchmark_return_pct,
             "excess_return_pct": self.excess_return_pct,
+            "window_end_date": self.window_end_date.isoformat() if self.window_end_date else None,
         }
 
 
@@ -760,6 +764,10 @@ class SentinelAlertLog(Base):
     buttons_mode = Column(String(32))
     sent_with_keyboard = Column(Boolean, nullable=True)
     sent_broadcast = Column(Boolean, nullable=True)
+    # 同一交易事件的多次发送尝试共用 event_id；record_only=True 表示只记录未推送的候选（如赔率不足被拒的买点）
+    event_id = Column(String(16), nullable=True, index=True)
+    attempt = Column(Integer, nullable=True)
+    record_only = Column(Boolean, nullable=True)
     created_at = Column(DateTime, default=datetime.now)
 
 
@@ -963,6 +971,7 @@ class DatabaseManager:
                 ("days_to_mae", "INTEGER"),
                 ("benchmark_return_pct", "FLOAT"),
                 ("excess_return_pct", "FLOAT"),
+                ("window_end_date", "DATE"),
             ],
             "backtest_summaries": [
                 ("raw_direction_accuracy_pct", "FLOAT"),
@@ -975,10 +984,16 @@ class DatabaseManager:
                 ("avg_excess_return_pct", "FLOAT"),
                 ("excess_win_rate_pct", "FLOAT"),
             ],
+            "sentinel_alert_log": [
+                ("event_id", "VARCHAR(16)"),
+                ("attempt", "INTEGER"),
+                ("record_only", "BOOLEAN"),
+            ],
         }
         indexes = {
             "analysis_history": [("ix_analysis_history_strategy_id", "strategy_id")],
             "backtest_results": [("ix_backtest_results_strategy_id", "strategy_id")],
+            "sentinel_alert_log": [("ix_sentinel_alert_log_event_id", "event_id")],
         }
         code_columns = (
             "stock_daily",
@@ -1237,6 +1252,43 @@ class DatabaseManager:
         finally:
             session.close()
     
+    @staticmethod
+    def _drop_unsettled_bars(df: pd.DataFrame, code: str) -> pd.DataFrame:
+        """Remove the still-forming bar of today while that market is in pre/regular session."""
+        if "date" not in df.columns:
+            return df
+        try:
+            from src.core.trading_calendar import (
+                get_market_for_stock,
+                get_market_session,
+                get_market_today,
+            )
+
+            market = get_market_for_stock(code)
+            if not market or get_market_session(market) not in ("pre_market", "trading"):
+                return df
+            today = get_market_today(market)
+            settled = df[pd.to_datetime(df["date"]).dt.date < today]
+            dropped = len(df) - len(settled)
+            if dropped:
+                logger.debug("[%s] 未收盘日线不入库（%s 行），等收盘后刷新", code, dropped)
+            return settled.reset_index(drop=True)
+        except Exception as exc:  # fail-open：判断失败时保持原行为
+            logger.debug("[%s] 未收盘日线判断失败，按原样写入: %s", code, exc)
+            return df
+
+    def get_daily_updated_at(self, code: str, target_date: date) -> Optional[datetime]:
+        """Server-local time when the (code, date) bar was last written, or None."""
+        with self.get_session() as session:
+            row = session.execute(
+                select(StockDaily.updated_at, StockDaily.created_at).where(
+                    and_(StockDaily.code == code, StockDaily.date == target_date)
+                )
+            ).first()
+            if row is None:
+                return None
+            return row[0] or row[1]
+
     def has_today_data(self, code: str, target_date: Optional[date] = None) -> bool:
         """
         检查是否已有指定日期的数据
@@ -1764,7 +1816,9 @@ class DatabaseManager:
         self, 
         df: pd.DataFrame, 
         code: str,
-        data_source: str = "Unknown"
+        data_source: str = "Unknown",
+        *,
+        settled_only: bool = False,
     ) -> int:
         """
         保存日线数据到数据库
@@ -1777,6 +1831,9 @@ class DatabaseManager:
             df: 包含日线数据的 DataFrame
             code: 股票代码
             data_source: 数据来源名称
+            settled_only: 为 True 时，该股票所属市场仍在盘前/盘中，则不写入当日（及之后）
+                尚未收盘的半截 K 线。回测补数、Agent 预取、基准下载等旁路写入都应打开，
+                否则收盘后的主流程会因为 has_today_data 命中而跳过刷新。
             
         Returns:
             新增/更新的记录数
@@ -1784,6 +1841,10 @@ class DatabaseManager:
         if df is None or df.empty:
             logger.warning(f"保存数据为空，跳过 {code}")
             return 0
+        if settled_only:
+            df = self._drop_unsettled_bars(df, code)
+            if df is None or df.empty:
+                return 0
 
         payloads: List[Dict[str, Any]] = []
         now = datetime.now()

@@ -39,10 +39,10 @@
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `id` | Integer PK | |
-| `triggered_at_utc` | DateTime | 本轮哨兵时刻（`check_once` 的 `current_et`；盘后路径新增可选参数 `now_et`，缺省取当前时间）转 UTC，naive 存储 |
+| `triggered_at_utc` | DateTime | 盘中逐股提醒：该股实际判断完成的时刻（本轮开始时刻 + 本轮已耗时；耗时从取本轮时刻那一刻起算，宏观请求、持仓核对和前一组取价都计入，`details.timing_clock="round_call"`），本轮开始时刻另存在 `details.round_started_et`，判断时刻在 `details.decided_et`，`details.timing_basis="decision"`，所用行情尾根是否未收在 `details.tail_bar_is_partial`；行情提示、失联提示与盘后路径仍为本轮哨兵时刻（盘后可选参数 `now_et`，缺省取当前时间）。转 UTC，naive 存储。此前的旧记录没有 `timing_basis`，为本轮开始时刻 |
 | `trading_day` | String(10), index | 美东交易日 |
 | `symbol` | String(32), index | `canonical_stock_code` 后的代码 |
-| `kind` / `sub_kind` | String(32) | `sub_kind` 仅 `trailing_stop_up` 为 `tier2` / `tier3` |
+| `kind` / `sub_kind` | String(32) | `sub_kind`：`trailing_stop_up` 为 `tier2` / `tier3`；只记录候选为 `rejected_reward_risk`；`risk_recap` 为原提醒的 kind；`afterhours_flash` 再次提醒为 `reversal` / `escalation` / `earnings_update`；`quote_feed` 为 `lost` / `recovered` / `mixed` |
 | `price` | Float | 事件价格（本轮快照价） |
 | `message` | Text | **发送前**的提醒原文（发送时还会做 Markdown 转换，失败回退纯文本） |
 | `details_json` | Text | §4.2；`json.dumps(..., default=str)` |
@@ -51,9 +51,45 @@
 | `source_query_id` | String(64) | 计划最近一次由分析挂载时的 `query_id`；关联 `analysis_history` 用 `(query_id, code)` |
 | `buttons_mode` | String(32) | |
 | `sent_with_keyboard` / `sent_broadcast` | Boolean, nullable | `sent_with_keyboard`：Telegram 带按钮发送成功；`sent_broadcast`：带按钮失败或无按钮时 `notifier.send` 群发成功（群发也包含 Telegram，只是没有按钮）。NULL 表示未知（例如测试替身） |
+| `event_id` | String(16), index, nullable | 交易事件号。发送失败后重试的同一提醒沿用同一个事件号（`attempt` 递增），报表与回测按事件号合并为一个信号；带按钮提醒的按钮也带此号，登记成交时据此找回提醒展示的止损/目标 |
+| `attempt` | Integer, nullable | 同一事件的第几次发送尝试（从 1 开始） |
+| `record_only` | Boolean, nullable | `true`：只记录、未推送的候选（如按现价含成本盈亏比不足被拒的买点），供回测评估过滤规则本身；旧记录为 NULL |
 | `created_at` | DateTime | 写入时间（本地时间，仅排查用） |
 
-不设唯一约束，重复提醒全部保留（`trailing_stop_up` 三阶最多每 45 分钟一次）。
+不设唯一约束，重复提醒全部保留（`trailing_stop_up` 三阶最多每 45 分钟一次）。`event_id` / `attempt` / `record_only` 三列由 `_run_schema_migrations` 追加，旧库升级后自动补列，旧记录为 NULL。
+
+新增事件种类（2026-12 准确性复核）：
+
+| kind | 含义 | 是否推送 |
+| --- | --- | --- |
+| `stop_touch` | 持仓首次触及保护线（或两次检查之间盘中曾跌破），尚未满足正式止损确认条件。`details.touch_timing`：`now`（本次报价触线）、`between_polls`（上次检查之后才开始的K线跌破）、`uncertain`（跌破发生在跨越上次检查时刻的那根K线内，可能早于上次检查，提示写“具体时间待核验”） | 推送（预警），与 `hard_stop` 分开统计；分钟回测按假设退出（`warning`）统计 |
+| `stop_unverified` | 行情缺时间/时间晚于当前，报价低于保护线；系统不据此改动峰值、保护线或确认状态 | 推送（待核验） |
+| `breakout_confirm` / `breakout_failed` | 突破触价那根 5 分钟K线收盘后的复核：只看**触价那根**K线自己的收盘（`details.touch_bar` / `touch_bar_close`），站稳且按现价盈亏比仍足够为确认，否则为未确认/假突破。错过轮询时，后来某根K线收在触发位上方不算原触价的确认，记为未确认并注明“重新突破”（`details.re_breakout_after_failed_touch=true`），是否按重新突破入场由之后的规则单独判断。行情里已有触价之后的K线、却没有触价那根（换源或缺数据），或没有逐根数据而已完成根数比触价时多出不止一根时，无法证明哪根收盘属于原触价：记为“突破收线待核验”（`breakout_failed`，`touch_bar_verified=false`，`touch_bar_close` 为空），只观察。有逐根数据时（全天已收线K线）只按触价那一行判断：有这一行就用它的收盘；没有这一行但已有更晚的K线为待核验；最新一行仍早于触价那根（如补回了更早的K线）说明触价那根还没收线，继续等待，补回旧数据不会产生确认。没有逐根数据时先按快照里最后一根已收线K线的开始时刻核对归属（尾根未收时为最新时刻前一根，已收线时为最新那根）：与触价那根一致才确认，更晚则待核验，更早说明触价那根还没收线、继续等待；快照也没有时间信息时才按已完成根数判断。核对依据记在 `details.touch_bar_evidence`（`bar_rows` / `bar_time` / `bar_count`）。收线站上但现价在 VWAP 下方时，收线与 VWAP 两个条件分开写明 | 推送；只有确认且盈亏比足够才带买入按钮 |
+| `risk_recap` | 此前发送失败、本轮条件已不成立的风险提醒（止损、止盈、保本/阶梯上移）以“此前触发、现状已变”补报；买点从不补报 | 推送 |
+| `quote_feed` | 持仓股连续两轮取不到当日行情（失联）或恢复 | 推送，不是交易信号 |
+| `quote_stale` | 行情过时 / 缺K线时间 / 缺交易日期 / 时间晚于当前 | 推送，不是交易信号 |
+
+`details.dispatch_latency_s`：账本时刻（判断时刻）到发送调用结束的秒数（含新闻检索与模型诊断的等待），分钟级回测把它加到入场时刻上，不会和判断耗时重复累加；只记录的候选没有发送，按判断时刻评估；分钟级回测命令与口径见 [决策层与离线对照](decision-experiments.md) §6。
+
+入场类提醒的 `details.actionable`：`true` 表示带买入按钮的可执行买点；`breakout_confirm` 在现价已跌回触发位下方或盈亏比不足时为 `false`（只观察）。只观察的提醒保留事实（如 15 分钟急拉幅度、计划止损与目标），不写“分批介入”、建议仓位或一键记入持仓的指引。
+
+对照组元数据：所有入场类事件（`breakout_buy` 触价与收线、`breakout_confirm` / `breakout_failed`、`pullback_buy`，含只记录的候选）在同一处统一写入 `details.entry_guard`（当时生效的买入禁令种类，无则为空）与 `details.reentry_after_stopout`，同一次止损后的触价与确认、禁令下的回踩都会进入对应分组。
+
+`details.entry_guard`：分析时记录的买入禁令种类（如 `gap_and_fade`，来自 `dashboard.entry_guard`，挂载到盯盘时连同原因、解除条件与登记日期一起保存）。盘后分析登记的禁令只管下一交易日，盘中登记的只管当天；生效期间突破必须站上 VWAP 且已收线才给买入按钮，触价或 VWAP 未知只观察（`actionable=false`），回踩低吸同样需要站上 VWAP。只对带禁令的计划生效，不是全局买入门槛。
+
+`details.reentry_after_stopout`：当日曾止损出场后再次给出的买点。须确认止损归属且突破位高于原成本 1%，已知止损成交价时还须高于该价 2.5% 才放行（盯盘记 `reentry_exception`，提醒文字注明例外规则），规则提醒、异动诊断的可选动作与对照组读同一个标记；其余情况当天仍不再追入。止损时的成本与离场价保存在盯盘的 `stopout_ref`，同日重新分析换了突破位时按新突破位和同样两项门槛重算例外，不沿用旧突破位的结论；跨到下一交易日时清除。当日已发过突破买点时，止损后满足例外的新买点仍按股按日去重不推送，但在本轮按正常提醒的条件确实可执行、且去重标记仍是止损那一刻留下的（不是止损后新计划自己已推送的提醒）时，记一条只记录候选（`breakout_buy`，`sub_kind=dedupe_blocked_reentry`），每个突破位只在首次合格时记一次。`details.blocked_by="daily_breakout_dedupe"` 表示止损前那次突破提醒有送达回执，关联 `original_breakout_event_id` 与 `original_breakout_sent_ts`；没有送达回执（发送失败或无可用渠道）时为 `daily_breakout_dedupe_undelivered`。另记 `stopout_cost` / `stopout_exit_price`、`stopout_at_ts`、`original_breakout_mark_ts` 与新计划的 `new_plan_query_id`。送达回执来自发送成功后写入盯盘状态的 `delivered_breakouts`（按股、按交易日），止损时连同当时的去重标记存进 `stopout_ref`。
+
+一条 `stopout_ref` 对应一个持仓周期（`period`，即持仓服务的 `position_epoch`），按周期与先后归属，不用成本差或时间窗口推断：带着刚结束的持仓轨迹的清仓是新的止损，独立记录（成交价未知时保持未知，不沿用上一笔的离场价）；报告的卖出所属周期（卖出结果里的 `sold_position_epoch`）与已有记录相同时是同一笔清仓的补同步，只补全缺失的成本或成交价，不改止损时刻、送达回执与去重标记；所属周期不同且入账早于已有记录时是旧持仓的迟到同步，不覆盖较新的止损记录（记 `ignored_late_syncs`）。
+
+按钮卖出入账后若读取持仓失败，入账返回的前成本、所属周期、入账时刻（`fill_recorded_at`）以及是否结束了这笔持仓（`closes_position`）随待同步标记保存（`event_plans[...].sync_fill`），补同步确认空仓后再使用；只有结束持仓的卖出才提供离场价与实现盈亏，减半等部分卖出只提供成本与周期，不用估算的剩余股数。
+
+**止损归属与重新入场**　即时卖出返回的周期编号可以替代缺少归属证据的旧记录。行情源未提供编号时，若哨兵实际观察过刚结束的持仓轨迹（`trail_observed=true`），仍可使用该次止损成本。若周期编号和轨迹证据均缺失、成本缺失，或新清仓无法归属（`period_unverified=true`），当天不放行止损后的重新入场例外。重启和重新分析也不能沿用旧的放行标记。出现可核验的新止损后按新记录判断，次日照常重置。旧仓按钮补同步恰好遇到新仓清空时，不将旧成交价或成本填入新仓轨迹。
+
+持仓周期也用于提醒按钮与风险去重：盘中规则、异动急诊和盘后提醒登记卖出按钮时都记下当时持仓的 `position_epoch`，点击“减半仓 / 清仓”时若当前持仓已是另一个周期（旧批次全部平掉后新开的仓），按钮不改动持仓，提示按实际成交单独登记；同一周期内（含另一账户加仓、部分卖出）照常执行。已绑定周期的按钮若暂时读不到当前持仓或其编号，本次不记账，恢复后可以重试。没有记下周期的旧按钮计划（本规则生效前当日已登记的）沿用原行为。重新分析如果先发现清仓，也会核对止损记录。若先发现换仓，会清理旧仓风险去重并保留新分析的保护线。空仓核对移走持仓轨迹时记下刚结束的周期（盯盘状态 `closed_epochs`），哨兵之后第一次见到不同周期的新仓时按换仓处理：保护线按新成本重置、旧仓的止损/止盈去重清除，新仓的正式止损照常推送；同一周期的重复轮询仍去重，部分卖出不重置保护线。候选另记 `candidate_rule`（样本规则版本）。禁买只记在这两个盯盘标记里，不写入“已发送”去重：重新分析把突破位提高到满足例外时新买点照常提醒，真正发出过的突破提醒仍按原去重不再重发。
+
+`trailing_stop_up` 的 `details.peak_timing="uncertain"`（及 `peak_bar`）：本次上移所用峰值来自跨越上次检查时刻的 5 分钟K线，且不高于上次检查时已见的当日最高，高点可能早于上次检查或建仓；提示文字注明“具体时间待核验”，证据记在 `position_trails[sym].peak_timing`。上移算法暂不改变，只记录不确定性。只记录候选与可执行提醒保存同一套 `shown_stop` / `shown_target` / `breakout_trigger` / `confirmation`。
+
+`breakout_buy` 的 `details.confirmation` 为 `touch`（5 分钟K线未收、只是触价）或 `close`（收线站上）；`details.vwap_known=false` 表示缺 VWAP 仍按原口径触发，回测时单列；`details.reward_risk` 为按现价、扣除 `BACKTEST_COMMISSION_BPS + BACKTEST_SLIPPAGE_BPS` 后的盈亏比。
 
 ## 4. 捕获点与改动
 
@@ -135,6 +171,8 @@ D1 及以后：列开高低收；同一天同时满足"最高 ≥ 展示目标"�
 7. 分析时段判定依赖 `SAVE_CONTEXT_SNAPSHOT=true`（默认）；关闭后报表只能按 D1 处理全部分析，报表头部会提示该开关状态。
 8. SQLite 部署下写库遇锁冲突会重试；每轮哨兵的账本写入累计超过 10 秒（`ROUND_TIME_BUDGET_S`）即停止本轮后续记录，因此同轮后续股票的提醒最多额外延迟约 10 秒加一次写入的重试时间（busy_timeout 5 秒 × 3 次）。
 9. 首次部署时三个容器并发 `create_all` 可能在 PostgreSQL 上偶发建表冲突，`DatabaseManager.get_instance` 会重试；记录时的建表异常按数据库失败处理（只放弃记录）。
+10. 发送失败的止损、止盈、买点、低吸失效拦截和盘后快讯会在下一轮按最新行情重新判断，条件仍成立才再次发送（同一去重键每天最多重试 3 次，没有任何可用通知渠道时不重试）。重试沿用原事件号：同一事件的多条记录在报表中合并为一条，显示“第 N 次尝试”，回测按 `event_id` 去重，不重复计数。风险类提醒（止损、止盈、保本/阶梯上移、触线预警）发送失败后若条件消失，会以 `risk_recap` 补报；买点从不补报。行情时间异常提示（`quote_stale`）与持仓失联提示（`quote_feed`）不是交易信号，但也写入本表，便于统计数据缺失。
+11. `record_only=true` 的候选没有推送原文（`message` 为空），报表标为“仅记录，未推送（候选）”。评估“过滤规则是否有效”时，应把这些候选与实际推送的同类提醒分组比较，而不是混在一起算胜率。
 
 ## 9. 测试
 

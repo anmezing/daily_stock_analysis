@@ -303,6 +303,10 @@ class AgentExecutor:
             skills_section=skills_section,
             language_section=_build_language_section(report_language),
         )
+        from src.core.decision_prompt import with_decision_rules
+
+        # ANALYSIS_PROMPT_VERSION=v2：与普通分析共用同一份决策规则；默认 v1 不变
+        system_prompt = with_decision_rules(system_prompt)
 
         # Build tool declarations in OpenAI format (litellm handles all providers)
         tool_decls = self.tool_registry.to_openai_tools()

@@ -162,7 +162,8 @@ _CONFIDENCE_ALIASES = {
     "normal": "中",
     "low": "低",
 }
-_EXPOSURE_TRIM_TOKENS = {"减仓", "止盈", "reduce"}
+# 持仓管理动作：已持仓（或持仓未知）时在震荡区间也保持为 sell，不能被情绪分数撤销（止损/清仓是已确认的退出）
+_EXPOSURE_TRIM_TOKENS = {"减仓", "止盈", "止损", "清仓", "reduce"}
 _ADD_POSITION_TOKENS = {"加仓", "增持", "add"}
 _CLOSE_HOLDING_ONLY_TOKENS = {"减仓", "止盈", "止损", "清仓", "reduce"}
 
@@ -172,6 +173,16 @@ def _is_exposure_trim_advice(value: Any) -> bool:
     if not tokens:
         return False
     return all(token.strip().lower() in _EXPOSURE_TRIM_TOKENS for token in tokens)
+
+
+def _is_flat_exit_only(value: Any, has_position: Optional[bool]) -> bool:
+    """空仓却给出"清仓/止损/减仓/止盈"：这些是持仓动作，空仓者无仓可卖，按"观望回避"表达。"""
+    if has_position is not False:
+        return False
+    tokens = [t.strip().lower() for t in _split_operation_advice_tokens(value)]
+    return bool(tokens) and all(
+        t == "reduce" or any(kw in t for kw in ("减仓", "止盈", "止损", "清仓")) for t in tokens
+    )
 
 
 def _extract_known_has_position(context: Any) -> Optional[bool]:
@@ -1105,6 +1116,10 @@ def validate_result_numbers(result: AnalysisResult, context: Dict[str, Any]) -> 
     if reference_price and stop_loss and take_profit and result.decision_type == "buy":
         if not (stop_loss < reference_price < take_profit):
             issues.append("target_order_invalid")
+    trade_plan_dict = battle.get("trade_plan") if isinstance(battle, dict) else None
+    if isinstance(trade_plan_dict, dict) and trade_plan_dict.get("plan_invalid"):
+        # 交易计划自身的入场区/止损/目标顺序不合法（以计划入场价为准，而不是现价）
+        issues.append("trade_plan_order_invalid")
 
     volume = perspective.get("volume_analysis") if isinstance(perspective, dict) else {}
     volume = volume if isinstance(volume, dict) else {}
@@ -1133,15 +1148,29 @@ def _reconcile_signal_bundle(
     score_signal = _signal_from_sentiment_score(raw_score)
 
     is_exposure_trim = _is_exposure_trim_advice(raw_operation_advice) and (has_position is not False)
-    action_signal = decision_signal or operation_signal
+    flat_exit_only = _is_flat_exit_only(raw_operation_advice, has_position)
+    # decision_type=buy 但文字是观望/等待：买入与等待冲突时先等确认，不直接给买入
+    wait_on_buy = bool(
+        decision_signal == "buy"
+        and operation_signal == "hold"
+        and any(w in str(raw_operation_advice or "").lower() for w in ("观望", "等待", "wait", "watch"))
+    )
+    effective_decision_signal = "hold" if wait_on_buy else decision_signal
+    action_signal = effective_decision_signal or operation_signal
     final_signal, has_conflict, hold_bias = _resolve_signal_state(
-        decision_signal=decision_signal,
+        decision_signal=effective_decision_signal,
         operation_signal=operation_signal,
         trend_signal=trend_signal,
         score_signal=score_signal,
         raw_trend_prediction=str(raw_trend_prediction or ""),
         is_exposure_trim=is_exposure_trim,
     )
+    if wait_on_buy and final_signal == "hold" and hold_bias == "neutral" and "buy" in (trend_signal, score_signal):
+        hold_bias = "bullish"
+    if flat_exit_only and final_signal == "sell":
+        final_signal = "hold"
+        hold_bias = "bearish"
+        has_conflict = False
 
     keep_neutral_trim = (
         is_exposure_trim
@@ -1152,7 +1181,10 @@ def _reconcile_signal_bundle(
     normalized_score = raw_score
     if keep_neutral_trim:
         normalized_score = max(0, min(59, raw_score))
-    elif raw_score < 0 or raw_score > 100 or has_conflict or score_signal not in ("", final_signal):
+    elif (
+        raw_score < 0 or raw_score > 100 or has_conflict or score_signal not in ("", final_signal)
+        or (flat_exit_only and final_signal == "hold")
+    ):
         normalized_score = _clamp_sentiment_score_to_signal_with_bias(
             max(0, min(100, raw_score)),
             final_signal,
@@ -1170,6 +1202,15 @@ def _reconcile_signal_bundle(
         or (final_signal == "hold" and hold_bias != "neutral" and normalized_trend_prediction.strip() != canonical_trend)
     ):
         normalized_trend_prediction = canonical_trend
+    if flat_exit_only and final_signal == "hold":
+        return (
+            normalized_score,
+            canonical_trend,
+            "观望",
+            final_signal,
+            has_conflict,
+            hold_bias,
+        )
 
     raw_advice_clean = str(raw_operation_advice or "").strip()
     canonical_advice = _canonical_operation_advice_with_bias(
@@ -1222,6 +1263,7 @@ def normalize_analysis_result_signals(
     raw_trend_prediction = getattr(result, "trend_prediction", "震荡")
     raw_operation_advice = getattr(result, "operation_advice", "持有")
     raw_decision_type = getattr(result, "decision_type", "")
+    flat_exit_only = _is_flat_exit_only(raw_operation_advice, has_position)
 
     (
         normalized_score,
@@ -1250,6 +1292,15 @@ def normalize_analysis_result_signals(
         has_position=has_position,
         operation_advice=normalized_operation_advice,
     )
+    if flat_exit_only and final_signal == "hold" and isinstance(result.dashboard, dict):
+        core = result.dashboard.get("core_conclusion")
+        if isinstance(core, dict):
+            advice = dict(core.get("position_advice") or {}) if isinstance(core.get("position_advice"), dict) else {}
+            advice["no_position"] = (
+                f"空仓回避：原建议「{str(raw_operation_advice).strip()}」是持仓退出动作，"
+                "空仓不建仓，等风险释放、重新企稳后再评估。"
+            )
+            core["position_advice"] = advice
     return result
 
 
@@ -1515,7 +1566,10 @@ class GeminiAnalyzer:
             guide = cls.MARKET_GUIDES["us_post"]
         else:
             guide = cls.MARKET_GUIDES.get(key) or cls.MARKET_GUIDES["us"]
-        return cls.SYSTEM_PROMPT_BASE + guide
+        from src.core.decision_prompt import with_decision_rules
+
+        # ANALYSIS_PROMPT_VERSION=v2 时追加与 Agent 共用的决策规则；默认 v1 原样返回
+        return with_decision_rules(cls.SYSTEM_PROMPT_BASE + guide)
 
     def __init__(self, api_key: Optional[str] = None):
         """Initialize LLM Analyzer via LiteLLM.
@@ -3425,10 +3479,11 @@ class GeminiAnalyzer:
         # 1) Trend & MA Structure (0 - 25): separates true bullish alignment from inverted bounce (TSLA/GOOGL)
         trend_pts = 12.5
         if ma5 and ma10 and ma20:
+            # MA50 缺失时不给"中期也确认"的加分（缺数据不等于确认成功）
             if price >= ma5 > ma10 > ma20:
-                trend_pts = 22.0 + (3.0 if (ma50 is None or ma20 >= ma50) else 0.0)
+                trend_pts = 22.0 + (3.0 if (ma50 is not None and ma20 >= ma50) else 0.0)
             elif price >= ma20 and ma10 >= ma20:
-                trend_pts = 18.0 + (2.0 if (ma50 is None or price >= ma50) else -1.5)
+                trend_pts = 18.0 + (0.0 if ma50 is None else (2.0 if price >= ma50 else -1.5))
             elif price >= ma20 and ma10 < ma20:
                 # Weak / inverted bounce (MA10 < MA20, e.g. TSLA 366 < 384 or GOOGL)
                 trend_pts = 11.5
@@ -3465,7 +3520,11 @@ class GeminiAnalyzer:
             pm_after_p = _f(ext.get("postmarket_price"))
             reg_close_p = _f(ext.get("regular_price"))
             if pm_after_p and reg_close_p and reg_close_p > 0 and (pm_after_p - reg_close_p) / reg_close_p * 100.0 >= 2.5:
-                is_gap_fade = False
+                # 盘后上涨只作为证据和次日条件，不撤销日内假突破的买入限制（与系统提示"盘后统一作次日条件计划"一致）
+                flags.append(
+                    f"盘后较收盘上涨 {(pm_after_p - reg_close_p) / reg_close_p * 100.0:+.2f}%，"
+                    "需次日开盘放量确认后才能解除假突破限制"
+                )
         thin_pm_gap = False
         if is_post_close and ext.get("has_regular"):
             clv = _f(ext.get("regular_clv"))
@@ -3548,8 +3607,23 @@ class GeminiAnalyzer:
         macro_pts = max(0.0, min(15.0, macro_pts))
 
         anchor = int(round(max(15.0, min(92.0, trend_pts + rs_pts + flow_pts + rr_pts + macro_pts))))
+        # 数据覆盖：哪些因子有真实输入、哪些按中性默认值计分（报告与提示词据此说明未知项）
+        missing_factors: List[str] = []
+        if ma50 is None:
+            missing_factors.append("MA50")
+        if ex20 is None and ex60 is None:
+            missing_factors.append("相对强弱")
+        if cmf is None and ud_vol is None:
+            missing_factors.append("资金流")
+        if not call_wall:
+            missing_factors.append("期权墙")
+        if not (spy_close and spy_ma200) and vix_val is None:
+            missing_factors.append("宏观水位")
+        if missing_factors:
+            flags.append("以下因子缺数据、按中性计分：" + "、".join(missing_factors))
         return {
             "anchor_score": anchor,
+            "missing_factors": missing_factors,
             "is_post_close": is_post_close,
             "is_gap_and_fade": is_gap_fade,
             "thin_pm_gap": thin_pm_gap,
@@ -3576,6 +3650,9 @@ class GeminiAnalyzer:
         if not result or not isinstance(quant_info, dict):
             return
         anchor = int(quant_info.get("anchor_score") if quant_info.get("anchor_score") is not None else 50)
+        if isinstance(getattr(result, "dashboard", None), dict) and quant_info.get("missing_factors"):
+            # 缺数据的因子随结果保存，决策层据此标注数据置信度
+            result.dashboard["missing_factors"] = list(quant_info.get("missing_factors") or [])
         raw_cur = getattr(result, "sentiment_score", None)
         cur_score = int(raw_cur) if isinstance(raw_cur, (int, float)) else 50
         bounded = max(anchor - 12, min(anchor + 12, cur_score))
@@ -3598,6 +3675,36 @@ class GeminiAnalyzer:
                 if isinstance(core, dict):
                     core["one_sentence"] = reason_note
 
+        # 买入禁令按市场条件独立记录（与原判是买入还是观望无关）：之后的校准、决策层改写都必须复核它。
+        # 解除条件写明：需下一时段真实行情确认后才可入场
+        guard_record: Optional[Dict[str, Any]] = None
+        if quant_info.get("is_gap_and_fade"):
+            guard_record = {
+                "kind": "gap_and_fade",
+                "reason": "今日高开低走跌破日内VWAP（假突破派发），当前先观望等待回踩企稳或放量收复",
+                "lift_condition": "下一交易日放量收复日内VWAP并收线站稳后再评估",
+            }
+        elif quant_info.get("inverted_ma_call_wall") and anchor < 60:
+            guard_record = {
+                "kind": "inverted_ma_call_wall",
+                "reason": "中期均线仍倒挂且现价紧贴上方期权Call墙，追高赔率不足，先观望等待确认",
+                "lift_condition": "均线修复或放量突破 Call 墙后再评估",
+            }
+        elif quant_info.get("thin_pm_gap"):
+            guard_record = {
+                "kind": "thin_pm_gap",
+                "reason": "盘前缩量跳空，量能不足以确认，先观望：开盘后放量站稳盘前高点或日内VWAP再考虑入场",
+                "lift_condition": "开盘后放量站稳盘前高点或日内VWAP",
+            }
+        if guard_record is not None:
+            if not isinstance(result.dashboard, dict):
+                result.dashboard = {}
+            result.dashboard["entry_guard"] = dict(
+                guard_record,
+                source="us_quant_anchor",
+                session="post_close" if quant_info.get("is_post_close") else "pre_or_intraday",
+            )
+
         force_hold_reason = ""
         if quant_info.get("is_gap_and_fade") and getattr(result, "decision_type", "") == "buy":
             bounded = min(bounded, 56)
@@ -3609,13 +3716,31 @@ class GeminiAnalyzer:
         ):
             bounded = min(bounded, 57)
             force_hold_reason = "中期均线仍倒挂且现价紧贴上方期权Call墙，追高赔率不足，先观望等待确认"
+        elif quant_info.get("thin_pm_gap") and getattr(result, "decision_type", "") == "buy":
+            bounded = min(bounded, 58)
+            force_hold_reason = "盘前缩量跳空，量能不足以确认，先观望：开盘后放量站稳盘前高点或日内VWAP再考虑入场"
 
         if force_hold_reason:
+            guard_kind = (
+                "gap_and_fade" if quant_info.get("is_gap_and_fade")
+                else ("inverted_ma_call_wall" if quant_info.get("inverted_ma_call_wall") else "thin_pm_gap")
+            )
             result.sentiment_score = max(40, bounded)
             result.decision_type = "hold"
             result.trend_prediction = "震荡"
             result.operation_advice = "持有" if has_position is True else "观望"
             _sync_downgraded_hold_dashboard("neutral", force_hold_reason)
+            if not isinstance(result.dashboard, dict):
+                result.dashboard = {}
+            if isinstance(result.dashboard, dict):
+                # 买入禁令随结果保存：之后的校准、改写都不得把它重新升级为买入
+                result.dashboard["entry_guard"] = dict(
+                    guard_record or {},
+                    kind=guard_kind,
+                    source="us_quant_anchor",
+                    reason=force_hold_reason,
+                    downgraded_from="buy",
+                )
             return
 
         if bounded != cur_score:

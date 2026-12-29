@@ -148,26 +148,31 @@ class ScreenerPoolService:
                     gap = _trading_gap(date.fromisoformat(previous_day), date.fromisoformat(run_day))
                 except ValueError:
                     gap = 99
-                consecutive = int(existing.get("consecutive_days") or 0) + 1 if gap <= 2 else 1
+                # "连续"只认紧挨着的下一个交易日；隔天再入选从 1 重新计数（缺席次数另由 missing_days 记录）
+                consecutive = int(existing.get("consecutive_days") or 0) + 1 if gap <= 1 else 1
             else:
                 consecutive = 1
+
+            def _push_daily(history: List[Any], value: Any) -> List[Any]:
+                # 每个美东交易日只保留一条：同日重跑替换当天的值，不重复追加
+                values = list(history)
+                if same_day and values:
+                    values[-1] = value
+                else:
+                    values.append(value)
+                return values[-_MAX_HISTORY:]
 
             fund_score = _fundamental_score(pick)
             fund_history = list(existing.get("fundamental_history") or [])
             if fund_score is not None:
-                fund_history.append(fund_score)
-                fund_history = fund_history[-_MAX_HISTORY:]
+                fund_history = _push_daily(fund_history, fund_score)
 
-            score_history = list(existing.get("score_history") or [])
-            score_history.append(float(pick.get("score") or 0))
-            score_history = score_history[-_MAX_HISTORY:]
+            score_history = _push_daily(existing.get("score_history") or [], float(pick.get("score") or 0))
 
             fund_trend = _trend(fund_history)
             sector_etf = str(pick.get("sector_etf") or "")
             rank_today = sector_ranks.get(sector_etf)
-            sector_history = list(existing.get("sector_rank_history") or [])
-            sector_history.append(rank_today or 0)
-            sector_history = sector_history[-_MAX_HISTORY:]
+            sector_history = _push_daily(existing.get("sector_rank_history") or [], rank_today or 0)
             recent_ranks = sector_history[-_SECTOR_WINDOW:]
             sector_ok = sum(1 for rank in recent_ranks if rank > 0) >= _SECTOR_MIN_DAYS
             rs_ok = float(pick.get("rs_15d") or 0) > 0

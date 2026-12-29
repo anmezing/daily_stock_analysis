@@ -17,7 +17,7 @@ class FakeDB:
     def get_data_range(self, code, start, end):
         return [row for row in self.rows if start <= row.date <= end]
 
-    def save_daily_data(self, frame, code, data_source="unknown"):
+    def save_daily_data(self, frame, code, data_source="unknown", *, settled_only=False):
         for _, row in frame.iterrows():
             value = row["date"]
             day = value.date() if hasattr(value, "date") else value
@@ -77,6 +77,31 @@ def test_snapshot_reports_risk_state_without_downloading():
     assert snapshot["close"] == 129.0
     assert snapshot["above_ma200"] is False  # 不足 200 根，不能假装在上方
     assert snapshot["volatility_20d_pct"] is not None
+
+
+def test_exact_endpoint_missing_triggers_one_refresh():
+    """缓存只到 1/4、需要 1/5 时，精确计价会补数一次，而不是因"7 天内已覆盖"直接返回空。"""
+    db = FakeDB()
+    service = BenchmarkService(db, config=_config())
+    with patch.object(service, "_download", return_value=_frame(4)):
+        service.ensure("us", date(2024, 1, 1), date(2024, 1, 4))
+    with patch.object(service, "_download", return_value=_frame(5)) as download:
+        value = service.return_pct("us", date(2024, 1, 2), date(2024, 1, 5), entry_field="open", exact_dates=True)
+        again = service.return_pct("us", date(2024, 1, 2), date(2024, 1, 5), entry_field="open", exact_dates=True)
+    assert value == round((104.0 - 101.0) / 101.0 * 100, 2)
+    assert again == value
+    assert download.call_count == 1
+
+
+def test_us_benchmark_download_uses_split_only_adjustment():
+    service = BenchmarkService(FakeDB(), config=_config())
+    fake_yf = SimpleNamespace(download=lambda *args, **kwargs: captured.update(kwargs) or None)
+    captured = {}
+    with patch.dict("sys.modules", {"yfinance": fake_yf}):
+        service._download("SPY", date(2024, 1, 1), date(2024, 1, 5), market="us")
+        assert captured["auto_adjust"] is False
+        service._download("510300.SS", date(2024, 1, 1), date(2024, 1, 5), market="cn")
+        assert captured["auto_adjust"] is True
 
 
 def test_disabled_benchmark_returns_none():

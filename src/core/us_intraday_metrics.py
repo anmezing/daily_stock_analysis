@@ -33,7 +33,7 @@ _NY_TZ = ZoneInfo("America/New_York")
 _PRE_START_MIN = 4 * 60          # 04:00 ET
 _REG_OPEN_MIN = 9 * 60 + 30      # 09:30 ET
 _ORB_END_MIN = 9 * 60 + 45       # 09:45 ET (15-min opening range)
-_REG_CLOSE_MIN = 16 * 60         # 16:00 ET
+_REG_CLOSE_MIN = 16 * 60         # 16:00 ET (normal days; early-close days via _reg_close_min)
 _POST_END_MIN = 20 * 60          # 20:00 ET
 
 _EXTENDED_CACHE_LOCK = RLock()
@@ -64,6 +64,106 @@ def _safe_float(value: Any) -> Optional[float]:
     if math.isnan(num) or math.isinf(num):
         return None
     return num
+
+
+_BAR_ARCHIVE_LOCK = RLock()
+
+
+def intraday_bar_archive_dir() -> Optional[str]:
+    """Archive directory from ``INTRADAY_BAR_ARCHIVE_DIR`` (default ``data/intraday_bars``; None when disabled).
+
+    Writer and minute backtest share this rule; callers that read ``.env`` must call it
+    after the environment is loaded.
+    """
+    import os
+
+    raw_dir = os.getenv("INTRADAY_BAR_ARCHIVE_DIR")
+    base_dir = "data/intraday_bars" if raw_dir is None else raw_dir.strip()
+    if not base_dir or base_dir.lower() in ("off", "false", "0", "none"):
+        return None
+    return base_dir
+
+
+def _archive_intraday_bars(symbol: str, bars: Optional[pd.DataFrame], *, source: str, now_et: datetime) -> None:
+    """Best-effort: keep today's 5m bars on disk for later minute-level backtests of sentinel alerts.
+
+    Directory: ``INTRADAY_BAR_ARCHIVE_DIR`` (default ``data/intraday_bars``; empty / ``off`` disables).
+    One CSV per day, symbol and source. Each fetch is merged into it by bar start time:
+    a bar present in the new response replaces the stored one (an explicit revision),
+    a bar the response leaves out is kept (a sparse response never erases history).
+    Duplicate start times inside one response keep the last row, the same rule the live
+    parser (``analyze_us_intraday_bars``) uses. Sources are never merged with each other.
+    Only completed bars dated *today* (ET) are written; anything else (backfills, test
+    fixtures, the still-forming bar) is skipped. The file is replaced atomically.
+    """
+    import os
+
+    base_dir = intraday_bar_archive_dir()
+    if not base_dir:
+        return
+    if bars is None or getattr(bars, "empty", True) or not symbol:
+        return
+    try:
+        idx = pd.DatetimeIndex(bars.index)
+        if idx.tz is None:
+            idx = idx.tz_localize("UTC")
+        idx = idx.tz_convert(_NY_TZ)
+        # 只存已收线的K线（开始时刻 + 5 分钟 <= 当前）：未收线的那根高低收会继续变化，回测不能用
+        now_aware = now_et if now_et.tzinfo else now_et.replace(tzinfo=_NY_TZ)
+        completed = (idx + pd.Timedelta(minutes=5)) <= pd.Timestamp(now_aware)
+        today_mask = (idx.date == now_et.date()) & completed
+        if not today_mask.any():
+            return
+        frame = pd.DataFrame(
+            {
+                "ts_et": [ts.strftime("%Y-%m-%d %H:%M") for ts in idx[today_mask]],
+                "open": pd.to_numeric(bars["Open"], errors="coerce").to_numpy()[today_mask],
+                "high": pd.to_numeric(bars["High"], errors="coerce").to_numpy()[today_mask],
+                "low": pd.to_numeric(bars["Low"], errors="coerce").to_numpy()[today_mask],
+                "close": pd.to_numeric(bars["Close"], errors="coerce").to_numpy()[today_mask],
+                "volume": pd.to_numeric(bars["Volume"], errors="coerce").to_numpy()[today_mask],
+            }
+        )
+        # 同一次响应里同一时刻有多行：与实时解析一致，保留最后一行
+        frame = frame.drop_duplicates(subset="ts_et", keep="last")
+        safe_symbol = "".join(ch for ch in symbol.upper() if ch.isalnum() or ch in ("-", "."))
+        day_dir = os.path.join(base_dir, now_et.date().isoformat())
+        path = os.path.join(day_dir, f"{safe_symbol}.{source}.csv")
+        with _BAR_ARCHIVE_LOCK:
+            os.makedirs(day_dir, exist_ok=True)
+            if os.path.exists(path):
+                try:
+                    stored = pd.read_csv(path, dtype={"ts_et": str})
+                except pd.errors.EmptyDataError:
+                    stored = None  # 空文件：没有可保留的历史
+                except Exception as exc:
+                    # 已有文件读不出来：不能用本次响应整份替换（会丢掉之前归档的K线），保持原文件，等下次成功读取再合并
+                    logger.warning("[USIntraday] 5m bar archive %s unreadable, kept as is: %s", path, exc)
+                    return
+                if stored is not None and "ts_et" not in stored.columns:
+                    logger.warning("[USIntraday] 5m bar archive %s has no ts_et column, kept as is", path)
+                    return
+                if stored is not None and not stored.empty:
+                    # 旧文件里的重复时刻同样按最后一行；本次响应里有的时刻覆盖旧值，没有的保留
+                    stored = stored.drop_duplicates(subset="ts_et", keep="last")
+                    stored = stored[~stored["ts_et"].isin(frame["ts_et"])]
+                    frame = pd.concat([stored[frame.columns.intersection(stored.columns)], frame], ignore_index=True)
+            frame = frame.sort_values("ts_et", kind="mergesort").reset_index(drop=True)
+            tmp_path = f"{path}.tmp"
+            frame.to_csv(tmp_path, index=False)
+            os.replace(tmp_path, path)
+    except Exception as exc:  # pragma: no cover - archiving must never affect quotes
+        logger.debug("[USIntraday] 5m bar archive skipped for %s: %s", symbol, exc)
+
+
+def _reg_close_min(day: date) -> int:
+    """Regular close of ``day`` in minutes after midnight ET (13:00 on early-close days)."""
+    try:
+        from src.core.trading_calendar import get_us_regular_close_minute
+
+        return int(get_us_regular_close_minute(day))
+    except Exception:
+        return _REG_CLOSE_MIN
 
 
 def _round_opt(value: Optional[float], digits: int = 2) -> Optional[float]:
@@ -269,7 +369,8 @@ def analyze_us_intraday_bars(
     else:
         idx = idx.tz_convert(_NY_TZ)
     work.index = idx
-    work = work.sort_index()
+    # 稳定排序：同一时刻的多行保持送达顺序，去重保留最后送达的一行（归档与回测读取用同一规则）
+    work = work.sort_index(kind="mergesort")
     work = work[~work.index.duplicated(keep="last")]
     work = work[pd.to_numeric(work["Close"], errors="coerce").notna()].copy()
     if work.empty:
@@ -317,7 +418,7 @@ def analyze_us_intraday_bars(
     for d in reversed(sorted(prior_days_map.keys())):
         reg_prev = prior_days_map[d][
             (prior_days_map[d]["_mod"] >= _REG_OPEN_MIN)
-            & (prior_days_map[d]["_mod"] < _REG_CLOSE_MIN)
+            & (prior_days_map[d]["_mod"] < _reg_close_min(d))
         ]
         if not reg_prev.empty:
             cand_close = _safe_float(reg_prev["Close"].iloc[-1])
@@ -329,8 +430,10 @@ def analyze_us_intraday_bars(
         resolved_prev_close = _safe_float(prev_regular_close)
 
     pre_df = today_df[(today_df["_mod"] >= _PRE_START_MIN) & (today_df["_mod"] < _REG_OPEN_MIN)]
-    reg_df = today_df[(today_df["_mod"] >= _REG_OPEN_MIN) & (today_df["_mod"] < _REG_CLOSE_MIN)]
-    post_df = today_df[(today_df["_mod"] >= _REG_CLOSE_MIN) & (today_df["_mod"] < _POST_END_MIN)]
+    # 提前收盘日（如感恩节次日 13:00）之后的K线属于盘后，不能计入常规时段
+    reg_close_today = _reg_close_min(target_date)
+    reg_df = today_df[(today_df["_mod"] >= _REG_OPEN_MIN) & (today_df["_mod"] < reg_close_today)]
+    post_df = today_df[(today_df["_mod"] >= reg_close_today) & (today_df["_mod"] < _POST_END_MIN)]
 
     has_any_today = not (pre_df.empty and reg_df.empty and post_df.empty)
     payload: Dict[str, Any] = {
@@ -460,8 +563,9 @@ def analyze_us_intraday_bars(
         if now_et is not None and now_et.date() == target_date:
             now_mod_for_reg = now_et.hour * 60 + now_et.minute
         reg_buckets = (reg_df["_mod"] // 5) * 5
-        if now_mod_for_reg is not None and _REG_OPEN_MIN <= now_mod_for_reg < _REG_CLOSE_MIN:
-            completed_mask = (now_mod_for_reg - reg_buckets) >= 4
+        if now_mod_for_reg is not None and _REG_OPEN_MIN <= now_mod_for_reg < reg_close_today:
+            # 5 分钟K线按开始时刻标注：09:40 那根覆盖 09:40–09:45，09:45 之前都未收线
+            completed_mask = (now_mod_for_reg - reg_buckets) >= 5
             tail_is_partial = not bool(completed_mask.iloc[-1])
             completed_today_reg_df = reg_df[completed_mask]
         else:
@@ -469,22 +573,31 @@ def analyze_us_intraday_bars(
             completed_today_reg_df = reg_df
         completed_regular_bars = len(completed_today_reg_df)
 
-        # 15-minute move (anchored on completed 5m bars when tail_is_partial so partial ticks never drop the 15m-ago crash bar)
+        # 15 分钟涨跌按真实时间找锚点：参考K线（未收线时取最后一根已收线K线）开始时刻为 B，
+        # 锚点取 B-15 那根的收盘（=B-10 时刻价格），没有就取 B-10 那根的开盘；两者都缺（行情有缺口）输出未知。
+        # 开盘不足 15 分钟时，已收线两根且开盘已满 12 分钟，按 09:30 开盘价近似。
         return_15m_pct = None
         anchor_15m_df = completed_today_reg_df if tail_is_partial else reg_df
-        if reg_price:
+        if reg_price and not anchor_15m_df.empty:
             anchor_15m: Optional[float] = None
-            if len(anchor_15m_df) >= 4:
-                anchor_15m = _safe_float(anchor_15m_df["Close"].iloc[-4]) or _safe_float(anchor_15m_df["Open"].iloc[-3])
-            elif len(anchor_15m_df) >= 3:
-                anchor_15m = _safe_float(anchor_15m_df["Open"].iloc[-3])
-            elif (
-                tail_is_partial
-                and len(anchor_15m_df) == 2
+            anchor_buckets = (anchor_15m_df["_mod"] // 5) * 5
+            ref_bucket = int(anchor_buckets.iloc[-1])
+            close_rows = anchor_15m_df[anchor_buckets == ref_bucket - 15]
+            open_rows = anchor_15m_df[anchor_buckets == ref_bucket - 10]
+            if not close_rows.empty:
+                anchor_15m = _safe_float(close_rows["Close"].iloc[-1])
+            if not anchor_15m and not open_rows.empty:
+                anchor_15m = _safe_float(open_rows["Open"].iloc[0])
+            if (
+                not anchor_15m
+                and tail_is_partial
+                and ref_bucket - 5 == _REG_OPEN_MIN
                 and now_mod_for_reg is not None
                 and (now_mod_for_reg - _REG_OPEN_MIN) >= 12
             ):
-                anchor_15m = _safe_float(anchor_15m_df["Open"].iloc[0])
+                first_rows = anchor_15m_df[anchor_buckets == _REG_OPEN_MIN]
+                if not first_rows.empty:
+                    anchor_15m = _safe_float(first_rows["Open"].iloc[0])
             if anchor_15m and anchor_15m > 0:
                 return_15m_pct = round((reg_price - anchor_15m) / anchor_15m * 100.0, 2)
 
@@ -637,10 +750,11 @@ def analyze_us_intraday_bars(
         macd_5m_prev_hist: Optional[float] = None
         macd_5m_state: Optional[str] = None
         if not completed_today_reg_df.empty:
+            prior_close_mins = work["_date"].map(lambda d: _reg_close_min(d))
             prior_reg_df = work[
                 (work["_date"] < target_date)
                 & (work["_mod"] >= _REG_OPEN_MIN)
-                & (work["_mod"] < _REG_CLOSE_MIN)
+                & (work["_mod"] < prior_close_mins)
             ]
             today_closes_s = pd.to_numeric(completed_today_reg_df["Close"], errors="coerce")
             if not prior_reg_df.empty:
@@ -718,8 +832,8 @@ def analyze_us_intraday_bars(
                     macd_5m_state = "bearish_accelerating"
 
         if now_mod_for_reg is not None and now_mod_for_reg >= _REG_OPEN_MIN:
-            if now_mod_for_reg >= _REG_CLOSE_MIN:
-                elapsed_mins_open = _REG_CLOSE_MIN - _REG_OPEN_MIN
+            if now_mod_for_reg >= reg_close_today:
+                elapsed_mins_open = reg_close_today - _REG_OPEN_MIN
             else:
                 elapsed_mins_open = max(1, now_mod_for_reg - _REG_OPEN_MIN)
         else:
@@ -779,6 +893,24 @@ def analyze_us_intraday_bars(
                 "completed_regular_low": _round_opt(comp_reg_low, 2),
                 "last_completed_bar_close": _round_opt(l_close, 2),
                 "last_completed_bar_low": _round_opt(l_low, 2),
+                "last_completed_bar_high": _round_opt(_safe_float(candle_row["High"]), 2),
+                # 当日已收线常规盘K线的 [开始时刻, 最低, 最高]：哨兵据此只看"上次检查之后"新收线的K线，
+                # 判断两次轮询之间是否跌穿保护线 / 创新高（不能用全天高低代替）
+                # 每项为 [开始时刻, 最低, 最高, 收盘]
+                "completed_regular_bar_extremes": [
+                    [
+                        f"{int(m) // 60:02d}:{int(m) % 60:02d}",
+                        _round_opt(_safe_float(lo), 2),
+                        _round_opt(_safe_float(hi), 2),
+                        _round_opt(_safe_float(cl), 2),
+                    ]
+                    for m, lo, hi, cl in zip(
+                        completed_today_reg_df["_mod"],
+                        completed_today_reg_df["Low"],
+                        completed_today_reg_df["High"],
+                        completed_today_reg_df["Close"],
+                    )
+                ],
                 "live_bar_is_red": live_bar_is_red,
                 "live_bar_upper_wick_ratio": live_upper_wick_ratio,
                 "live_bar_clv": live_bar_clv,
@@ -860,13 +992,14 @@ def _is_alpaca_snapshot_complete_for_session(parsed: Dict[str, Any], now_et: dat
         pm_mod = _parse_hhmm_to_minutes(parsed.get("premarket_last_time_et"))
         return bool(pm_mod is not None and (now_mod - pm_mod) <= 45)
 
-    if _REG_OPEN_MIN <= now_mod < _REG_CLOSE_MIN:
+    close_min = _reg_close_min(now_et.date())
+    if _REG_OPEN_MIN <= now_mod < close_min:
         if not parsed.get("has_regular"):
             return False
         reg_mod = _parse_hhmm_to_minutes(parsed.get("regular_last_time_et"))
         return bool(reg_mod is not None and (now_mod - reg_mod) <= 20)
 
-    if _REG_CLOSE_MIN <= now_mod < _POST_END_MIN:
+    if close_min <= now_mod < _POST_END_MIN:
         if not (parsed.get("has_regular") and parsed.get("has_postmarket")):
             return False
         post_mod = _parse_hhmm_to_minutes(parsed.get("postmarket_last_time_et"))
@@ -922,6 +1055,7 @@ def fetch_us_extended_snapshot(
                     if alpaca_parsed.get("status") == "ok":
                         alpaca_parsed["symbol"] = yf_symbol
                         alpaca_parsed["source"] = "alpaca_iex"
+                        _archive_intraday_bars(yf_symbol, alpaca_df, source="alpaca_iex", now_et=now_et)
                         alpaca_candidate = alpaca_parsed
                         result = alpaca_parsed
                         alpaca_complete = _is_alpaca_snapshot_complete_for_session(alpaca_parsed, now_et)
@@ -944,6 +1078,7 @@ def fetch_us_extended_snapshot(
             if parsed.get("status") == "ok":
                 parsed["symbol"] = yf_symbol
                 parsed["source"] = "yfinance"
+                _archive_intraday_bars(yf_symbol, df_5m, source="yfinance", now_et=now_et)
                 if alpaca_candidate is None:
                     result = parsed
                 elif _snapshot_freshness_rank(parsed) > _snapshot_freshness_rank(alpaca_candidate):
@@ -987,7 +1122,7 @@ def fetch_us_extended_snapshot(
     if result.get("status") != "ok" and ticker_obj is not None and now_ts >= _YF_COOLDOWN_UNTIL:
         # Only hit ticker.info (/quoteSummary) outside regular hours to avoid extra 429 risk
         now_mod = now_et.hour * 60 + now_et.minute
-        if not (now_et.weekday() < 5 and _REG_OPEN_MIN <= now_mod < _REG_CLOSE_MIN):
+        if not (now_et.weekday() < 5 and _REG_OPEN_MIN <= now_mod < _reg_close_min(now_et.date())):
             result = _fallback_extended_from_info(ticker_obj, yf_symbol, prev_close)
 
     if result.get("status") != "ok" and now_ts < _YF_COOLDOWN_UNTIL and cached:

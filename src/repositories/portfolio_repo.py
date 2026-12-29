@@ -170,6 +170,29 @@ class PortfolioRepository:
             session.refresh(row)
             return row
 
+    def add_trades_atomic(self, trades: List[Dict[str, Any]]) -> List[int]:
+        """Insert several trades (e.g. one sell split across accounts) in one transaction.
+
+        Either every row is written or none is: a failure on the second account rolls
+        back the first, so a retry recomputes the same split instead of selling the
+        remainder again.
+        """
+        with self.db.get_session() as session:
+            rows = [PortfolioTrade(**trade) for trade in trades]
+            session.add_all(rows)
+            try:
+                session.commit()
+            except IntegrityError as exc:
+                session.rollback()
+                err_text = str(getattr(exc, "orig", exc)).lower()
+                if any(t.get("trade_uid") for t in trades) and ("uix_portfolio_trade_uid" in err_text or "unique" in err_text):
+                    raise DuplicateTradeUidError(f"Duplicate trade_uid in batch: {[t.get('trade_uid') for t in trades]}") from exc
+                raise
+            except Exception:
+                session.rollback()
+                raise
+            return [row.id for row in rows]
+
     def add_cash_ledger(
         self,
         *,
@@ -237,6 +260,17 @@ class PortfolioRepository:
                         PortfolioTrade.trade_uid == uid,
                     )
                 ).limit(1)
+            ).scalar_one_or_none()
+            return row is not None
+
+    def has_trade_uid_any_account(self, trade_uid: Optional[str]) -> bool:
+        """Return True when trade_uid already exists in any account (one action split across accounts)."""
+        uid = (trade_uid or "").strip()
+        if not uid:
+            return False
+        with self.db.get_session() as session:
+            row = session.execute(
+                select(PortfolioTrade.id).where(PortfolioTrade.trade_uid == uid).limit(1)
             ).scalar_one_or_none()
             return row is not None
 

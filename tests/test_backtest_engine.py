@@ -29,7 +29,9 @@ class BacktestEngineTestCase(unittest.TestCase):
                     high=highs[i],
                     low=lows[i],
                     close=c,
-                    open=opens[i] if opens else None,
+                    # 未指定开盘价时取收盘价：这些用例原本靠"缺开盘价改用收盘价"的兜底入场，
+                    # 现在缺开盘价会被标为 missing_open 待补（见 test_missing_open_waits_for_data）
+                    open=opens[i] if opens else c,
                 )
             )
         return bars
@@ -175,6 +177,7 @@ class BacktestEngineTestCase(unittest.TestCase):
         )
         self.assertEqual(res["first_hit"], "ambiguous")
         self.assertEqual(res["simulated_exit_reason"], "ambiguous_stop_loss")
+        self.assertEqual(res["outcome"], "ambiguous")
 
     def test_buy_loss_when_down(self):
         cfg = EvaluationConfig(eval_window_days=3, neutral_band_pct=2.0)
@@ -403,6 +406,85 @@ class BacktestEngineTestCase(unittest.TestCase):
         self.assertIsNone(res["hit_stop_loss"])
         self.assertEqual(res["direction_expected"], "down")
         self.assertTrue(res["direction_correct"])
+
+    def _buy(self, bars, *, entry_mode="next_open", stop=95, target=110):
+        return BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100,
+            forward_bars=bars,
+            stop_loss=stop,
+            take_profit=target,
+            config=EvaluationConfig(eval_window_days=len(bars), neutral_band_pct=2.0, entry_mode=entry_mode),
+        )
+
+    def test_missing_open_waits_for_data(self):
+        """缺开盘价不能改用收盘价入场，更不能用当天更早的最低价触发止损。"""
+        bars = [Bar(date=date(2024, 1, 2), high=101, low=90, close=100, open=None)]
+        res = self._buy(bars)
+        self.assertEqual(res["eval_status"], "missing_open")
+        self.assertNotIn("simulated_return_pct", res)
+
+    def test_overnight_gap_through_stop_exits_at_that_open(self):
+        """持有期第二天跳空跌到 80、全天最高 85：只能按 80 离场，不是按 95 止损。"""
+        bars = self._bars(
+            date(2024, 1, 1),
+            [100, 84],
+            highs=[101, 85],
+            lows=[99, 78],
+            opens=[100, 80],
+        )
+        res = self._buy(bars)
+        self.assertEqual(res["simulated_exit_reason"], "gap_stop")
+        self.assertAlmostEqual(res["simulated_exit_price"], 80.0)
+        self.assertAlmostEqual(res["simulated_return_pct"], -20.0)
+        self.assertEqual(res["first_hit_trading_days"], 2)
+        self.assertEqual(res["outcome"], "loss")
+
+    def test_overnight_gap_through_target_exits_at_that_open(self):
+        bars = self._bars(
+            date(2024, 1, 1),
+            [101, 116],
+            highs=[102, 118],
+            lows=[99, 114],
+            opens=[100, 115],
+        )
+        res = self._buy(bars)
+        self.assertEqual(res["simulated_exit_reason"], "gap_take_profit")
+        self.assertAlmostEqual(res["simulated_exit_price"], 115.0)
+
+    def test_analysis_close_entry_checks_first_bar_open_gap(self):
+        bars = self._bars(date(2024, 1, 1), [84], highs=[85], lows=[78], opens=[80])
+        res = self._buy(bars, entry_mode="analysis_close")
+        self.assertEqual(res["simulated_exit_reason"], "gap_stop")
+        self.assertAlmostEqual(res["simulated_exit_price"], 80.0)
+
+    def test_ambiguous_day_is_not_counted_as_win_or_loss(self):
+        bars = self._bars(date(2024, 1, 1), [100, 100], highs=[111, 100], lows=[94, 99])
+        res = self._buy(bars)
+        self.assertEqual(res["outcome"], "ambiguous")
+        summary = BacktestEngine.compute_summary(
+            results=[_Row(res)],
+            scope="overall",
+            code=None,
+            eval_window_days=2,
+            engine_version="test",
+        )
+        self.assertEqual(summary["win_count"] + summary["loss_count"] + summary["neutral_count"], 0)
+        self.assertIsNone(summary["win_rate_pct"])
+        self.assertEqual(summary["ambiguous_rate"], 100.0)
+
+
+class _Row:
+    """Minimal BacktestResult stand-in built from an evaluate_single() payload."""
+
+    def __init__(self, payload):
+        self.__dict__.update(payload)
+        for name in ("excess_return_pct", "benchmark_return_pct", "raw_direction_correct"):
+            self.__dict__.setdefault(name, None)
+
+    def __getattr__(self, name):
+        return None
 
 
 if __name__ == "__main__":

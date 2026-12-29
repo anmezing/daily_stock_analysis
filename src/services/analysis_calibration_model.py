@@ -19,9 +19,53 @@ import math
 import pickle
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
+
+
+def _label_end_date(sample: Dict[str, Any]) -> date:
+    """Day on whose close the sample's label became known.
+
+    Uses the backtest's real last window bar when recorded (a stock missing
+    bars ends later than the calendar estimate); otherwise estimates with
+    market sessions plus one session for post-close signals. The later of
+    the two is used so a missing-bar label can never end before the estimate.
+    """
+    signal_day = datetime.strptime(str(sample.get("analysis_date"))[:10], "%Y-%m-%d").date()
+    estimated = _add_trading_sessions(
+        signal_day,
+        (int(sample.get("window_days") or 0) or 10) + 1,
+        str(sample.get("market") or "us"),
+    )
+    recorded = sample.get("label_end_date")
+    if recorded:
+        actual = datetime.strptime(str(recorded)[:10], "%Y-%m-%d").date()
+        return max(actual, estimated)
+    return estimated
+
+
+def _add_trading_sessions(day: date, sessions: int, market: str) -> date:
+    """Date of the ``sessions``-th trading day after ``day`` (weekday fallback without a calendar)."""
+    try:
+        from src.core.trading_calendar import is_market_open
+    except Exception:  # pragma: no cover - defensive
+        is_market_open = None  # type: ignore[assignment]
+    cursor = day
+    counted = 0
+    for _ in range(max(1, sessions) * 3 + 30):
+        if counted >= sessions:
+            break
+        cursor += timedelta(days=1)
+        if cursor.weekday() >= 5:
+            continue
+        try:
+            open_day = True if is_market_open is None else bool(is_market_open(market, cursor))
+        except Exception:
+            open_day = True
+        if open_day:
+            counted += 1
+    return cursor
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +101,8 @@ class SmallCalibrationPrediction:
     engine: str = _NB_BACKEND
     scope: str = _DEFAULT_SCOPE
     validation_metrics: Optional[Dict[str, Any]] = None
+    # 同一验证集上"不校准、直接用原始信号"的准确率：模型必须同时跑赢它和多数类基准
+    raw_signal_accuracy: Optional[float] = None
 
 
     def to_dict(self) -> Dict[str, Any]:
@@ -68,6 +114,7 @@ class SmallCalibrationPrediction:
             "validation_accuracy": self.validation_accuracy,
             "validation_count": self.validation_count,
             "baseline_accuracy": self.baseline_accuracy,
+            "raw_signal_accuracy": self.raw_signal_accuracy,
             "engine": self.engine,
             "scope": self.scope,
         }
@@ -93,6 +140,8 @@ class SmallCalibrationModel:
         self.sample_count = int(sample_count)
         self.trained_at_ts = float(trained_at_ts or time.time())
         self.preferred_backend = preferred_backend
+        # 训练样本的口径：回测引擎修订与标签期限。口径变化后旧模型不能继续参与预测。
+        self.provenance: Dict[str, Any] = {}
         self._runtime_cache: Dict[str, Any] = {}
 
     @property
@@ -114,6 +163,11 @@ class SmallCalibrationModel:
     def baseline_accuracy(self) -> Optional[float]:
         global_model = self.submodels.get(_DEFAULT_SCOPE) or {}
         return global_model.get("baseline_accuracy")
+
+    @property
+    def raw_signal_accuracy(self) -> Optional[float]:
+        global_model = self.submodels.get(_DEFAULT_SCOPE) or {}
+        return global_model.get("raw_signal_accuracy")
 
     @property
     def validation_metrics(self) -> Optional[Dict[str, Any]]:
@@ -215,22 +269,22 @@ class SmallCalibrationModel:
         if len(dates) < 3:
             return [], []
 
-        window_days = max(
-            (int(sample.get("window_days") or 0) for sample in samples), default=0
-        ) or 10
-
         split_at = max(1, int(len(dates) * train_ratio))
         split_at = min(split_at, len(dates))
         split_day = dates[split_at - 1]
-        try:
-            cutoff = datetime.strptime(split_day, "%Y-%m-%d").date() + timedelta(
-                days=window_days
-            )
-            cutoff_str = cutoff.isoformat()
-        except (TypeError, ValueError):
-            return [], []
 
         train = [sample for day, sample in dated if day and day <= split_day]
+        # 隔离期按"训练标签实际结束的交易日"计算：N 日标签覆盖信号日之后的 N 个交易日
+        # （盘后信号从 T+1 起算，因此多留 1 个交易日）。按自然日加 N 天在周末/节假日/停牌时
+        # 会让最后一批训练标签与验证集共享行情。
+        try:
+            label_ends = [_label_end_date(sample) for sample in train]
+        except (TypeError, ValueError):
+            return [], []
+        if not label_ends:
+            return [], []
+        cutoff_str = max(label_ends).isoformat()
+
         validation = [sample for day, sample in dated if day and day > cutoff_str]
         return train, validation
 
@@ -267,16 +321,28 @@ class SmallCalibrationModel:
             sample_count=len(samples),
         )
 
+        trained: Optional[Dict[str, Any]] = None
         if backend == _TREE_BACKEND:
             trained = cls._fit_tree_backend(train_samples, validation_samples, feature_names, labels)
-            if trained is not None:
-                return trained
         elif backend == _LOGISTIC_BACKEND:
             trained = cls._fit_logistic_backend(train_samples, validation_samples, feature_names, labels)
-            if trained is not None:
-                return trained
+        if trained is None:
+            trained = cls._fit_nb_backend(train_samples, validation_samples, feature_names, labels)
+        if trained is not None:
+            trained["raw_signal_accuracy"] = cls._compute_raw_signal_accuracy(validation_samples)
+        return trained
 
-        return cls._fit_nb_backend(train_samples, validation_samples, feature_names, labels)
+    @staticmethod
+    def _compute_raw_signal_accuracy(samples: Sequence[Dict[str, Any]]) -> Optional[float]:
+        """Accuracy of the uncalibrated raw signal on the same validation samples."""
+        pairs = [
+            (str(sample.get("raw_signal") or "").strip().lower(), str(sample.get("label") or "").strip().lower())
+            for sample in samples
+        ]
+        pairs = [(raw, label) for raw, label in pairs if raw and label]
+        if not pairs:
+            return None
+        return sum(1 for raw, label in pairs if raw == label) / len(pairs)
 
     @staticmethod
     def _resolve_backend(*, preferred_backend: str, sample_count: int) -> str:
@@ -658,6 +724,7 @@ class SmallCalibrationModel:
             engine=engine,
             scope=scope,
             validation_metrics=submodel.get("validation_metrics"),
+            raw_signal_accuracy=submodel.get("raw_signal_accuracy"),
         )
 
     def _load_runtime_sklearn_model(self, scope: str, submodel: Dict[str, Any]) -> Optional[Any]:
@@ -710,6 +777,7 @@ class SmallCalibrationModel:
             "sample_count": self.sample_count,
             "feature_names": list(self.feature_names),
             "preferred_backend": self.preferred_backend,
+            "provenance": dict(self.provenance),
             "submodels": self.submodels,
         }
 
@@ -724,13 +792,16 @@ class SmallCalibrationModel:
         submodels = payload.get("submodels") or {}
         if not feature_names or not submodels:
             return None
-        return cls(
+        model = cls(
             feature_names=feature_names,
             submodels=submodels,
             sample_count=int(payload.get("sample_count") or 0),
             trained_at_ts=float(payload.get("trained_at_ts") or time.time()),
             preferred_backend=str(payload.get("preferred_backend") or _TREE_BACKEND),
         )
+        provenance = payload.get("provenance")
+        model.provenance = dict(provenance) if isinstance(provenance, dict) else {}
+        return model
 
     def save(self, path: str) -> None:
         model_path = Path(path)

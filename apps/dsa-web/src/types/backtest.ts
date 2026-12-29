@@ -20,6 +20,8 @@ export interface BacktestRunResponse {
   insufficient: number;
   errors: number;
   dataQuality?: number;
+  /** Entry bar had no open; waiting for data and retried on the next run. */
+  missingOpen?: number;
 }
 
 // ============ Result Item ============
@@ -115,6 +117,20 @@ export interface PerformanceMetrics {  scope: string;
 
   adviceBreakdown: Record<string, unknown>;
   diagnostics: Record<string, unknown>;
+}
+
+/** Shared headline definitions (diagnostics.scoreboard), identical to Telegram / weekly review. */
+export interface BacktestScoreboard {
+  longCount?: number;
+  positiveCount?: number;
+  positiveRatePct?: number | null;
+  winCount?: number;
+  lossCount?: number;
+  neutralCount?: number;
+  ambiguousCount?: number;
+  directionHits?: number;
+  directionDecidable?: number;
+  directionUndecided?: number;
 }
 
 // ============ Portfolio Backtest ============

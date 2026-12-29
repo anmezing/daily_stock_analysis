@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional
 
 from data_provider.base import canonical_stock_code
 from src.core.trading_calendar import get_market_for_stock, get_market_today
-from src.services.portfolio_service import EPS, PortfolioService
+from src.services.portfolio_service import EPS, PortfolioConflictError, PortfolioService
 
 logger = logging.getLogger(__name__)
 
@@ -169,8 +169,14 @@ class PositionTrackerService:
         price: float,
         quantity: float = 1.0,
         note: str = "telegram_bot",
+        trade_uid: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Record a buy / add trade and return updated holding state."""
+        """Record a buy / add trade and return updated holding state.
+
+        ``trade_uid`` (e.g. ``tg:<alert event id>:buy``) makes the write idempotent:
+        the portfolio table rejects a second trade with the same uid in the same
+        account (``PortfolioConflictError``), in the same transaction as the write.
+        """
         sym = canonical_stock_code(symbol)
         if not sym:
             raise ValueError("股票代码不能为空")
@@ -197,6 +203,7 @@ class PositionTrackerService:
                 market=market,
                 currency=currency,
                 note=note,
+                trade_uid=trade_uid,
             )
             self._safe_refresh_snapshot(account.id, effective_trade_day)
             updated = self.get_position(sym, current_price=float(price))
@@ -213,8 +220,17 @@ class PositionTrackerService:
         quantity: Optional[float] = None,
         sell_ratio: Optional[float] = None,
         note: str = "telegram_bot",
+        trade_uid: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Record a partial or full sell, clamping quantity to avoid oversell errors."""
+        """Record a partial or full sell, clamping quantity to avoid oversell errors.
+
+        ``trade_uid`` makes a button-driven sell idempotent for the whole action: if any
+        account already holds a trade with this uid the sell is not split again
+        (``PortfolioConflictError``). All allocations are written in one transaction;
+        once committed, a failure to re-read the position does not turn into an error
+        (the result carries ``position_refresh_failed=True``), so a retry never sells
+        the remainder a second time.
+        """
         sym = canonical_stock_code(symbol)
         if not sym:
             raise ValueError("股票代码不能为空")
@@ -227,6 +243,10 @@ class PositionTrackerService:
         as_of_cutoff = _max_as_of_cutoff()
 
         with _POSITION_LOCK:
+            uid_check = getattr(self.portfolio.repo, "has_trade_uid_any_account", None)
+            if trade_uid and callable(uid_check) and uid_check(trade_uid) is True:
+                # 同一提醒的同一动作已在某个账户入账（例如提交后读取失败、按钮状态丢失）：不再按剩余仓位重新拆分
+                raise PortfolioConflictError(f"trade_uid already recorded: {trade_uid}")
             accounts = self.portfolio.repo.list_accounts(include_inactive=False)
             holding_accounts: List[tuple] = []
             total_held = 0.0
@@ -250,6 +270,11 @@ class PositionTrackerService:
                 }
 
             prev_avg_cost = total_cost / total_held
+            # 卖出前持仓所属的周期（各账户开仓批次）：补同步据此判断这笔卖出属于哪一笔持仓
+            sold_epoch = "|".join(sorted({
+                e for _acc, acc_pos in holding_accounts
+                for e in str(acc_pos.get("position_epoch") or "").split("|") if e
+            })) or None
             if sell_ratio is not None and 0 < float(sell_ratio) <= 1.0:
                 target_sell = total_held * float(sell_ratio)
                 # Round cleanly if shares are whole numbers > 1
@@ -260,8 +285,10 @@ class PositionTrackerService:
             else:
                 target_sell = min(float(quantity), total_held)
 
+            # 先算好各账户分配，再在同一事务里一次写入：第二个账户失败时第一个账户也回滚，
+            # 重试按同一持仓重新计算同样的分配，不会把剩余部分再卖一半
             remaining_to_sell = target_sell
-            sold_total = 0.0
+            allocations: List[Dict[str, Any]] = []
             for acc, acc_pos in holding_accounts:
                 if remaining_to_sell <= EPS:
                     break
@@ -270,35 +297,52 @@ class PositionTrackerService:
                     continue
                 open_dt = acc_pos.get("latest_trade_date")
                 effective_trade_day = max(trade_day, open_dt) if isinstance(open_dt, date) else trade_day
-                self.portfolio.record_trade(
-                    account_id=acc.id,
-                    symbol=sym,
-                    trade_date=effective_trade_day,
-                    side="sell",
-                    quantity=take,
-                    price=float(price),
-                    market=acc_pos.get("market", market),
-                    currency=acc_pos.get("currency", currency),
-                    note=note,
-                )
-                self._safe_refresh_snapshot(acc.id, effective_trade_day)
-                sold_total += take
+                allocations.append({
+                    "account_id": acc.id,
+                    "symbol": sym,
+                    "trade_date": effective_trade_day,
+                    "side": "sell",
+                    "quantity": take,
+                    "price": float(price),
+                    "market": acc_pos.get("market", market),
+                    "currency": acc_pos.get("currency", currency),
+                    "note": note,
+                    "trade_uid": trade_uid,
+                })
                 remaining_to_sell -= take
-
+            if allocations:
+                self.portfolio.record_trades_atomic(allocations)
+            sold_total = sum(float(a["quantity"]) for a in allocations)
             realized_pct = round((float(price) - prev_avg_cost) / prev_avg_cost * 100.0, 2) if prev_avg_cost > 0 else None
             realized_amt = round((float(price) - prev_avg_cost) * sold_total, 2) if prev_avg_cost > 0 else None
-            updated = self.get_position(sym, current_price=float(price))
-            updated.update(
-                {
-                    "ok": True,
-                    "action": "clear" if not updated["has_position"] else "sell",
-                    "filled_price": round(float(price), 4),
-                    "filled_quantity": round(sold_total, 4),
-                    "prev_avg_cost": round(prev_avg_cost, 4),
-                    "realized_pnl_pct": realized_pct,
-                    "realized_pnl_amount": realized_amt,
+            fill_info = {
+                "ok": True,
+                "filled_price": round(float(price), 4),
+                "filled_quantity": round(sold_total, 4),
+                "prev_avg_cost": round(prev_avg_cost, 4),
+                "realized_pnl_pct": realized_pct,
+                "realized_pnl_amount": realized_amt,
+                "sold_position_epoch": sold_epoch,
+            }
+            # 以下都在提交之后：任何失败都不能让调用方以为没有入账
+            try:
+                for alloc in allocations:
+                    self._safe_refresh_snapshot(alloc["account_id"], alloc["trade_date"])
+                updated = self.get_position(sym, current_price=float(price))
+            except Exception as exc:
+                logger.warning("[PositionTracker] %s 卖出已入账，但读取最新仓位失败: %s", sym, exc)
+                remaining = max(0.0, total_held - sold_total)
+                return {
+                    **fill_info,
+                    "symbol": sym,
+                    "action": "sell" if remaining > EPS else "clear",
+                    "position_refresh_failed": True,
+                    # 仅供提示用的估算值（入账前持仓减去本次卖出），不用于同步盯盘
+                    "estimated_quantity": round(remaining, 4),
+                    "message": str(exc),
                 }
-            )
+            updated.update(fill_info)
+            updated["action"] = "clear" if not updated["has_position"] else "sell"
             return updated
 
     def clear_position(
@@ -306,6 +350,7 @@ class PositionTrackerService:
         symbol: str,
         price: Optional[float] = None,
         note: str = "telegram_clear",
+        trade_uid: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Close the entire position for *symbol* (uses current/cost price if price omitted)."""
         sym = canonical_stock_code(symbol)
@@ -331,7 +376,7 @@ class PositionTrackerService:
                 effective_price = 0.0
         if effective_price <= 0:
             effective_price = float(pos.get("avg_cost") or 1.0)
-        return self.record_sell(sym, price=effective_price, sell_ratio=1.0, note=note)
+        return self.record_sell(sym, price=effective_price, sell_ratio=1.0, note=note, trade_uid=trade_uid)
 
     # ------------------------------------------------------------------
     # Internal helpers

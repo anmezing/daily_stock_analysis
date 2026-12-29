@@ -58,7 +58,97 @@ def _pick_date(record: Dict[str, Any]) -> Optional[date]:
 
 def _excess(record: Dict[str, Any], horizon: int) -> Optional[float]:
     outcome = (record.get("outcomes") or {}).get(f"d{horizon}") or {}
+    # 只用当前口径、两端都是真实收盘价的样本；旧版本标签与停牌估值不进入学习
+    if outcome.get("v") != _OUTCOME_VERSION or outcome.get("status") != "ok":
+        return None
     return _safe_float(outcome.get("excess_spy"))
+
+
+# v2：按真实交易日期取两端价格；缺价不代用，停牌估值单独标注。旧版本标签会被重算。
+_OUTCOME_VERSION = 2
+# 目标日缺价时最多等待的 SPY 交易日数（之后判定为数据缺失 / 停牌）
+_ENDPOINT_GRACE_SESSIONS = 5
+# 下载历史约 1 年：更早的信号无法重算
+_OUTCOME_EXPIRE_SESSIONS = 230
+
+
+def _outcome_current(outcome: Any) -> bool:
+    return isinstance(outcome, dict) and outcome.get("v") == _OUTCOME_VERSION
+
+
+def _empty_outcome(status: str, **extra: Any) -> Dict[str, Any]:
+    return {"v": _OUTCOME_VERSION, "status": status, "return": None, "excess_spy": None,
+            "excess_sector": None, **extra}
+
+
+def _price_outcome(
+    *,
+    stock_map: Dict[date, float],
+    spy_map: Dict[date, float],
+    sector_map: Dict[date, float],
+    start_day: date,
+    target_day: date,
+    sessions_after_target: int,
+) -> Optional[Dict[str, Any]]:
+    """Outcome for one horizon, or None while an endpoint may still be backfilled.
+
+    Both stock endpoints must be real closes on ``start_day`` / ``target_day``.
+    A missing price is never replaced by a neighbouring day's close:
+    - stock traded after ``target_day`` but lacks it -> data gap (``missing_end``)
+    - stock stopped trading before ``target_day`` -> halt, valued at its last close
+      and labelled ``halt_last_close`` (kept out of learning adjustments)
+    """
+    grace_over = sessions_after_target >= _ENDPOINT_GRACE_SESSIONS
+    stock_last = max(stock_map)
+    base = stock_map.get(start_day)
+    if base is None:
+        if not grace_over:
+            return None
+        return _empty_outcome("missing_start", start_day=start_day.isoformat(), end_day=target_day.isoformat())
+    spy_return = (spy_map[target_day] / spy_map[start_day] - 1.0) * 100.0
+    end = stock_map.get(target_day)
+    if end is not None:
+        stock_return = (end / base - 1.0) * 100.0
+        sector_return = None
+        if sector_map.get(start_day) and sector_map.get(target_day):
+            sector_return = (sector_map[target_day] / sector_map[start_day] - 1.0) * 100.0
+        return {
+            "v": _OUTCOME_VERSION,
+            "status": "ok",
+            "return": round(stock_return, 2),
+            "excess_spy": round(stock_return - spy_return, 2),
+            "excess_sector": round(stock_return - sector_return, 2) if sector_return is not None else None,
+            "start_day": start_day.isoformat(),
+            "end_day": target_day.isoformat(),
+            "price_day": target_day.isoformat(),
+        }
+    if not grace_over:
+        return None
+    if stock_last > target_day:
+        return _empty_outcome("missing_end", start_day=start_day.isoformat(), end_day=target_day.isoformat())
+    before = [d for d in stock_map if start_day < d < target_day]
+    if not before:
+        return _empty_outcome("missing_end", start_day=start_day.isoformat(), end_day=target_day.isoformat())
+    price_day = max(before)
+    stock_return = (stock_map[price_day] / base - 1.0) * 100.0
+    return _empty_outcome(
+        "halt_last_close",
+        start_day=start_day.isoformat(),
+        end_day=target_day.isoformat(),
+        price_day=price_day.isoformat(),
+        halt_return=round(stock_return, 2),
+    )
+
+
+def _close_map(rows: Sequence[Any]) -> Dict[date, float]:
+    """day -> close for positive closes (later duplicates win)."""
+    result: Dict[date, float] = {}
+    for row in rows or []:
+        day = getattr(row, "day", None)
+        close = _safe_float(getattr(row, "close", None))
+        if day is not None and close is not None and close > 0:
+            result[day] = close
+    return result
 
 
 def _trading_sessions_since(day: date) -> int:
@@ -257,6 +347,7 @@ class ScreenerLearningService:
             symbol = str(pick.get("symbol") or "").upper()
             if not symbol:
                 continue
+            previous = index.get((day, symbol), {})
             record = {
                 "screen_date": day,
                 "symbol": symbol,
@@ -278,8 +369,12 @@ class ScreenerLearningService:
                 "risk_level": pick.get("risk_level"),
                 "filing_risks": pick.get("filing_risks") or [],
                 "is_challenger": bool(pick.get("is_challenger")),
-                "outcomes": index.get((day, symbol), {}).get("outcomes", {}),
+                "outcomes": previous.get("outcomes", {}),
             }
+            # 同日重跑只刷新选股字段，保留选后监控已写入的告警/关闭状态，避免同一天重复告警
+            for monitor_key in ("alerts_sent", "closed", "closed_reason"):
+                if monitor_key in previous:
+                    record[monitor_key] = previous[monitor_key]
             index[(day, symbol)] = record
             written += 1
         self._write_ledger(list(index.values()))
@@ -297,7 +392,7 @@ class ScreenerLearningService:
             if _trading_sessions_since(day) < 5:
                 continue
             outcomes = record.get("outcomes") or {}
-            missing = [horizon for horizon in _HORIZONS if f"d{horizon}" not in outcomes]
+            missing = [horizon for horizon in _HORIZONS if not _outcome_current(outcomes.get(f"d{horizon}"))]
             if not missing:
                 continue
             pending.append((position, record, day))
@@ -310,39 +405,49 @@ class ScreenerLearningService:
             return 0
 
         history = self._history_provider(sorted(symbols)) or {}
+        spy_map = _close_map(history.get("SPY") or [])
+        # 交易日时钟取 SPY：T+N 是信号日之后第 N 个美股交易日，个股、SPY、板块都按同一对日期取价。
+        # 过去按数组下标对齐，SPY 多一条早期记录、个股停牌或漏日都会让两边落在不同日期上。
+        sessions = sorted(spy_map)
         updated = 0
         for position, record, day in pending:
             symbol = str(record.get("symbol") or "").upper()
             sector = str(record.get("sector_etf") or "").upper()
-            stock_rows = history.get(symbol) or []
-            spy_rows = history.get("SPY") or []
-            sector_rows = history.get(sector) or [] if sector else []
-            start = next((index for index, row in enumerate(stock_rows) if row.day >= day), None)
-            if start is None:
-                continue
+            stock_map = _close_map(history.get(symbol) or [])
+            sector_map = _close_map(history.get(sector) or []) if sector else {}
+            start_idx = next((index for index, session in enumerate(sessions) if session >= day), None)
             outcomes = record.get("outcomes") or {}
-            for horizon in _HORIZONS:
-                key = f"d{horizon}"
-                if key in outcomes:
-                    continue
-                target = start + horizon
-                if target >= len(stock_rows):
-                    continue
-                base = stock_rows[start].close
-                if base <= 0:
-                    continue
-                stock_return = (stock_rows[target].close / base - 1.0) * 100.0
-                spy_return = None
-                if target < len(spy_rows) and spy_rows[start].close > 0:
-                    spy_return = (spy_rows[target].close / spy_rows[start].close - 1.0) * 100.0
-                sector_return = None
-                if sector_rows and target < len(sector_rows) and sector_rows[start].close > 0:
-                    sector_return = (sector_rows[target].close / sector_rows[start].close - 1.0) * 100.0
-                outcomes[key] = {
-                    "return": round(stock_return, 2),
-                    "excess_spy": round(stock_return - spy_return, 2) if spy_return is not None else None,
-                    "excess_sector": round(stock_return - sector_return, 2) if sector_return is not None else None,
-                }
+            changed = False
+            if _trading_sessions_since(day) > _OUTCOME_EXPIRE_SESSIONS:
+                # 超出可下载的历史范围：无法按新口径重算，明确记为过期而不是沿用旧标签
+                for horizon in _HORIZONS:
+                    key = f"d{horizon}"
+                    if not _outcome_current(outcomes.get(key)):
+                        outcomes[key] = _empty_outcome("expired")
+                        changed = True
+            elif start_idx is not None and stock_map:
+                start_day = sessions[start_idx]
+                for horizon in _HORIZONS:
+                    key = f"d{horizon}"
+                    if _outcome_current(outcomes.get(key)):
+                        continue
+                    target_idx = start_idx + horizon
+                    if target_idx >= len(sessions):
+                        continue  # SPY 还没走完 N 个交易日
+                    outcome = _price_outcome(
+                        stock_map=stock_map,
+                        spy_map=spy_map,
+                        sector_map=sector_map,
+                        start_day=start_day,
+                        target_day=sessions[target_idx],
+                        sessions_after_target=len(sessions) - 1 - target_idx,
+                    )
+                    if outcome is None:
+                        continue  # 端点暂缺：等待补数，下次重算
+                    outcomes[key] = outcome
+                    changed = True
+            if not changed:
+                continue
             record["outcomes"] = outcomes
             record["evaluated_at"] = datetime.now().isoformat(timespec="seconds")
             updated += 1
@@ -430,7 +535,7 @@ class ScreenerLearningService:
             if day is None or _trading_sessions_since(day) < 5:
                 continue
             outcomes = record.get("outcomes") or {}
-            if any(f"d{horizon}" not in outcomes for horizon in _HORIZONS):
+            if any(not _outcome_current(outcomes.get(f"d{horizon}")) for horizon in _HORIZONS):
                 return True
         return False
 

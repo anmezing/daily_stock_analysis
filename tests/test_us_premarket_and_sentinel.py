@@ -38,6 +38,7 @@ from src.core.us_intraday_metrics import (
 from src.notification_sender.telegram_sender import TelegramSender
 from src.repositories.portfolio_repo import PortfolioRepository
 from src.services.intraday_sentinel_service import IntradaySentinelService, _is_us_regular_open_now
+from tests._sentinel_clock import attach_fresh_quote_clock
 from src.services.portfolio_service import PortfolioService
 from src.services.position_tracker_service import PositionTrackerService
 from src.storage import DatabaseManager
@@ -255,6 +256,8 @@ class TestPositionTrackerSentinelAndTelegramClosedLoop(unittest.TestCase):
             fetcher_manager=self.mock_fetcher,
             notifier=self.mock_notifier,
         )
+        # 夹具快照多数不带 K 线时间：按评估时刻补成"5 分钟前的已完成 K 线"（见 tests/_sentinel_clock.py）
+        attach_fresh_quote_clock(self.sentinel)
 
     def tearDown(self) -> None:
         DatabaseManager.reset_instance()
@@ -1055,10 +1058,14 @@ class TestPositionTrackerSentinelAndTelegramClosedLoop(unittest.TestCase):
 
             self.mock_fetcher.get_us_extended_session.side_effect = _aapl_snap(105.0, True)
             ev_rally = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 18, 11, 30, tzinfo=_NY_TZ))
-            self.assertEqual([e["kind"] for e in ev_rally], ["breakeven_guard"])
+            # quote_feed：本测试其他持仓股的替身行情一直不可用，连续两轮后会单独提示"持仓行情失联"
+            self.assertEqual([e["kind"] for e in ev_rally if e["kind"] != "quote_feed"], ["breakeven_guard"])
 
             self.mock_fetcher.get_us_extended_session.side_effect = _aapl_snap(99.5, False)
-            ev_dip2 = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 18, 12, 0, tzinfo=_NY_TZ))
+            ev_dip2 = [
+                e for e in self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 18, 12, 0, tzinfo=_NY_TZ))
+                if e["kind"] != "quote_feed"
+            ]
             self.assertEqual([e["kind"] for e in ev_dip2], ["hard_stop"])
             self.assertIn("$100.30", ev_dip2[0]["message"])
 
@@ -1640,7 +1647,9 @@ class TestPositionTrackerSentinelAndTelegramClosedLoop(unittest.TestCase):
             _json.dumps({"sentiment_score": 25, "trend_prediction": "看空", "operation_advice": "止损", "decision_type": "sell"}),
             "NVDA", "NVDA", has_position=False,
         )
-        self.assertEqual(flat_stop_sell.operation_advice, "卖出")
+        # 空仓给"止损"：无仓可止损，表达为观望回避（决策复核：空仓清仓/止损不能翻译成卖出）
+        self.assertEqual(flat_stop_sell.operation_advice, "观望")
+        self.assertEqual(flat_stop_sell.decision_type, "hold")
         flat_text_fallback = analyzer._parse_text_response("趋势震荡偏多，建议等待确认。", "NVDA", "NVDA", has_position=False)
         self.assertEqual(flat_text_fallback.operation_advice, "观望")
 
@@ -2022,8 +2031,11 @@ class TestPositionTrackerSentinelAndTelegramClosedLoop(unittest.TestCase):
             success=True,
         )
         real_cfg = Config(stock_list=["MU"], finnhub_api_keys=["fh-key"])
+        # 决策时点固定在最新一条新闻之后 10 分钟：新闻比注册晚 300s，正好落在"未来新闻"5 分钟容差边界上，
+        # 用真实时钟会因 registered_ts 四舍五入而偶发被判为未来新闻
         with patch("src.services.intraday_sentinel_service.get_config", return_value=real_cfg), \
              patch("src.services.intraday_sentinel_service.get_market_today", return_value=today_us), \
+             patch("src.search_service._market_now_ts", return_value=reg_ts + 905.0), \
              patch("src.search_service.SearchService.search_stock_news", return_value=batch_resp):
             first_hit = self.sentinel._check_breaking_headline(
                 "MU", "MICRON TECHNOLOGY INC", state, allow_quota_search=False
@@ -3398,8 +3410,10 @@ class TestPositionTrackerSentinelAndTelegramClosedLoop(unittest.TestCase):
              patch("src.search_service.SearchService.search_stock_news", return_value=multi_news_resp):
             hl_first = self.sentinel._check_breaking_headline("NVDA", "NVIDIA", state_multi, allow_quota_search=False)
             hl_second = self.sentinel._check_breaking_headline("NVDA", "NVIDIA", state_multi, allow_quota_search=False)
+        # 同批命中一起看：SEC 8-K（官方来源）排在前面，另一条一并列出；两条都已读过，第二次不再逐条补发
+        self.assertTrue((hl_first or "").startswith("NVIDIA files 8-K raising Q4 revenue guidance (SEC)"))
         self.assertIn("sovereign AI contract", hl_first or "")
-        self.assertIn("files 8-K raising Q4 revenue guidance", hl_second or "")
+        self.assertIsNone(hl_second)
 
         # 8h) Plunge -> Fake V-turn / Bear-Flag vs True Higher-Low Turn + Broken-Support Retest + Post-Stopout Whipsaw Lockout
         mu_buy = AnalysisResult(
@@ -3533,6 +3547,8 @@ class TestPositionTrackerSentinelAndTelegramClosedLoop(unittest.TestCase):
         fake_cfg.stock_list = ["SNDK"]
         snap_sndk_break = dict(
             snap_mu_turn,
+            # 快照时间须与评估时刻一致，否则会被行情时效校验当作过时行情跳过
+            regular_last_time_et="11:25",
             regular_price=97.10,
             regular_low=97.10,
             completed_regular_low=97.10,
@@ -3556,6 +3572,7 @@ class TestPositionTrackerSentinelAndTelegramClosedLoop(unittest.TestCase):
         # Afternoon dead-cat bounce back to $100.20 (from $97.10 underwater) MUST NOT fire pullback_buy!
         snap_sndk_retest = dict(
             snap_mu_turn,
+            regular_last_time_et="13:55",
             regular_price=100.20,
             regular_low=97.10,
             completed_regular_low=97.10,
@@ -3634,7 +3651,7 @@ class TestPositionTrackerSentinelAndTelegramClosedLoop(unittest.TestCase):
             dell_buy = self.tracker.record_buy("DELL", price=100.0, quantity=10)
             self.sentinel.on_position_changed("DELL", dell_buy, trading_day="2026-12-21")
         fake_cfg.stock_list = ["DELL"]
-        snap_dell_tp1 = dict(snap_mu_turn, regular_price=108.5, intraday_vwap=106.0, above_intraday_vwap=True, return_15m_pct=0.8)
+        snap_dell_tp1 = dict(snap_mu_turn, regular_last_time_et="10:30", regular_price=108.5, intraday_vwap=106.0, above_intraday_vwap=True, return_15m_pct=0.8)
         self.mock_fetcher.get_us_extended_session.side_effect = lambda sym, **kw: snap_dell_tp1
         with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
              patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
@@ -3680,7 +3697,7 @@ class TestPositionTrackerSentinelAndTelegramClosedLoop(unittest.TestCase):
         )
         self.sentinel.register_analysis_watch("UBER", "Uber", uber_plan, trading_day="2026-12-21")
         fake_cfg.stock_list = ["UBER"]
-        snap_uber_stop = dict(snap_mu_turn, regular_price=96.5, intraday_vwap=98.5, above_intraday_vwap=False, return_15m_pct=-1.0)
+        snap_uber_stop = dict(snap_mu_turn, regular_last_time_et="10:55", regular_price=96.5, intraday_vwap=98.5, above_intraday_vwap=False, return_15m_pct=-1.0)
         self.mock_fetcher.get_us_extended_session.side_effect = lambda sym, **kw: snap_uber_stop
         with patch("src.services.intraday_sentinel_service.get_config", return_value=fake_cfg), \
              patch("src.services.intraday_sentinel_service.get_market_today", return_value=date(2026, 12, 21)), \
@@ -3699,6 +3716,7 @@ class TestPositionTrackerSentinelAndTelegramClosedLoop(unittest.TestCase):
         self.assertTrue(reconciled_u["pullback_invalidated"])
         snap_uber_whipsaw = dict(
             snap_mu_turn,
+            regular_last_time_et="11:15",
             regular_price=100.2,
             regular_high=100.3,
             regular_low=96.5,

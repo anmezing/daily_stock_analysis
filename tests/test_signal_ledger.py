@@ -5,7 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, PropertyMock, patch
 from zoneinfo import ZoneInfo
@@ -22,6 +22,7 @@ from src.config import Config  # noqa: E402
 from src.repositories.portfolio_repo import PortfolioRepository  # noqa: E402
 from src.services import signal_ledger_service as ledger  # noqa: E402
 from src.services.intraday_sentinel_service import IntradaySentinelService  # noqa: E402
+from tests._sentinel_clock import attach_fresh_quote_clock  # noqa: E402
 from src.services.portfolio_service import PortfolioService  # noqa: E402
 from src.services.position_tracker_service import PositionTrackerService  # noqa: E402
 from src.storage import DatabaseManager, SentinelAlertLog  # noqa: E402
@@ -96,6 +97,8 @@ class SignalLedgerSentinelTest(unittest.TestCase):
             fetcher_manager=self.fetcher,
             notifier=self.notifier,
         )
+        # 夹具快照不带 K 线时间：按评估时刻补成"5 分钟前的已完成 K 线"（见 tests/_sentinel_clock.py）
+        attach_fresh_quote_clock(self.sentinel)
         self.cfg = MagicMock()
         self.cfg.stock_list = ["NVDA"]
         self.cfg.intraday_anomaly_pct = 3.0
@@ -136,10 +139,14 @@ class SignalLedgerSentinelTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         row = rows[0]
         self.assertEqual((row.symbol, row.kind, row.trading_day), ("NVDA", "breakout_buy", "2026-12-18"))
-        self.assertEqual(row.triggered_at_utc, datetime(2026, 12, 18, 14, 45))
+        # 账本时刻为本股实际判断完成的时刻（轮次开始 + 本轮已耗时），轮次开始时刻另存在 details 里
+        round_start = datetime(2026, 12, 18, 14, 45)
+        self.assertTrue(round_start <= row.triggered_at_utc < round_start + timedelta(seconds=60))
         self.assertEqual(row.message, events[0]["message"])
         self.assertAlmostEqual(row.price, 140.5)
         details = json.loads(row.details_json)
+        self.assertEqual(details["round_started_et"], "2026-12-18T09:45:00-05:00")
+        self.assertEqual(details["timing_basis"], "decision")
         self.assertIn(f"${details['shown_stop']:.2f}", row.message)
         self.assertIn(f"${details['shown_target']:.2f}", row.message)
         self.assertEqual((details["reg_high"], details["reg_low"], details["intraday_rvol"]), (140.8, 137.2, 2.0))
@@ -300,12 +307,17 @@ class SignalLedgerSentinelTest(unittest.TestCase):
         meta = {}
         fake = MagicMock()
         fake.return_value.is_available.return_value = False
+        request = {
+            "sym": "NVDA", "raw_name": "NVIDIA", "price": 1.0, "chg_text": "+1%", "ret_15m": -2.0,
+            "vwap": 1.0, "above_vwap": False, "rvol_text": "1.0x", "index_text": "大盘指数数据缺失",
+            "pos": {}, "headline": None, "allowed_actions": ["observe"], "plan": {},
+        }
         with patch("src.analyzer.GeminiAnalyzer", fake):
-            text = self.sentinel._build_emergency_diagnosis(
-                sym="NVDA", raw_name="NVIDIA", price=1.0, chg_text="+1%", ret_15m=-2.0, vwap_text="$1",
-                above_vwap=False, rvol_text="1.0x", pos={}, headline=None, meta=meta,
-            )
-        self.assertIn("盘中异动AI急诊", text)
+            text = self.sentinel._build_emergency_diagnosis(request, meta=meta)
+        # 模型不可用时用户侧不再显示"AI 急诊"，并写明是规则诊断
+        self.assertIn("盘中异动诊断", text)
+        self.assertNotIn("AI急诊", text)
+        self.assertIn("规则诊断（模型不可用）", text)
         self.assertIs(meta["ai_fallback"], True)
 
 

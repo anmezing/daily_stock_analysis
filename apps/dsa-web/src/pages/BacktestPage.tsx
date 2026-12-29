@@ -8,6 +8,7 @@ import { ApiErrorAlert, Card, Badge, Pagination } from '../components/common';
 import type {
   BacktestResultItem,
   BacktestRunResponse,
+  BacktestScoreboard,
   PerformanceMetrics,
   PortfolioBacktestResponse,
 } from '../types/backtest';
@@ -28,6 +29,8 @@ function outcomeBadge(outcome?: string) {
       return <Badge variant="danger" glow>LOSS</Badge>;
     case 'neutral':
       return <Badge variant="warning">NEUTRAL</Badge>;
+    case 'ambiguous':
+      return <Badge variant="warning">AMBIGUOUS</Badge>;
     default:
       return <Badge variant="default">{outcome}</Badge>;
   }
@@ -41,6 +44,8 @@ function statusBadge(status: string) {
       return <Badge variant="warning">insufficient</Badge>;
     case 'data_quality':
       return <Badge variant="warning">data quality</Badge>;
+    case 'missing_open':
+      return <Badge variant="warning">missing open</Badge>;
     case 'error':
       return <Badge variant="danger">error</Badge>;
     default:
@@ -65,12 +70,27 @@ const MetricRow: React.FC<{ label: string; value: string; accent?: boolean }> = 
 
 // ============ Performance Card ============
 
-const PerformanceCard: React.FC<{ metrics: PerformanceMetrics; title: string }> = ({ metrics, title }) => (
+function readScoreboard(metrics: PerformanceMetrics): BacktestScoreboard | null {
+  const raw = metrics.diagnostics?.scoreboard;
+  return raw && typeof raw === 'object' ? (raw as BacktestScoreboard) : null;
+}
+
+function ratio(numerator?: number, denominator?: number): string {
+  return denominator ? ` (${numerator ?? 0}/${denominator})` : '';
+}
+
+const PerformanceCard: React.FC<{ metrics: PerformanceMetrics; title: string }> = ({ metrics, title }) => {
+  const board = readScoreboard(metrics);
+  return (
   <Card variant="gradient" padding="md" className="animate-fade-in">
     <div className="mb-3">
       <span className="label-uppercase">{title}</span>
     </div>
-    <MetricRow label="Direction Accuracy" value={pct(metrics.directionAccuracyPct)} accent />
+    <MetricRow
+      label={`Direction Accuracy${ratio(board?.directionHits, board?.directionDecidable)}`}
+      value={pct(metrics.directionAccuracyPct)}
+      accent
+    />
     {metrics.rawDirectionAccuracyPct != null && (
       <MetricRow label="Raw Accuracy" value={pct(metrics.rawDirectionAccuracyPct)} />
     )}
@@ -81,7 +101,17 @@ const PerformanceCard: React.FC<{ metrics: PerformanceMetrics; title: string }> 
         accent
       />
     )}
-    <MetricRow label="Win Rate" value={pct(metrics.winRatePct)} accent />
+    <MetricRow
+      label={`Win Rate, excl. neutral${ratio(metrics.winCount, metrics.winCount + metrics.lossCount)}`}
+      value={pct(metrics.winRatePct)}
+      accent
+    />
+    {board?.longCount ? (
+      <MetricRow
+        label={`Positive Return${ratio(board.positiveCount, board.longCount)}`}
+        value={pct(board.positiveRatePct)}
+      />
+    ) : null}
     <MetricRow label="Avg Sim. Return" value={pct(metrics.avgSimulatedReturnPct)} />
     <MetricRow label="Avg Stock Return" value={pct(metrics.avgStockReturnPct)} />
     {metrics.avgBenchmarkReturnPct != null && (
@@ -113,7 +143,8 @@ const PerformanceCard: React.FC<{ metrics: PerformanceMetrics; title: string }> 
       </span>
     </div>
   </Card>
-);
+  );
+};
 
 // ============ Run Summary ============
 
@@ -125,6 +156,9 @@ const RunSummary: React.FC<{ data: BacktestRunResponse }> = ({ data }) => (
     <span className="text-secondary-text">Insufficient: <span className="text-amber-400">{data.insufficient}</span></span>
     {Boolean(data.dataQuality) && (
       <span className="text-secondary-text">Data Quality: <span className="text-amber-400">{data.dataQuality}</span></span>
+    )}
+    {Boolean(data.missingOpen) && (
+      <span className="text-secondary-text">Missing Open: <span className="text-amber-400">{data.missingOpen}</span></span>
     )}
     {data.errors > 0 && (
       <span className="text-secondary-text">Errors: <span className="text-red-400">{data.errors}</span></span>
@@ -233,7 +267,7 @@ const PortfolioCard: React.FC = () => {
           <MetricRow label="CAGR" value={pct(metrics.cagrPct)} />
           <MetricRow label="Max Drawdown" value={pct(metrics.maxDrawdownPct)} />
           <MetricRow label="Sharpe" value={metrics.sharpe != null ? metrics.sharpe.toFixed(2) : '--'} />
-          <MetricRow label="Win Rate" value={pct(metrics.winRatePct)} />
+          <MetricRow label="Positive Trades" value={pct(metrics.winRatePct)} />
           <MetricRow label="Trades" value={String(metrics.trades)} />
           <MetricRow label="Exposure" value={pct(metrics.avgExposurePct)} />
           <MetricRow label="Benchmark" value={pct(metrics.benchmarkReturnPct)} />

@@ -52,7 +52,7 @@ Requirements:
         if self.skill_instructions:
             skills = f"\n## Active Trading Strategies\n\n{self.skill_instructions}\n"
 
-        return f"""\
+        prompt = f"""\
 You are a **Decision Synthesis Agent** that produces the final investment \
 Decision Dashboard.
 
@@ -130,6 +130,10 @@ Important: ``decision_type`` must stay within the existing enum
 ``sentiment_score``, and the natural-language fields instead of inventing
 new decision_type values.
 """
+        from src.core.decision_prompt import with_decision_rules
+
+        # ANALYSIS_PROMPT_VERSION=v2：与普通分析、单 Agent 共用同一份决策规则；默认 v1 不变
+        return with_decision_rules(prompt)
 
     def build_user_message(self, ctx: AgentContext) -> str:
         if self._is_chat_mode(ctx):

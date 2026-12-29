@@ -182,6 +182,67 @@ def _market_tag(code: str) -> str:
     return "cn"
 
 
+# 日线最新一根距请求截止日超过该天数，视为陈旧（覆盖长周末与常见休市）
+_DAILY_STALE_CALENDAR_DAYS = 7
+
+
+def _daily_frame_issue(df: pd.DataFrame, end_date: Optional[str] = None) -> Optional[str]:
+    """Return why a non-empty daily frame should not be trusted as-is, else None.
+
+    Checks whole rows by date: required OHLC columns, a usable latest close,
+    and whether the newest bar is stale relative to the requested end date.
+    """
+    required = ("date", "open", "high", "low", "close")
+    missing = [column for column in required if column not in df.columns]
+    if missing:
+        return f"缺少列 {','.join(missing)}"
+    try:
+        dates = pd.to_datetime(df["date"], errors="coerce")
+    except Exception:
+        return "日期列无法解析"
+    if dates.isna().all():
+        return "日期列无法解析"
+    # 列名存在但值全空（如 open 全为 NaN）同样不可用：回测入场、跳空判断都依赖开盘价
+    empty = [
+        column for column in ("open", "high", "low", "close")
+        if pd.to_numeric(df[column], errors="coerce").dropna().le(0).all()
+    ]
+    if empty:
+        return f"{','.join(empty)} 无有效值"
+    latest_pos = dates.idxmax()
+    for column in ("open", "high", "low", "close"):
+        value = pd.to_numeric(pd.Series([df.loc[latest_pos, column]]), errors="coerce").iloc[0]
+        if pd.isna(value) or float(value) <= 0:
+            return f"最新一根缺 {column}"
+    latest_day = dates.max().date()
+    reference = datetime.now().date()
+    if end_date:
+        try:
+            reference = min(reference, pd.to_datetime(end_date).date())
+        except Exception:
+            pass
+    lag = (reference - latest_day).days
+    if lag > _DAILY_STALE_CALENDAR_DAYS:
+        return f"最新一根为 {latest_day.isoformat()}，落后 {lag} 天"
+    return None
+
+
+def _pick_least_degraded(candidates: List[Tuple[pd.DataFrame, str, str]]) -> Tuple[pd.DataFrame, str, str]:
+    """Among degraded frames prefer the most recent latest bar, then the fewest missing OHLC values."""
+    def _rank(item: Tuple[pd.DataFrame, str, str]) -> Tuple[Any, int]:
+        df = item[0]
+        try:
+            latest = pd.to_datetime(df["date"], errors="coerce").max()
+        except Exception:
+            latest = pd.NaT
+        latest_key = latest if not pd.isna(latest) else pd.Timestamp.min
+        columns = [column for column in ("open", "high", "low", "close") if column in df.columns]
+        missing_values = int(df[columns].isna().sum().sum()) + 10_000 * (4 - len(columns))
+        return latest_key, -missing_values
+
+    return max(candidates, key=_rank)
+
+
 def is_bse_code(code: str) -> bool:
     """
     Check if the code is a Beijing Stock Exchange (BSE) A-share code.
@@ -1196,6 +1257,8 @@ class DataFetcherManager:
                 self._describe_fetcher_chain(market_fetchers),
             )
             total_market_fetchers = len(market_fetchers)
+            # 非空但陈旧/缺值的表不再直接返回：每个源（含最后一个）都校验，全部不理想时选最好的兜底
+            degraded_results: List[Tuple[pd.DataFrame, str, str]] = []
             for attempt, fetcher in enumerate(market_fetchers, start=1):
                 try:
                     logger.info(
@@ -1209,6 +1272,19 @@ class DataFetcherManager:
                         days=days,
                     )
                     if df is not None and not df.empty:
+                        issue = _daily_frame_issue(df, end_date)
+                        if issue:
+                            logger.warning(
+                                "[数据源降级] [%s] %s %s 日线%s，%s",
+                                fetcher.name,
+                                fast_path_label,
+                                stock_code,
+                                issue,
+                                "尝试下一数据源" if attempt < total_market_fetchers else "无更多数据源",
+                            )
+                            degraded_results.append((df, fetcher.name, issue))
+                            errors.append(f"[{fetcher.name}] (degraded) {issue}")
+                            continue
                         elapsed = time.time() - request_start
                         logger.info(
                             f"[数据源完成] {stock_code} 使用 [{fetcher.name}] 获取成功: "
@@ -1245,6 +1321,18 @@ class DataFetcherManager:
                             next_fetcher.name,
                             error_reason,
                         )
+            if degraded_results:
+                df, source_name, issue = _pick_least_degraded(degraded_results)
+                # 显式标注质量：缺失字段（如 open）在下游按缺失处理（回测记 missing_open 等待补数）
+                df.attrs["data_quality_issue"] = issue
+                logger.warning(
+                    "[数据源兜底] %s %s 无完整日线，沿用 [%s] 的日线（%s）",
+                    fast_path_label,
+                    stock_code,
+                    source_name,
+                    issue,
+                )
+                return df, source_name
             error_summary = f"{fast_path_label} {stock_code} 获取失败:\n" + "\n".join(errors)
             elapsed = time.time() - request_start
             logger.error(f"[数据源终止] {stock_code} 获取失败: elapsed={elapsed:.2f}s\n{error_summary}")

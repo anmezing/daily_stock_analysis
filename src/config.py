@@ -602,6 +602,8 @@ class Config:
     intraday_sentinel_enabled: bool = False  # Enable US 5-min intraday watch & breaking-news AI sentinel
     intraday_sentinel_interval_minutes: int = 5  # Polling interval in minutes for IntradaySentinel
     intraday_anomaly_pct: float = 3.0  # 15-minute move (%) threshold to trigger intraday emergency AI diagnosis
+    intraday_quote_max_age_minutes: int = 20  # Regular-session 5m quote older than this pauses sentinel rules for that symbol
+    intraday_min_reward_risk: float = 1.0  # Entry alerts need at least this net reward/risk at the current price
     afterhours_earnings_sentinel_enabled: bool = True  # Enable 16:05–17:30 ET earnings & >=4% post-market shock flash
     weekly_review_enabled: bool = True  # Enable Saturday >=09:00 ET automatic weekly position & backtest review
     signal_ledger_enabled: bool = True  # Record every US intraday-sentinel alert into sentinel_alert_log (record-only)
@@ -760,6 +762,12 @@ class Config:
     analysis_learning_history_limit: int = 800
     analysis_learning_auto_backtest_limit: int = 200
     analysis_learning_model_enabled: bool = True
+    # 校准是否允许改写结论（方向/分数）。默认 False：只记录校准候选，需样本外证据后再开启
+    analysis_calibration_apply_enabled: bool = False
+    # 提示词版本：v1（默认，原提示词）/ v2（普通分析与 Agent 共用的新决策规则）
+    analysis_prompt_version: str = "v1"
+    # 决策层：legacy（默认，原算法；v2 结果只作影子记录）/ v2（应用新决策层）
+    decision_engine: str = "legacy"
     analysis_learning_model_path: str = "./data/models/analysis_calibration_model.json"
     analysis_learning_model_backend: str = "tree"
     analysis_learning_model_market_split: bool = True
@@ -1337,6 +1345,18 @@ class Config:
                 field_name='INTRADAY_ANOMALY_PCT',
                 minimum=0.5,
             ),
+            intraday_quote_max_age_minutes=parse_env_int(
+                os.getenv('INTRADAY_QUOTE_MAX_AGE_MINUTES'),
+                20,
+                field_name='INTRADAY_QUOTE_MAX_AGE_MINUTES',
+                minimum=5,
+            ),
+            intraday_min_reward_risk=parse_env_float(
+                os.getenv('INTRADAY_MIN_REWARD_RISK'),
+                1.0,
+                field_name='INTRADAY_MIN_REWARD_RISK',
+                minimum=0.1,
+            ),
             afterhours_earnings_sentinel_enabled=os.getenv('AFTERHOURS_EARNINGS_SENTINEL_ENABLED', 'true').lower() in ('true', '1', 'yes'),
             weekly_review_enabled=os.getenv('WEEKLY_REVIEW_ENABLED', 'true').lower() in ('true', '1', 'yes'),
             signal_ledger_enabled=os.getenv('SIGNAL_LEDGER_ENABLED', 'true').lower() in ('true', '1', 'yes'),
@@ -1453,6 +1473,9 @@ class Config:
             analysis_learning_history_limit=max(50, int(os.getenv('ANALYSIS_LEARNING_HISTORY_LIMIT', '800'))),
             analysis_learning_auto_backtest_limit=max(20, int(os.getenv('ANALYSIS_LEARNING_AUTO_BACKTEST_LIMIT', '200'))),
             analysis_learning_model_enabled=parse_env_bool(os.getenv('ANALYSIS_LEARNING_MODEL_ENABLED'), True),
+            analysis_calibration_apply_enabled=parse_env_bool(os.getenv('ANALYSIS_CALIBRATION_APPLY_ENABLED'), False),
+            analysis_prompt_version=('v2' if (os.getenv('ANALYSIS_PROMPT_VERSION') or 'v1').strip().lower() == 'v2' else 'v1'),
+            decision_engine=('v2' if (os.getenv('DECISION_ENGINE') or 'legacy').strip().lower() == 'v2' else 'legacy'),
             analysis_learning_model_path=os.getenv('ANALYSIS_LEARNING_MODEL_PATH', './data/models/analysis_calibration_model.json'),
             analysis_learning_model_backend=os.getenv('ANALYSIS_LEARNING_MODEL_BACKEND', 'tree').strip().lower() or 'tree',
             analysis_learning_model_market_split=parse_env_bool(os.getenv('ANALYSIS_LEARNING_MODEL_MARKET_SPLIT'), True),
@@ -2062,6 +2085,14 @@ class Config:
         if "INTRADAY_ANOMALY_PCT" in vals:
             self.intraday_anomaly_pct = parse_env_float(
                 vals.get("INTRADAY_ANOMALY_PCT"), 3.0, field_name="INTRADAY_ANOMALY_PCT", minimum=0.5
+            )
+        if "INTRADAY_QUOTE_MAX_AGE_MINUTES" in vals:
+            self.intraday_quote_max_age_minutes = parse_env_int(
+                vals.get("INTRADAY_QUOTE_MAX_AGE_MINUTES"), 20, field_name="INTRADAY_QUOTE_MAX_AGE_MINUTES", minimum=5
+            )
+        if "INTRADAY_MIN_REWARD_RISK" in vals:
+            self.intraday_min_reward_risk = parse_env_float(
+                vals.get("INTRADAY_MIN_REWARD_RISK"), 1.0, field_name="INTRADAY_MIN_REWARD_RISK", minimum=0.1
             )
         if "AFTERHOURS_EARNINGS_SENTINEL_ENABLED" in vals:
             self.afterhours_earnings_sentinel_enabled = str(vals.get("AFTERHOURS_EARNINGS_SENTINEL_ENABLED") or "true").strip().lower() in ("true", "1", "yes")

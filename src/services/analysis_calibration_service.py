@@ -133,6 +133,107 @@ def _median(values: List[float]) -> float:
     return (ordered[middle - 1] + ordered[middle]) / 2.0
 
 
+_CALIBRATED_ACTION_TAIL = {
+    "buy": "按计划等待入场条件，控制仓位",
+    "hold": "暂不按原计划操作，等待新的确认",
+    "sell": "优先控制风险",
+}
+_CALIBRATED_TIME_SENSITIVITY = {
+    "buy": "本周内",
+    "hold": "不急",
+    "sell": "今日内",
+}
+
+
+def _rebuild_dashboard_for_calibrated_signal(
+    dashboard: Dict[str, Any],
+    *,
+    original_signal: str,
+    original_advice: Optional[str],
+    original_trend: Optional[str],
+    original_score: Optional[int],
+    calibrated_signal: str,
+    calibrated_advice: str,
+    hold_bias: str,
+) -> Dict[str, Any]:
+    """Rewrite the user-facing action texts after calibration flipped the direction.
+
+    The model's own one-liner / position advice / watch mode were written for the
+    original signal ("立即买入"). Leaving them next to a calibrated "观望" makes the
+    report contradict itself, so they are moved into the returned ``original_view``
+    (stored under ``learning_calibration``) and replaced with texts that match the
+    calibrated signal. Price levels in the battle plan are left untouched.
+    """
+    from src.analyzer import _default_position_advice_for_signal_with_bias
+
+    raw_core = dashboard.get("core_conclusion")
+    core = dict(raw_core) if isinstance(raw_core, dict) else {}
+    raw_battle = dashboard.get("battle_plan")
+    battle = dict(raw_battle) if isinstance(raw_battle, dict) else None
+    raw_watch = battle.get("intraday_watch") if battle is not None else None
+    watch = dict(raw_watch) if isinstance(raw_watch, dict) else {}
+
+    raw_plan = battle.get("trade_plan") if battle is not None else None
+    plan = dict(raw_plan) if isinstance(raw_plan, dict) else None
+    raw_strategy = battle.get("position_strategy") if battle is not None else None
+    strategy = dict(raw_strategy) if isinstance(raw_strategy, dict) else None
+
+    original_position = core.get("position_advice")
+    original_view: Dict[str, Any] = {
+        "decision_type": original_signal,
+        "operation_advice": original_advice,
+        "trend_prediction": original_trend,
+        "sentiment_score": original_score,
+        "one_sentence": core.get("one_sentence"),
+        "position_advice": dict(original_position) if isinstance(original_position, dict) else original_position,
+        "time_sensitivity": core.get("time_sensitivity"),
+        "playbook_mode": watch.get("playbook_mode"),
+        "trade_plan": dict(raw_plan) if isinstance(raw_plan, dict) else raw_plan,
+        "position_strategy": dict(raw_strategy) if isinstance(raw_strategy, dict) else raw_strategy,
+    }
+
+    original_label = str(original_advice or original_signal or "").strip() or "原始信号"
+    tail = _CALIBRATED_ACTION_TAIL.get(calibrated_signal, _CALIBRATED_ACTION_TAIL["hold"])
+    core["one_sentence"] = f"回测校准：原判断{original_label}，按历史回测表现调整为{calibrated_advice}，{tail}"
+    core["position_advice"] = _default_position_advice_for_signal_with_bias(calibrated_signal, hold_bias)
+    core["time_sensitivity"] = _CALIBRATED_TIME_SENSITIVITY.get(calibrated_signal, "不急")
+    dashboard["core_conclusion"] = core
+
+    # 盯盘模式跟随校准后的方向：转卖出不再给入场点；买入降为观望时只保留右侧放量确认
+    new_mode: Optional[str] = None
+    if calibrated_signal == "sell":
+        new_mode = "trim_or_exit"
+    elif calibrated_signal == "hold" and original_signal == "buy":
+        new_mode = "wait_watch"
+    if new_mode and battle is not None:
+        watch["playbook_mode"] = new_mode
+        battle["intraday_watch"] = watch
+
+    # 交易计划 / 仓位策略里的"买入"指令是按原方向写的：方向不再支持开仓时必须改写，
+    # 原文只保存在 original_view（已失效），不能继续出现在报告正文里
+    entry_invalidated = calibrated_signal == "sell" or (original_signal == "buy" and calibrated_signal == "hold")
+    if plan is not None:
+        if entry_invalidated:
+            plan["buy_trigger"] = (
+                "回测校准后不建议买入"
+                if calibrated_signal == "sell"
+                else "回测校准后原买入计划已失效：出现新的确认信号并重新分析后再考虑"
+            )
+        plan["calibration_note"] = (
+            f"原计划按“{original_label}”制定，已因回测校准调整为“{calibrated_advice}”；"
+            + ("买入条件已作废，卖出与失效条件仍可供持仓者参考" if entry_invalidated else "仍需满足以下买入条件")
+        )
+        battle["trade_plan"] = plan
+    if strategy is not None and entry_invalidated:
+        strategy["suggested_position"] = "不新增仓位（回测校准后暂停原建仓计划）"
+        strategy["entry_plan"] = "原建仓计划已因回测校准失效"
+        battle["position_strategy"] = strategy
+    if battle is not None:
+        dashboard["battle_plan"] = battle
+
+    return original_view
+
+
 class AnalysisCalibrationService:
     """Use historical backtest outcomes to calibrate current signals."""
 
@@ -258,10 +359,44 @@ class AnalysisCalibrationService:
             ),
         )
 
+    def _model_provenance(self) -> Dict[str, Any]:
+        return {
+            "engine_version": self._learning_engine_version(),
+            "label_window_days": self._label_window_days(),
+        }
+
     def _load_small_model(self) -> Optional[SmallCalibrationModel]:
         if not self.model_enabled:
             return None
-        return SmallCalibrationModel.load(self.model_path)
+        model = SmallCalibrationModel.load(self.model_path)
+        if model is None:
+            return None
+        expected = self._model_provenance()
+        if model.provenance != expected:
+            # 旧口径（引擎修订或标签期限不同）训练的模型：归档并停用，等新样本足够后重新训练
+            archived = self._archive_stale_model()
+            logger.warning(
+                "[LearningLoop] 校准模型口径与当前不一致（模型 %s，当前 %s），已停用%s",
+                model.provenance or "未记录",
+                expected,
+                f"并归档为 {archived}" if archived else "",
+            )
+            return None
+        return model
+
+    def _archive_stale_model(self) -> Optional[str]:
+        try:
+            from pathlib import Path
+
+            path = Path(self.model_path)
+            if not path.exists():
+                return None
+            target = path.with_name(f"{path.stem}.stale-{int(self._time_fn())}{path.suffix}")
+            path.replace(target)
+            return str(target)
+        except Exception as exc:
+            logger.debug("[LearningLoop] 归档旧模型失败: %s", exc)
+            return None
 
     def maybe_refresh_backtests(self) -> Dict[str, Any]:
         """Run incremental backtest refresh if the cooldown window has elapsed."""
@@ -323,6 +458,7 @@ class AnalysisCalibrationService:
                 "sample_count": len(samples),
             }
 
+        model.provenance = self._model_provenance()
         try:
             model.save(self.model_path)
         except Exception as exc:
@@ -365,11 +501,11 @@ class AnalysisCalibrationService:
         }
 
     def _calibration_is_helping(self) -> bool:
-        """Return False when backtests show calibration is not beating the raw signal.
+        """True only when settled backtests show calibration beating the raw signal.
 
-        The guard is intentionally conservative: no summary / too few samples /
-        query failure all keep calibration enabled (fail-open), because the
-        first weeks have no attributable data yet.
+        Fail-closed: no summary, too few paired samples or a query failure all
+        keep calibration record-only. Applying requires out-of-sample evidence
+        (positive lift over the uncalibrated arm on at least ``min_samples`` pairs).
         """
         ttl_seconds = 600
         now = self._time_fn()
@@ -377,11 +513,16 @@ class AnalysisCalibrationService:
         if cached and now - cached[0] < ttl_seconds:
             return bool(cached[1])
 
-        helping = True
+        helping = False
         try:
-            summary = BacktestService(self.db).get_summary(scope="overall", code=None)
+            # 指定期限：不指定时取"最近更新的任意窗口"汇总，暂停判定会随哪个窗口刚结算而跳变
+            summary = BacktestService(self.db).get_summary(
+                scope="overall",
+                code=None,
+                eval_window_days=self._label_window_days(),
+            )
         except Exception as exc:
-            logger.debug("[LearningLoop] 读取校准归因失败，保持启用: %s", exc)
+            logger.debug("[LearningLoop] 读取校准归因失败，校准仅记录: %s", exc)
             summary = None
 
         if summary:
@@ -478,22 +619,64 @@ class AnalysisCalibrationService:
                     has_position=known_has_pos,
                 )
 
-        if not helping:
-            profile.paused = True
+        pre_calibration = {
+            "signal": original_signal,
+            "advice": profile.original_advice,
+            "score": profile.original_score,
+            "trend": profile.original_trend,
+        }
+        candidate = {
+            "signal": suggested_signal,
+            "advice": target_advice,
+            "score_adjustment": int(profile.score_adjustment or 0),
+            "would_change": bool(profile.applied and profile.suggested_signal),
+        }
+        blocked_by = self._calibration_blockers(
+            result,
+            original_signal=original_signal,
+            suggested_signal=suggested_signal,
+            existing_advice=existing_advice,
+        )
+        apply_enabled = self.apply_enabled
+
+        def _record_only(note: str) -> Any:
             profile.applied = False
-            profile.reason = (
-                f"{profile.reason} 校准整体未跑赢原始判断，已暂停（仅记录影子建议）。"
-            ).strip()
-            cal_payload = profile.to_dict()
-            cal_payload["suggested_advice"] = target_advice
-            result.calibration_info = cal_payload
+            profile.reason = f"{profile.reason} {note}".strip()
+            payload = profile.to_dict()
+            payload.update({
+                "suggested_advice": target_advice,
+                "record_only": True,
+                "apply_enabled": apply_enabled,
+                "blocked_by": blocked_by,
+                "pre_calibration": pre_calibration,
+                "candidate": candidate,
+                "final": dict(pre_calibration),
+            })
+            result.calibration_info = payload
             return result
 
+        if not apply_enabled:
+            # 方向与分数改动一律只记录（含升级和降级），影子建议照常进入双轨回测
+            return _record_only("校准仅记录、不生效（ANALYSIS_CALIBRATION_APPLY_ENABLED=false）。")
+        if blocked_by:
+            return _record_only("校准不得覆盖风控/止损/数据质量限制（" + "、".join(blocked_by) + "），仅记录。")
+        if not helping:
+            profile.paused = True
+            return _record_only("校准整体未跑赢原始判断，已暂停（仅记录影子建议）。")
+
         cal_payload = profile.to_dict()
-        cal_payload["suggested_advice"] = target_advice
+        cal_payload.update({
+            "suggested_advice": target_advice,
+            "record_only": False,
+            "apply_enabled": True,
+            "blocked_by": [],
+            "pre_calibration": pre_calibration,
+            "candidate": candidate,
+        })
         result.calibration_info = cal_payload
 
         if not profile.applied or not profile.suggested_signal:
+            cal_payload["final"] = dict(pre_calibration)
             return result
 
         updated_score = int(getattr(result, "sentiment_score", 50) or 50) + int(profile.score_adjustment or 0)
@@ -535,19 +718,96 @@ class AnalysisCalibrationService:
         if profile.reason:
             note = f"{note} {profile.reason}"
 
+        direction_changed = suggested_signal != original_signal
         existing_summary = str(getattr(result, "analysis_summary", "") or "").strip()
-        result.analysis_summary = f"{existing_summary} {note}".strip() if existing_summary else note
+        if direction_changed and existing_summary:
+            # 方向变了：模型原文里的"买入/卖出"理由只能作为标注过的对照，不能和校准结论混在一句里
+            result.analysis_summary = f"{note} 校准前原始分析：{existing_summary}"
+        else:
+            result.analysis_summary = f"{existing_summary} {note}".strip() if existing_summary else note
 
         existing_warning = str(getattr(result, "risk_warning", "") or "").strip()
-        if suggested_signal != original_signal:
+        if direction_changed:
             warning_note = f"系统已根据历史回测表现，将本次信号从 {original_signal} 调整为 {suggested_signal}。"
             result.risk_warning = f"{existing_warning} {warning_note}".strip() if existing_warning else warning_note
 
+        original_buy_reason = str(getattr(result, "buy_reason", "") or "").strip()
+        if direction_changed and original_buy_reason:
+            # "操作理由"是按原方向写的，正文改为校准说明，原文进 original_view
+            result.buy_reason = (
+                f"回测校准：原判断{profile.original_advice or original_signal}已调整为{target_advice}，"
+                "原操作理由已失效（见校准前原始分析）"
+            )
+
         dashboard = getattr(result, "dashboard", None)
         if isinstance(dashboard, dict):
-            dashboard["learning_calibration"] = profile.to_dict()
+            calibration_payload = profile.to_dict()
+            if direction_changed:
+                calibration_payload["original_view"] = _rebuild_dashboard_for_calibrated_signal(
+                    dashboard,
+                    original_signal=original_signal,
+                    original_advice=profile.original_advice,
+                    original_trend=profile.original_trend,
+                    original_score=profile.original_score,
+                    calibrated_signal=suggested_signal,
+                    calibrated_advice=target_advice,
+                    hold_bias=hold_bias,
+                )
+                if original_buy_reason:
+                    calibration_payload["original_view"]["buy_reason"] = original_buy_reason
+            dashboard["learning_calibration"] = calibration_payload
 
-        return normalize_analysis_result_signals(result, has_position=known_has_pos)
+        normalized = normalize_analysis_result_signals(result, has_position=known_has_pos)
+        if isinstance(getattr(normalized, "calibration_info", None), dict):
+            normalized.calibration_info["final"] = {
+                "signal": normalized.decision_type,
+                "advice": normalized.operation_advice,
+                "score": normalized.sentiment_score,
+                "trend": normalized.trend_prediction,
+            }
+        return normalized
+
+    @property
+    def apply_enabled(self) -> bool:
+        """校准是否允许改写结论；默认关闭（只记录候选），需样本外证据后再开启。"""
+        return bool(getattr(self.config, "analysis_calibration_apply_enabled", False))
+
+    @staticmethod
+    def _calibration_blockers(
+        result: Any,
+        *,
+        original_signal: str,
+        suggested_signal: str,
+        existing_advice: str,
+    ) -> List[str]:
+        """Deterministic limits a calibration may never override (checked before any change)."""
+        if suggested_signal == original_signal:
+            return []
+        blockers: List[str] = []
+        dashboard = getattr(result, "dashboard", None)
+        dashboard = dashboard if isinstance(dashboard, dict) else {}
+        guard = dashboard.get("entry_guard")
+        if suggested_signal == "buy" and isinstance(guard, dict) and guard:
+            blockers.append(f"买入禁令:{guard.get('kind') or 'guard'}")
+        battle = dashboard.get("battle_plan") if isinstance(dashboard.get("battle_plan"), dict) else {}
+        plan = battle.get("trade_plan") if isinstance(battle.get("trade_plan"), dict) else {}
+        numeric_issues = [str(i) for i in (getattr(result, "numeric_issues", None) or [])]
+        if suggested_signal == "buy" and (
+            plan.get("plan_invalid")
+            or "target_order_invalid" in numeric_issues
+            or "trade_plan_order_invalid" in numeric_issues
+        ):
+            blockers.append("入场计划价位不合法")
+        try:
+            from src.core.signal_semantics import analysis_quality_issues
+
+            if analysis_quality_issues(result):
+                blockers.append("数据质量不合格")
+        except Exception:
+            pass
+        if original_signal == "sell" and any(k in str(existing_advice or "") for k in ("止损", "清仓")):
+            blockers.append("已确认的止损/清仓")
+        return blockers
 
     def _build_profile(
         self,
@@ -722,15 +982,13 @@ class AnalysisCalibrationService:
         if not self.model_enabled or self._small_model is None:
             return None
 
-        # 没有验证集就不能说明模型有泛化能力，直接不应用
-        if self._small_model.validation_accuracy is None:
-            return None
-
-        if (
-            self._small_model.validation_accuracy is not None
-            and self._small_model.validation_count >= 12
-            and self._small_model.baseline_accuracy is not None
-            and self._small_model.validation_accuracy < max(0.35, self._small_model.baseline_accuracy - 0.02)
+        # 样本外门槛：验证样本足够，且同时跑赢多数类基准与"不校准"的原始信号，否则模型不参与
+        if not self._model_passes_gate(
+            accuracy=self._small_model.validation_accuracy,
+            count=self._small_model.validation_count,
+            baseline=self._small_model.baseline_accuracy,
+            raw_accuracy=getattr(self._small_model, "raw_signal_accuracy", None),
+            min_count=12,
         ):
             return None
 
@@ -747,11 +1005,12 @@ class AnalysisCalibrationService:
         if prediction is None:
             return None
 
-        if (
-            prediction.validation_accuracy is not None
-            and prediction.validation_count >= 6
-            and prediction.baseline_accuracy is not None
-            and prediction.validation_accuracy < max(0.35, prediction.baseline_accuracy - 0.02)
+        if prediction.scope != "global" and not self._model_passes_gate(
+            accuracy=prediction.validation_accuracy,
+            count=prediction.validation_count,
+            baseline=prediction.baseline_accuracy,
+            raw_accuracy=getattr(prediction, "raw_signal_accuracy", None),
+            min_count=6,
         ):
             return None
 
@@ -796,6 +1055,24 @@ class AnalysisCalibrationService:
             "prediction_meta": prediction.to_dict(),
         }
 
+    @staticmethod
+    def _model_passes_gate(
+        *,
+        accuracy: Optional[float],
+        count: int,
+        baseline: Optional[float],
+        raw_accuracy: Optional[float],
+        min_count: int,
+    ) -> bool:
+        """Out-of-sample gate: enough validation rows, beats the majority class and the raw signal."""
+        if accuracy is None or baseline is None or int(count or 0) < min_count:
+            return False
+        if accuracy <= baseline:
+            return False
+        if raw_accuracy is not None and accuracy <= raw_accuracy:
+            return False
+        return True
+
     def _build_training_samples(self, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         # 按信号日排序：批量重跑回测后 evaluated_at 会全部相同，
         # 用它排序会让"时间切分"退化成随机切分。
@@ -807,24 +1084,12 @@ class AnalysisCalibrationService:
             ),
         )
 
-        # 横截面中位数作为"市场基准"的替代：同一信号日、同一时段（盘前[T..T+9] vs 盘后[T+1..T+10]）所有标的的收益中位数。
-        # 用它做超额收益标签，可以抵掉大盘涨跌，避免牛市里几乎全是 buy，也避免盘前/盘后错位一天互相污染基准。
-        returns_by_cohort: Dict[Tuple[str, bool], List[float]] = {}
-        for row in ordered_rows:
-            day = str(row.get("analysis_date") or "")
-            ret = row.get("stock_return_pct")
-            if day and ret is not None:
-                cohort_key = (day, bool(row.get("is_premarket")))
-                returns_by_cohort.setdefault(cohort_key, []).append(float(ret))
-        median_by_date: Dict[Any, float] = {
-            cohort_key: _median(values)
-            for cohort_key, values in returns_by_cohort.items()
-            if len(values) >= 3
-        }
-
+        # 动作标签只看这只股票自己扣费后的绝对收益：同组有几只股票、它们涨跌多少都不影响它的标签。
+        # （旧口径在同组 ≥3 只时才减横截面中位数，加入一只股票就能让 −3% 从 sell 变成 buy。）
+        # 相对表现与下行风险单独记录，不直接当作交易动作。
         samples: List[Dict[str, Any]] = []
         for row in ordered_rows:
-            label = self._derive_learning_label(row, median_by_date=median_by_date)
+            label = self._derive_learning_label(row)
             if label not in {"buy", "hold", "sell"}:
                 continue
             features = self._extract_model_features(
@@ -848,9 +1113,35 @@ class AnalysisCalibrationService:
                     ).strip().lower(),
                     "analysis_date": str(row.get("analysis_date") or ""),
                     "window_days": int(row.get("window_days") or 0),
+                    "label_end_date": row.get("label_end_date"),
+                    # 校准前原始信号：验证时与模型比较"不校准"的准确率
+                    "raw_signal": str(row.get("raw_signal") or row.get("signal") or "hold"),
+                    "net_return_pct": self._net_return_pct(row),
+                    "label_relative": self._derive_relative_label(row),
+                    "excess_return_pct": row.get("excess_return_pct"),
+                    "mae_pct": row.get("mae_pct"),
                 }
             )
         return samples
+
+    def _label_window_days(self) -> int:
+        """Single horizon used for learning labels and the lift guard (= primary backtest window)."""
+        raw = getattr(self.config, "backtest_eval_window_days", 10)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            value = 10
+        return value if value > 0 else 10
+
+    @staticmethod
+    def _label_cohort_key(row: Dict[str, Any]) -> Tuple[Any, ...]:
+        market = str(row.get("market") or get_market_for_stock(str(row.get("code") or "")) or "cn").strip().lower()
+        return (
+            market,
+            str(row.get("analysis_date") or ""),
+            bool(row.get("is_premarket")),
+            int(row.get("window_days") or 0),
+        )
 
     def _derive_learning_label(
         self,
@@ -858,30 +1149,55 @@ class AnalysisCalibrationService:
         *,
         median_by_date: Optional[Dict[Any, float]] = None,
     ) -> Optional[str]:
-        """标签用**超额收益**（个股收益 − 同日同时段横截面中位数）。
+        """动作标签：窗口内**扣除往返成本后的绝对收益**，超过 ±band 为 buy/sell，其余 hold。
 
-        直接用绝对收益会在趋势市里把绝大多数样本判成 buy，
-        基线准确率被抬高、模型学不到任何东西。
+        标签只由这只股票自己的结果决定，不随同组样本数量变化。趋势市里 buy 会偏多，
+        这由模型门槛（必须跑赢多数类基准和原始信号）兜住，而不是改写标签。
+        ``median_by_date`` 仅为兼容旧调用保留，不再使用。
         """
-        stock_return_pct = row.get("stock_return_pct")
-        if stock_return_pct is not None:
-            excess = float(stock_return_pct)
-            if median_by_date:
-                day = str(row.get("analysis_date") or "")
-                benchmark = median_by_date.get((day, bool(row.get("is_premarket"))))
-                if benchmark is None:
-                    benchmark = median_by_date.get(day)
-                if benchmark is not None:
-                    excess -= float(benchmark)
-            if excess >= self.learning_label_band_pct:
+        net = self._net_return_pct(row)
+        if net is not None:
+            if net >= self.learning_label_band_pct:
                 return "buy"
-            if excess <= -self.learning_label_band_pct:
+            if net <= -self.learning_label_band_pct:
                 return "sell"
             return "hold"
 
         if row.get("direction_correct") is True:
             return str(row.get("signal") or "hold")
         return None
+
+    def _round_trip_cost_pct(self) -> float:
+        total_bps = 0.0
+        for name in ("backtest_commission_bps", "backtest_slippage_bps"):
+            raw = getattr(self.config, name, None)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+                total_bps += float(raw)
+        return 2.0 * total_bps / 100.0
+
+    def _net_return_pct(self, row: Dict[str, Any]) -> Optional[float]:
+        raw = row.get("stock_return_pct")
+        if raw is None:
+            return None
+        try:
+            return float(raw) - self._round_trip_cost_pct()
+        except (TypeError, ValueError):
+            return None
+
+    def _derive_relative_label(self, row: Dict[str, Any]) -> str:
+        """相对同时刻基准的表现（outperform / inline / underperform）；基准缺失为 unknown。"""
+        excess = row.get("excess_return_pct")
+        if excess is None:
+            return "unknown"
+        try:
+            value = float(excess)
+        except (TypeError, ValueError):
+            return "unknown"
+        if value >= self.learning_label_band_pct:
+            return "outperform"
+        if value <= -self.learning_label_band_pct:
+            return "underperform"
+        return "inline"
 
     @staticmethod
     def _to_float(value: Any, default: float = 0.0) -> float:
@@ -1237,7 +1553,10 @@ class AnalysisCalibrationService:
         insufficient — the caller falls back to heuristic/ML calibration.
         """
         try:
-            summary = BacktestService(self.db).get_strategy_summary(strategy_id)
+            # 与学习标签同一期限；不指定时会取"最近更新的任意窗口"汇总
+            summary = BacktestService(self.db).get_strategy_summary(
+                strategy_id, eval_window_days=self._label_window_days()
+            )
         except Exception as exc:
             logger.warning("[LearningLoop] 获取策略回测画像失败(strategy_id=%s): %s", strategy_id, exc)
             return None
@@ -1395,6 +1714,7 @@ class AnalysisCalibrationService:
 
         history_limit = int(getattr(self.config, "analysis_learning_history_limit", _DEFAULT_HISTORY_LIMIT))
         engine_version = self._learning_engine_version()
+        label_window = self._label_window_days()
         with self.db.get_session() as session:
             pairs = session.execute(
                 select(BacktestResult, AnalysisHistory)
@@ -1405,8 +1725,16 @@ class AnalysisCalibrationService:
                     # （long 结果按期末涨跌、现金收益记 0、缺口不成交），
                     # 和新口径混在一起训练会学到互相矛盾的映射。
                     BacktestResult.engine_version == engine_version,
+                    # 固定一个主期限做标签：1 日下跌和 10 日上涨混在一起，
+                    # 同一条分析的标签会随"哪个窗口后结算"而变化
+                    BacktestResult.eval_window_days == label_window,
                 )
-                .order_by(desc(BacktestResult.evaluated_at))
+                # 按信号日与分析时间排序，而不是结算时间：结果不随回测运行顺序变化
+                .order_by(
+                    desc(BacktestResult.analysis_date),
+                    desc(AnalysisHistory.created_at),
+                    desc(AnalysisHistory.id),
+                )
                 .limit(history_limit)
             ).all()
 
@@ -1443,7 +1771,7 @@ class AnalysisCalibrationService:
                 continue
 
             # 同一天同一只股票重复分析多次，收益完全相同，不是独立样本。
-            # pairs 按 evaluated_at 倒序，保留最新一条。
+            # pairs 按信号日、分析时间倒序，保留最新一条分析。
             signal_day = (
                 backtest_row.analysis_date.isoformat()
                 if getattr(backtest_row, "analysis_date", None)
@@ -1480,6 +1808,8 @@ class AnalysisCalibrationService:
                     "direction_expected": backtest_row.direction_expected,
                     "simulated_return_pct": backtest_row.simulated_return_pct,
                     "stock_return_pct": backtest_row.stock_return_pct,
+                    "excess_return_pct": getattr(backtest_row, "excess_return_pct", None),
+                    "mae_pct": getattr(backtest_row, "mae_pct", None),
                     # 训练集必须按“信号日”排序：批量重跑回测后 evaluated_at
                     # 全都是同一时刻，用它排序会把时间切分变成随机切分。
                     "analysis_date": (
@@ -1488,6 +1818,12 @@ class AnalysisCalibrationService:
                         else None
                     ),
                     "window_days": int(backtest_row.eval_window_days or 0),
+                    # 标签实际可得的日期：窗口最后一根 K 线（个股缺行时晚于按日历推算的日期）
+                    "label_end_date": (
+                        backtest_row.window_end_date.isoformat()
+                        if getattr(backtest_row, "window_end_date", None)
+                        else None
+                    ),
                     "evaluated_at_ts": backtest_row.evaluated_at.timestamp() if backtest_row.evaluated_at else 0.0,
                     "is_premarket": bool(is_premarket),
                     "context_payload": context_payload,

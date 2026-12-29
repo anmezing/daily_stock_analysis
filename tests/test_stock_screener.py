@@ -387,6 +387,59 @@ class StockScreenerTest(unittest.TestCase):
         self.assertGreater(result["samples"], 0)
         self.assertIn("hit_rate_10d", result)
 
+    def test_screen_backtest_requests_spy_benchmark(self) -> None:
+        requested = []
+
+        def history(symbols):
+            requested.extend(symbols)
+            return _history(symbols)
+
+        service = StockScreenerService(
+            themes_service=_Themes(),
+            candidate_provider=_candidates,
+            history_provider=history,
+            fundamental_provider=lambda symbols: {},
+            cache_ttl_seconds=0,
+        )
+        result = service.screen(top_n=3, backtest=True)
+        self.assertIn("SPY", requested)
+        self.assertNotEqual((result["validation"] or {}).get("reason"), "基准 SPY 历史不足")
+
+    def test_failed_validation_reason_is_rendered(self) -> None:
+        result = self._service().screen(top_n=3)
+        result["validation"] = {"status": "insufficient", "reason": "基准 SPY 历史不足"}
+        markdown = StockScreenerService.render_markdown(result, top_n=3)
+        self.assertIn("未完成：基准 SPY 历史不足", markdown)
+
+    def test_walk_forward_validation_aligns_by_date(self) -> None:
+        """上市较晚的标的（序列更短）不能按数组下标与 SPY 对齐。"""
+        service = self._service()
+        days = 120
+        all_dates = [f"2025-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(days)]
+
+        def dated(series, offset=0):
+            payload = {key: values[offset:] for key, values in series.items()}
+            payload["dates"] = all_dates[offset:]
+            return payload
+
+        flat = _series(slope=0.0)
+        late = _series(slope=0.0015)
+        history = {
+            "SPY": dated(flat),
+            "XLK": dated(_series(slope=0.0005)),
+            "XLF": dated(_series(slope=0.0005)),
+            "XLV": dated(_series(slope=0.0005)),
+            # 晚上市 10 天：数组比 SPY 短 10 条
+            "AAA": dated(late, offset=10),
+        }
+        candidates = [Candidate("AAA", "Alpha Tech", "XLK", "科技", 1)]
+        aligned = service._walk_forward_validation(
+            candidates=candidates, history=history, top_n=1, risk_on=True, min_score=0
+        )
+        self.assertEqual(aligned["status"], "ok")
+        # AAA 每日 +0.15%，SPY 持平：10 日超额约 +1.51%，与上市早晚无关
+        self.assertAlmostEqual(aligned["avg_excess_10d"], round((1.0015 ** 10 - 1) * 100, 2), places=1)
+
     def test_overextended_low_volume_pick_is_deferred_to_challengers(self) -> None:
         def _ext_candidates(etf: str, name: str, rank: int):
             if etf != "XLK":

@@ -143,6 +143,28 @@ class ScreenerPoolTest(unittest.TestCase):
             self.assertTrue(pool["items"]["PANW"]["today_selected"])
             self.assertEqual(pool["items"]["SKHY"]["stage"], "dropped")
 
+    def test_alternate_day_picks_are_not_consecutive(self) -> None:
+        """隔一个交易日入选 5 次，不能算"连续 5 天"并升到 trigger。"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = ScreenerPoolService(path=str(Path(temp_dir) / "pool.json"))
+            days = ["2025-03-03", "2025-03-05", "2025-03-07", "2025-03-11", "2025-03-13"]
+            for day in days:
+                item = service.update(_result(["AAA"]), today=day)["items"]["AAA"]
+            self.assertEqual(item["consecutive_days"], 1)
+            self.assertNotIn(item["stage"], ("ready", "trigger"))
+            self.assertFalse(service.build_notification(service.load()))
+
+    def test_same_day_rerun_keeps_one_history_entry_per_day(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = ScreenerPoolService(path=str(Path(temp_dir) / "pool.json"))
+            service.update(_result(["AAA"], scores={"AAA": 70}), today="2025-03-03")
+            service.update(_result(["AAA"], scores={"AAA": 75}), today="2025-03-04")
+            item = service.update(_result(["AAA"], scores={"AAA": 78}), today="2025-03-04")["items"]["AAA"]
+            self.assertEqual(item["score_history"], [70.0, 78.0])
+            self.assertEqual(len(item["sector_rank_history"]), 2)
+            self.assertEqual(len(item["fundamental_history"]), 2)
+            self.assertEqual(item["consecutive_days"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

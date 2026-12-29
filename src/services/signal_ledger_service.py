@@ -88,6 +88,15 @@ def _opt_float(value: Any) -> Optional[float]:
         return None
 
 
+def _opt_int(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _clip(value: Any, limit: int) -> Optional[str]:
     if value is None:
         return None
@@ -116,6 +125,14 @@ def build_row(event: Dict[str, Any]) -> Dict[str, Any]:
         if isinstance(level_origin, dict):
             origin = str(level_origin.get(_ENTRY_LEVEL_ORIGIN_KEY[kind]) or "unknown")
     symbol = str(event.get("symbol") or "")
+    details = event.get("details")
+    dispatched = event.get("dispatched_at_ts")
+    triggered = event.get("ledger_triggered_at")
+    if isinstance(dispatched, (int, float)) and not isinstance(dispatched, bool) and isinstance(triggered, datetime):
+        # 推送耗时：本轮哨兵时刻 -> 发送调用结束（含新闻检索与模型诊断的等待），供回测统计推送延迟
+        trig_ts = triggered.timestamp() if triggered.tzinfo else triggered.replace(tzinfo=timezone.utc).timestamp()
+        details = dict(details or {})
+        details["dispatch_latency_s"] = round(max(0.0, float(dispatched) - trig_ts), 2)
     return {
         "triggered_at_utc": _to_utc_naive(event.get("ledger_triggered_at")),
         "trading_day": _clip(event.get("ledger_trading_day"), 10),
@@ -124,7 +141,7 @@ def build_row(event: Dict[str, Any]) -> Dict[str, Any]:
         "sub_kind": _clip(event.get("sub_kind"), 32),
         "price": _opt_float(event.get("price")),
         "message": str(event.get("message") or ""),
-        "details_json": _dumps(event.get("details")),
+        "details_json": _dumps(details),
         "watch_before_json": _dumps(watch),
         "trail_before_json": _dumps(event.get("ledger_trail_before")),
         "trigger_level_origin": _clip(origin, 16),
@@ -132,6 +149,9 @@ def build_row(event: Dict[str, Any]) -> Dict[str, Any]:
         "buttons_mode": _clip(event.get("buttons_mode"), 32),
         "sent_with_keyboard": _opt_bool(event.get("sent_with_keyboard")),
         "sent_broadcast": _opt_bool(event.get("sent_broadcast")),
+        "event_id": _clip(event.get("event_id"), 16),
+        "attempt": _opt_int(event.get("attempt")),
+        "record_only": bool(event.get("record_only")),
     }
 
 

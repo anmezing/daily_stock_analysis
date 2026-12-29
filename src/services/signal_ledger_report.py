@@ -28,6 +28,7 @@ _NY = ZoneInfo("America/New_York")
 _INTRADAY_KINDS = {
     "breakout_buy", "pullback_buy", "knife_intercept", "intraday_emergency",
     "hard_stop", "trailing_profit_exit", "take_profit_1", "trailing_stop_up", "breakeven_guard",
+    "breakout_confirm", "breakout_failed", "stop_touch", "stop_unverified", "risk_recap",
 }
 
 DATA_CAVEATS = (
@@ -272,7 +273,18 @@ def build_alert_records(conn, *, since: date, until: date, symbol: Optional[str]
         query = query.where(SentinelAlertLog.symbol.in_(_code_variants(symbol)))
     rows = conn.execute(query.order_by(SentinelAlertLog.id)).scalars().all()
     records: List[Dict[str, Any]] = []
+    # 同一事件的多次发送尝试（失败后重试）合并为一条，避免把一次信号算成多次
+    by_event: Dict[str, Dict[str, Any]] = {}
     for row in rows:
+        event_id = getattr(row, "event_id", None)
+        if event_id and event_id in by_event:
+            merged = by_event[event_id]
+            merged["attempts"] += 1
+            merged["last_time"] = _et(row.triggered_at_utc)
+            label = _sent_label(row.sent_with_keyboard, row.sent_broadcast)
+            if row.sent_with_keyboard or row.sent_broadcast:
+                merged["sent"] = f"{label}（第 {merged['attempts']} 次尝试，末次 {merged['last_time']}）"
+            continue
         details = _loads(row.details_json)
         stop, target = _f(details.get("shown_stop")), _f(details.get("shown_target"))
         try:
@@ -328,10 +340,22 @@ def build_alert_records(conn, *, since: date, until: date, symbol: Optional[str]
             "shown_target": target,
             "level_origin": row.trigger_level_origin,
             "link": link,
-            "sent": _sent_label(row.sent_with_keyboard, row.sent_broadcast),
-            "headline": _first_line(row.message),
+            "sent": (
+                "仅记录，未推送（候选）"
+                if getattr(row, "record_only", None)
+                else _sent_label(row.sent_with_keyboard, row.sent_broadcast)
+            ),
+            "headline": _first_line(row.message) or (
+                f"（未推送候选：{details.get('rejected_reason') or details.get('reward_risk') or row.sub_kind or ''}）"
+                if getattr(row, "record_only", None) else ""
+            ),
             "facts": lines,
+            "event_id": event_id,
+            "attempts": 1,
+            "record_only": bool(getattr(row, "record_only", None)),
         })
+        if event_id:
+            by_event[event_id] = records[-1]
     return records
 
 

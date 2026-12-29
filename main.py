@@ -776,33 +776,38 @@ def _build_recent_backtest_panel_lines(escape_fn: Any) -> List[str]:
         )
 
         cutoff_day = (datetime.now() - timedelta(days=21)).date()
-        with get_db().get_session() as session:
-            rows = list(
-                session.execute(
-                    select(BacktestResult)
-                    .where(
-                        and_(
-                            BacktestResult.eval_status == "completed",
-                            BacktestResult.engine_version == effective_engine_version,
-                            BacktestResult.analysis_date >= cutoff_day,
-                        )
-                    )
-                    .order_by(
-                        BacktestResult.eval_window_days.asc(),
-                        desc(BacktestResult.analysis_date),
-                        desc(BacktestResult.evaluated_at),
-                    )
-                    .limit(120)
-                ).scalars().all()
-            )
-        if not rows:
-            return []
+        # 只用一个期限，与 Web 汇总、周报同口径：优先主回测窗口，没有已结算样本时退到最短的已结算窗口
+        primary_win = int(getattr(cfg_now, "backtest_eval_window_days", 10) or 10)
 
-        # Lock to a single horizon (prefer 1-day verification when available, else shortest completed horizon)
-        one_day = [r for r in rows if int(getattr(r, "eval_window_days", 0) or 0) == 1]
-        target_win = 1 if one_day else int(getattr(rows[0], "eval_window_days", 1) or 1)
-        pool = one_day if one_day else [r for r in rows if int(getattr(r, "eval_window_days", 0) or 0) == target_win]
+        def _query(window: Optional[int]) -> List[Any]:
+            conditions = [
+                BacktestResult.eval_status == "completed",
+                BacktestResult.engine_version == effective_engine_version,
+                BacktestResult.analysis_date >= cutoff_day,
+            ]
+            if window is not None:
+                conditions.append(BacktestResult.eval_window_days == window)
+            with get_db().get_session() as session:
+                return list(
+                    session.execute(
+                        select(BacktestResult)
+                        .where(and_(*conditions))
+                        .order_by(
+                            BacktestResult.eval_window_days.asc(),
+                            desc(BacktestResult.analysis_date),
+                            desc(BacktestResult.evaluated_at),
+                        )
+                        .limit(120)
+                    ).scalars().all()
+                )
+
+        # 与 Web 汇总、周报同一缺省期限规则：只用主窗口，没有样本时如实说明，不换别的窗口
+        rows = _query(primary_win)
+        target_win = primary_win
         window_label = "1日次日验证" if target_win == 1 else f"{target_win}日窗口"
+        if not rows:
+            return [f"\n📈 *AI信号{window_label}*：近3周暂无已结算样本"]
+        pool = rows
 
         deduped: List[Any] = []
         seen_ids: set = set()
@@ -817,19 +822,10 @@ def _build_recent_backtest_panel_lines(escape_fn: Any) -> List[str]:
         if not deduped:
             return []
 
-        dir_rows = [r for r in deduped if r.direction_correct is not None]
-        long_rows = [
-            r for r in deduped
-            if (r.position_recommendation or "") == "long" and r.simulated_return_pct is not None
-        ]
-        bits = [f"近3周已验 {len(deduped)} 笔"]
-        if dir_rows:
-            acc = round(sum(1 for r in dir_rows if r.direction_correct is True) / len(dir_rows) * 100.0, 1)
-            bits.append(f"方向准确 *{acc}%*")
-        if long_rows:
-            wins = sum(1 for r in long_rows if float(r.simulated_return_pct or 0.0) > 0)
-            wr = round(wins / len(long_rows) * 100.0, 1)
-            bits.append(f"做多胜率 *{wr}%*")
+        # 正收益率、区间胜率、方向命中率分别给出分母，口径见 BacktestEngine.signal_scoreboard
+        board = BacktestEngine.signal_scoreboard(deduped)
+        headline = BacktestEngine.format_scoreboard(board)
+        bits = [f"近3周已验 {len(deduped)} 笔"] + ([headline] if headline else [])
 
         out = [f"\n📈 *AI信号{window_label}*：{'｜'.join(bits)}"]
         latest_day = deduped[0].analysis_date
@@ -944,6 +940,19 @@ def _maybe_send_telegram_quick_panel(
             if degraded_count > 0
             else f"共 {len(ordered_syms)} 只"
         )
+        # 哨兵实际轮询的是"美股自选 + 美股持仓"（见 IntradaySentinelService.check_once）。
+        # 只做了分析、既不在自选也没持仓的标的不会被盯盘，面板必须写明，不能笼统说"已就绪"。
+        from src.core.signal_semantics import analysis_quality_issues
+
+        polled_syms = {
+            canonical_stock_code(c)
+            for c in (getattr(config, "stock_list", None) or [])
+            if c and get_market_for_stock(c) == "us"
+        } | set(held_us_syms)
+        polled_count = sum(1 for s in ordered_syms if s in polled_syms)
+        if polled_count != len(ordered_syms):
+            count_badge = f"{count_badge}｜盘中轮询 {polled_count} 只"
+        sentinel_enabled = bool(getattr(config, "intraday_sentinel_enabled", False))
 
         keyboard: List[List[Dict[str, str]]] = [
             [
@@ -953,6 +962,8 @@ def _maybe_send_telegram_quick_panel(
             ]
         ]
         lines = [f"🎯 *今日美股盘中自动盯盘单已就绪（{count_badge}）*（点击按钮可随时同步你的成交记录）："]
+        if not sentinel_enabled:
+            lines.append("⚠️ 盘中哨兵未开启（INTRADAY_SENTINEL_ENABLED），以下点位不会被自动盯盘")
         stock_rows_added = 0
 
         for sym in ordered_syms:
@@ -997,6 +1008,10 @@ def _maybe_send_telegram_quick_panel(
                             stock_rows_added += 1
             else:
                 status_txt = safe_advice if is_ok else "⚠️ 本轮AI未完成（盘中按规则盯盘，可点重分析）"
+                if is_ok and analysis_quality_issues(r):
+                    status_txt += "｜⚠️ 分析降级，未挂入场点位"
+                if sym not in polled_syms:
+                    status_txt += "｜⚠️ 不在自选，盘中不轮询"
                 lines.append(f"• {safe_sym}（空仓观察）：{status_txt}")
                 if stock_rows_added < _MAX_QUICK_PANEL_BUTTON_ROWS and ":" not in sym:
                     buy_cb = f"pos:askbuy:{sym}"

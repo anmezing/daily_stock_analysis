@@ -17,7 +17,7 @@ import uuid
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace as dataclass_replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from threading import Lock
 from typing import List, Dict, Any, Optional, Tuple
 
@@ -221,10 +221,95 @@ class StockAnalysisPipeline:
                     info.get("source_scope"),
                     info.get("samples"),
                 )
-            return calibrated
         except Exception as e:
             logger.warning(f"{stock_name}({code}) 应用回测校准失败: {e}")
+            calibrated = result
+        return self._apply_decision_layer(
+            calibrated, stock_name=stock_name, code=code, context_snapshot=context_snapshot
+        )
+
+    def _apply_decision_layer(
+        self,
+        result: Optional[AnalysisResult],
+        *,
+        stock_name: str,
+        code: str,
+        context_snapshot: Optional[Dict[str, Any]] = None,
+    ) -> Optional[AnalysisResult]:
+        """Final check after calibration (normal and Agent paths share it).
+
+        ``DECISION_ENGINE=legacy`` (default): the v2 decision is only recorded in
+        ``dashboard.decision_v2`` as a shadow for offline A/B comparison.
+        ``v2``: the v2 action replaces the legacy one and the report / plan follow.
+        """
+        if result is None or not getattr(result, "success", True):
             return result
+        try:
+            from src.analyzer import _extract_known_has_position
+            from src.core.decision_engine import ENGINE_V2, apply_decision, decision_engine_mode, evaluate_decision
+
+            has_pos = _extract_known_has_position(context_snapshot)
+            record = evaluate_decision(result, context_snapshot, has_position=has_pos, config=self.config)
+            mode = decision_engine_mode(self.config)
+            if mode == ENGINE_V2:
+                before = getattr(result, "decision_type", None)
+                result = apply_decision(result, record, has_position=has_pos)
+                if before != getattr(result, "decision_type", None):
+                    logger.info("%s(%s) 决策层 v2: %s -> %s（%s）", stock_name, code, before,
+                                result.decision_type, "；".join(record.get("reasons") or []))
+            else:
+                if not isinstance(result.dashboard, dict):
+                    result.dashboard = {}
+                result.dashboard["decision_v2"] = dict(record, applied=False)
+            if isinstance(result.dashboard, dict):
+                from src.core.decision_prompt import prompt_version
+
+                result.dashboard["decision_meta"] = {
+                    "prompt_version": prompt_version(self.config),
+                    "decision_engine": mode,
+                    # 普通链快照包在 enhanced_context 里；Agent 链保存的是扁平的 initial_context
+                    "chain": "normal" if isinstance((context_snapshot or {}).get("enhanced_context"), dict) else "agent",
+                    "calibration_apply_enabled": getattr(self.config, "analysis_calibration_apply_enabled", False) is True,
+                }
+        except Exception as e:
+            logger.warning(f"{stock_name}({code}) 决策层检查失败（保持原结论）: {e}")
+        return result
+
+    # 收盘后多久的日线才算"已结算"（美股 SIP 日线约在收盘后 15 分钟内定稿）
+    _DAILY_SETTLE_MINUTES = 15
+
+    def _today_bar_written_before_close(self, code: str, market: Optional[str], today: date) -> bool:
+        """True when today's stored bar was written before today's close (+settle buffer).
+
+        Such a row is a partial intraday bar (from a backtest fill, agent prefetch or an
+        older version); after the close it must not satisfy the resume check.
+        """
+        try:
+            from zoneinfo import ZoneInfo
+            from src.core.trading_calendar import MARKET_TIMEZONE, _MARKET_HOURS
+
+            if not market or get_market_session(market) not in ("post_market", "closed"):
+                return False
+            if get_market_today(market) != today:
+                return False
+            getter = getattr(self.db, "get_daily_updated_at", None)
+            if getter is None:
+                return False
+            written_at = getter(code, today)
+            if not isinstance(written_at, datetime):
+                return False
+            close_hours = float(_MARKET_HOURS[market]["close_end"])
+            tz = ZoneInfo(MARKET_TIMEZONE[market])
+            close_local = datetime.combine(today, datetime.min.time(), tzinfo=tz) + timedelta(
+                hours=close_hours, minutes=self._DAILY_SETTLE_MINUTES
+            )
+            # updated_at 是服务器本地无时区时间
+            close_server = close_local.astimezone().replace(tzinfo=None)
+            written_naive = written_at.replace(tzinfo=None) if written_at.tzinfo else written_at
+            return written_naive < close_server
+        except Exception as exc:
+            logger.debug("[%s] 今日日线写入时间校验跳过: %s", code, exc)
+            return False
 
     def fetch_and_save_stock_data(
         self, 
@@ -260,9 +345,13 @@ class StockAnalysisPipeline:
             # 这里改为“按股票所属市场本地日期”判断，降低美股/港股跨时区误判。
             
             # 断点续传检查：如果今日数据已存在，跳过
+            # 例外：这根日线写入于今天收盘前（旁路补数/旧版本写入的半截 K 线），收盘后必须重新获取
             if not force_refresh and self.db.has_today_data(code, today):
-                logger.info(f"{stock_name}({code}) 今日数据已存在，跳过获取（断点续传）")
-                return True, None
+                if self._today_bar_written_before_close(code, market, today):
+                    logger.info(f"{stock_name}({code}) 今日日线写入于收盘前，收盘后重新获取完整日线")
+                else:
+                    logger.info(f"{stock_name}({code}) 今日数据已存在，跳过获取（断点续传）")
+                    return True, None
 
             # 从数据源获取数据（拉取足够天数以支持 MA200 + 历史分析窗口）
             logger.info(f"{stock_name}({code}) 开始从数据源获取数据...")
@@ -274,20 +363,8 @@ class StockAnalysisPipeline:
             # 盘前/盘中拉取的日线可能带有一根当日尚未收盘的半截 K 线（仅几分钟/几小时成交量）。
             # 绝不将未收盘半截日线提前写入 stock_daily，否则收盘后 16:20 ET 的 has_today_data
             # 会误以为今日完整日线已落库而跳过刷新（盘中实时 K 线已在内存由 _augment_historical_with_realtime 动态合成）。
-            if (
-                isinstance(df, pd.DataFrame)
-                and "date" in df.columns
-                and get_market_session(market) in ("pre_market", "trading")
-            ):
-                try:
-                    settled_only = df[pd.to_datetime(df["date"]).dt.date < today]
-                    if not settled_only.empty:
-                        df = settled_only.reset_index(drop=True)
-                except Exception:
-                    pass
-
-            # 保存到数据库
-            saved_count = self.db.save_daily_data(df, code, source_name)
+            # 过滤统一放在 save_daily_data(settled_only=True)，回测补数 / Agent 预取 / 基准下载共用同一规则。
+            saved_count = self.db.save_daily_data(df, code, source_name, settled_only=True)
             logger.info(f"{stock_name}({code}) 数据保存成功（来源: {source_name}，新增 {saved_count} 条）")
 
             return True, None
@@ -1440,7 +1517,7 @@ class StockAnalysisPipeline:
         try:
             df, source = self.fetcher_manager.get_daily_data(code, days=min_days)
             if df is not None and not df.empty:
-                self.db.save_daily_data(df, code, source)
+                self.db.save_daily_data(df, code, source, settled_only=True)
                 logger.info("[%s] Prefetched %d rows of history for agent (source: %s)", code, len(df), source)
         except Exception as e:
             logger.warning("[%s] Agent history prefetch failed: %s", code, e)
@@ -1474,15 +1551,31 @@ class StockAnalysisPipeline:
         context = context if isinstance(context, dict) else {}
         regime = market_regime if isinstance(market_regime, dict) else {}
         today = context.get("today") if isinstance(context.get("today"), dict) else {}
+        # 序列 = 历史（不含最新一根）+ 最新已入库日线；按日期去重，不再用"价格是否相同"判断重复
+        series = list(context.get("history") or [])
+        if today.get("close") is not None and (not series or str(series[-1].get("date")) != str(today.get("date"))):
+            series.append(today)
         close = getattr(realtime_quote, "price", None) if realtime_quote else None
+        live_date = str(series[-1].get("date")) if series and series[-1].get("date") else None
         if close is None:
             close = today.get("close")
+        else:
+            # 实时价属于哪个交易日：盘中/盘后为当日；盘前、休市时它就是最近一个交易日的价格（更新而非追加）
+            try:
+                from src.core.trading_calendar import get_market_session, get_market_today
+
+                market = get_market_for_stock(context.get("code", "")) or ""
+                if market and get_market_session(market) in ("trading", "post_market"):
+                    live_date = get_market_today(market).isoformat()
+            except Exception:
+                pass
         return compute_relative_strength(
-            context.get("history") or [],
+            series,
             close,
             benchmark=str(regime.get("code") or ("SPY" if (get_market_for_stock(context.get("code", "")) == "us") else "benchmark")),
             benchmark_return_20d=regime.get("return_20d"),
             benchmark_return_60d=regime.get("return_60d"),
+            current_date=live_date,
         )
 
     def _build_trade_plan_reference(
@@ -1709,6 +1802,24 @@ class StockAnalysisPipeline:
                                 has_position=known_has_pos,
                             )
                     apply_trade_plan_fallback(result, trade_plan_reference)
+                    # 与普通分析链同口径核对价格/均线是否照抄输入（不一致会被回测与盯盘挂载排除）
+                    from src.analyzer import validate_result_numbers
+
+                    numeric_issues = validate_result_numbers(
+                        result,
+                        {
+                            "today": agent_analysis_context.get("today") or {},
+                            "trend_analysis": initial_context.get("trend_result") or {},
+                            "realtime": initial_context.get("realtime_quote") or {},
+                            "extended_session": extended_session or {},
+                        },
+                    )
+                    result.numeric_issues = numeric_issues
+                    result.numeric_consistency = not any(
+                        issue.startswith("price_mismatch") for issue in numeric_issues
+                    )
+                    if numeric_issues:
+                        logger.warning("[数值校验] Agent %s(%s) 发现异常: %s", stock_name, code, numeric_issues)
             # Agent weak integrity: placeholder fill only, no LLM retry
             # 只有拿到模型结论时才做完整性补全：失败结果本来就不入库，
             # 再补一遍占位只会让日志出现"必填字段缺失"的假象。
@@ -2113,6 +2224,18 @@ class StockAnalysisPipeline:
         news_response: Any = None,
     ) -> None:
         if market != "us" or result is None or not getattr(result, "success", False):
+            return
+        # 回测会排除的降级结果（截断 / 文本兜底 / 价格与输入不一致）不能挂出新的入场点位：
+        # 否则发出去的买点无法事后评估。跳过挂载后，持仓仍由哨兵按规则自动生成的保护单盯着。
+        from src.core.signal_semantics import analysis_quality_issues
+
+        quality_issues = analysis_quality_issues(result)
+        if quality_issues:
+            logger.warning(
+                "[%s] 分析结果未通过质量校验（%s），不挂载盘中盯盘入场点位",
+                code,
+                ",".join(quality_issues),
+            )
             return
         try:
             from src.services.intraday_sentinel_service import get_intraday_sentinel

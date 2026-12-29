@@ -172,6 +172,44 @@ class PortfolioService:
             raise PortfolioConflictError(str(exc)) from exc
         return {"id": row.id}
 
+    def record_trades_atomic(self, trades: List[Dict[str, Any]]) -> List[int]:
+        """Record several trades in one transaction (all or nothing), same validation as ``record_trade``."""
+        rows: List[Dict[str, Any]] = []
+        for trade in trades:
+            account = self._require_active_account(trade["account_id"])
+            side_norm = (trade.get("side") or "").strip().lower()
+            if side_norm not in VALID_SIDES:
+                raise ValueError("side must be buy or sell")
+            quantity, price = float(trade["quantity"]), float(trade["price"])
+            if quantity <= 0 or price <= 0:
+                raise ValueError("quantity and price must be > 0")
+            fee, tax = float(trade.get("fee") or 0.0), float(trade.get("tax") or 0.0)
+            if fee < 0 or tax < 0:
+                raise ValueError("fee and tax must be >= 0")
+            market_norm = self._normalize_market(trade.get("market") or account.market)
+            symbol_norm = canonical_stock_code(trade["symbol"])
+            if not symbol_norm:
+                raise ValueError("symbol is required")
+            rows.append({
+                "account_id": trade["account_id"],
+                "trade_uid": (trade.get("trade_uid") or "").strip() or None,
+                "symbol": symbol_norm,
+                "market": market_norm,
+                "currency": self._normalize_currency(trade.get("currency") or self._default_currency_for_market(market_norm)),
+                "trade_date": trade["trade_date"],
+                "side": side_norm,
+                "quantity": quantity,
+                "price": price,
+                "fee": fee,
+                "tax": tax,
+                "note": (trade.get("note") or "").strip() or None,
+                "dedup_hash": (trade.get("dedup_hash") or "").strip() or None,
+            })
+        try:
+            return self.repo.add_trades_atomic(rows)
+        except (DuplicateTradeUidError, DuplicateTradeDedupHashError) as exc:
+            raise PortfolioConflictError(str(exc)) from exc
+
     def record_cash_ledger(
         self,
         *,

@@ -164,6 +164,35 @@ class ReportDatabaseTest(unittest.TestCase):
                 conn.execute(text("CREATE TABLE should_fail (x INTEGER)"))
             self.assertIn("readonly", str(ctx.exception).lower())
 
+    def test_retries_of_one_event_are_one_record_and_candidates_are_marked(self) -> None:
+        """盘中复核 21/25：失败后重试成功是同一事件的两次尝试，报表只算一条；只记录的候选单独标注。"""
+        db = DatabaseManager.get_instance()
+        with db.get_session() as s:
+            for minute, ok, attempt in ((0, False, 1), (5, True, 2)):
+                s.add(SentinelAlertLog(
+                    triggered_at_utc=datetime(2026, 12, 19, 16, minute), trading_day="2026-12-19", symbol="AMD",
+                    kind="breakout_buy", price=101.0, message="🟢 *【盘中突破买点触发】* AMD",
+                    details_json=json.dumps({"shown_stop": 98.0, "shown_target": 108.0}),
+                    sent_with_keyboard=ok, sent_broadcast=False, event_id="ev000001", attempt=attempt,
+                    record_only=False,
+                ))
+            s.add(SentinelAlertLog(
+                triggered_at_utc=datetime(2026, 12, 19, 16, 10), trading_day="2026-12-19", symbol="AMD",
+                kind="pullback_buy", sub_kind="rejected_reward_risk", price=99.0, message="",
+                details_json=json.dumps({"record_only": True, "reward_risk": 0.4}),
+                event_id="ev000002", attempt=1, record_only=True,
+            ))
+            s.commit()
+        DatabaseManager.reset_instance()
+        with Session(self._engine()) as session:
+            recs = report.build_alert_records(session, since=date(2026, 12, 19), until=date(2026, 12, 19),
+                                              symbol="AMD", days=1)
+        self.assertEqual([r["kind"] for r in recs], ["breakout_buy", "pullback_buy/rejected_reward_risk"])
+        self.assertEqual(recs[0]["attempts"], 2)
+        self.assertIn("第 2 次尝试", recs[0]["sent"])
+        self.assertTrue(recs[1]["record_only"])
+        self.assertIn("仅记录", recs[1]["sent"])
+
     def test_alert_records(self) -> None:
         with Session(self._engine()) as session:
             recs = report.build_alert_records(session, since=date(2026, 12, 18), until=date(2026, 12, 18),

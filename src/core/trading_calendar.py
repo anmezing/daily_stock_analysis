@@ -130,6 +130,43 @@ def has_exchange_calendar() -> bool:
     return _XCALS_AVAILABLE
 
 
+_US_REGULAR_CLOSE_MINUTE = 16 * 60
+_US_CLOSE_CACHE: dict = {}
+
+
+def get_us_regular_close_minute(check_date: date) -> int:
+    """Regular-session close of ``check_date`` as minutes after midnight ET.
+
+    Early-close days (e.g. the day after Thanksgiving) return 13:00 = 780.
+    Without exchange-calendars, or for non-sessions, returns 16:00 = 960.
+    """
+    if not _XCALS_AVAILABLE:
+        return _US_REGULAR_CLOSE_MINUTE
+    key = check_date.isoformat()
+    cached = _US_CLOSE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    minute = _US_REGULAR_CLOSE_MINUTE
+    try:
+        import pandas as pd
+        from zoneinfo import ZoneInfo
+
+        cal = xcals.get_calendar("XNYS")
+        session = pd.Timestamp(check_date)
+        if cal.is_session(session):
+            close_ts = cal.session_close(session)
+            if close_ts.tzinfo is None:
+                close_ts = close_ts.tz_localize("UTC")
+            close_et = close_ts.tz_convert(ZoneInfo("America/New_York"))
+            minute = int(close_et.hour) * 60 + int(close_et.minute)
+    except Exception as exc:
+        logger.debug("get_us_regular_close_minute fallback 16:00: %s", exc)
+    if len(_US_CLOSE_CACHE) > 512:
+        _US_CLOSE_CACHE.clear()
+    _US_CLOSE_CACHE[key] = minute
+    return minute
+
+
 def count_trading_sessions(start: date, end: date, market: str = "us") -> int:
     """Count trading sessions in ``(start, end]`` for the given market.
 

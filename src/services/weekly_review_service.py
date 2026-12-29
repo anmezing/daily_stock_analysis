@@ -220,35 +220,25 @@ class WeeklyReviewService:
                     )
                     .all()
                 )
+                # 只取一个期限：过去按每条分析挑"主窗口或最长已结算窗口"，同一张表混着 1/5/10 日结果
+                # 与 Web 汇总、Telegram 面板同一缺省期限：只用主窗口，没有样本时保留"积累中"提示
+                target_window = pref_window
                 by_hist: Dict[Any, Any] = {}
                 for r in all_rows:
-                    key = r.analysis_history_id or r.id
-                    prev = by_hist.get(key)
-                    if prev is None:
-                        by_hist[key] = r
-                    elif r.eval_window_days == pref_window and prev.eval_window_days != pref_window:
-                        by_hist[key] = r
-                    elif prev.eval_window_days != pref_window and (r.eval_window_days or 0) > (prev.eval_window_days or 0):
-                        by_hist[key] = r
+                    if target_window is None or int(r.eval_window_days or 0) != target_window:
+                        continue
+                    by_hist.setdefault(r.analysis_history_id or r.id, r)
                 rows = list(by_hist.values())
                 if rows:
                     total = len(rows)
-                    dir_scored = [r for r in rows if r.direction_correct is not None]
-                    dir_hits = sum(1 for r in dir_scored if r.direction_correct is True)
-                    dir_acc = round(dir_hits / len(dir_scored) * 100.0, 1) if dir_scored else None
-                    long_rows = [r for r in rows if (r.position_recommendation or "") == "long" and r.simulated_return_pct is not None]
+                    board = BacktestEngine.signal_scoreboard(rows)
+                    headline = BacktestEngine.format_scoreboard(board, window_days=target_window) or "方向待结算"
                     excess_vals = [float(r.excess_return_pct) for r in rows if r.excess_return_pct is not None]
                     avg_excess = round(sum(excess_vals) / len(excess_vals), 2) if excess_vals else None
-                    dir_txt = f"方向准确率：*{dir_acc}%*" if dir_acc is not None else "方向待结算"
-                    long_txt = ""
-                    if long_rows:
-                        wins = sum(1 for r in long_rows if float(r.simulated_return_pct or 0.0) > 0)
-                        win_rate = round(wins / len(long_rows) * 100.0, 1)
-                        long_txt = f"｜做多胜率 *{win_rate}%*（{wins}/{len(long_rows)}）"
                     ex_txt = f"｜平均跑赢基准 *{avg_excess:+.2f}%*" if avg_excess is not None else ""
                     bt_line = (
                         f"\n3️⃣ *近期AI信号回测（近3周已结算 {total} 笔独立信号）*：\n"
-                        f"• {dir_txt}{long_txt}{ex_txt}"
+                        f"• {headline}{ex_txt}"
                     )
         except Exception as exc:
             logger.debug("[WeeklyReview] Backtest summary skipped: %s", exc)

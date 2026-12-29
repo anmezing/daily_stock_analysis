@@ -140,3 +140,43 @@ class PortfolioBacktestTestCase(unittest.TestCase):
 
         self.assertEqual(len(result.trades), 1)
         self.assertEqual(result.trades[0]["code"], "AAPL")
+
+    def _bar(self, day, price):
+        return SimpleNamespace(date=day, open=price, high=price, low=price, close=price)
+
+    def test_later_sell_supersedes_stale_buy_on_same_open(self) -> None:
+        """前一日收盘后买入 + 次日盘前卖出都指向次日开盘：旧买单不能在卖出之后开仓。"""
+        from src.services.portfolio_backtest_service import _Signal
+
+        days = _business_days(date(2025, 3, 3), 3)
+        service = PortfolioBacktestService(self.db, config=SimpleNamespace())
+        service._load_signals = lambda cfg: [
+            _Signal("AAA", days[0], "buy", 85),
+            _Signal("AAA", days[1], "sell", 20, is_premarket=True),
+        ]
+        service._load_bars = lambda *args: {"AAA": {day: self._bar(day, 100.0) for day in days}}
+        cfg = PortfolioBacktestConfig(start_date=days[0], end_date=days[-1], slippage_bps=0.0)
+        with patch.object(service.benchmark, "return_pct", return_value=None):
+            result = service.run(cfg)
+        self.assertEqual(result.trades, [])
+
+    def test_halted_position_is_marked_at_last_close_not_cost(self) -> None:
+        from src.services.portfolio_backtest_service import _Signal
+
+        days = _business_days(date(2025, 3, 3), 6)
+        service = PortfolioBacktestService(self.db, config=SimpleNamespace())
+        service._load_signals = lambda cfg: [_Signal("AAA", days[0], "buy", 85)]
+        prices = {days[0]: 100.0, days[1]: 100.0, days[2]: 80.0}
+        aaa = {day: self._bar(day, price) for day, price in prices.items()}  # 之后停牌、无日线
+        other = {day: self._bar(day, 50.0) for day in days}
+        service._load_bars = lambda *args: {"AAA": aaa, "ZZZ": other}
+        cfg = PortfolioBacktestConfig(
+            start_date=days[0], end_date=days[-1], max_positions=1, holding_days=10, slippage_bps=0.0
+        )
+        with patch.object(service.benchmark, "return_pct", return_value=None):
+            result = service.run(cfg)
+        halted_equity = [row["equity"] for row in result.equity_curve if row["date"] > days[2].isoformat()]
+        self.assertTrue(halted_equity)
+        self.assertTrue(all(abs(value - 80_000.0) < 1e-6 for value in halted_equity), halted_equity)
+        self.assertGreater(result.metrics["missing_price_marks"], 0)
+        self.assertLess(result.metrics["max_drawdown_pct"], -19.0)

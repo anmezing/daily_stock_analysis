@@ -15,6 +15,11 @@ import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
+
+_ISOLATED_ENV: dict = {}
+
 
 def _isolate_test_environment() -> None:
     """Point config at an empty env file and a throwaway SQLite database."""
@@ -34,9 +39,26 @@ def _isolate_test_environment() -> None:
     os.environ.setdefault("DATABASE_PATH", str(workdir / "dsa_test.db"))
     # 测试不应真的访问新闻源；需要测 RSS 的用例自行显式开启
     os.environ.setdefault("NEWS_RSS_ENABLED", "false")
+    # 5 分钟K线归档写到临时目录，避免替身时钟下的夹具写进仓库 data/
+    os.environ.setdefault("INTRADAY_BAR_ARCHIVE_DIR", str(workdir / "intraday_bars"))
+    # 未显式传路径的哨兵实例默认写 data/.intraday_watch_state.json：测试改写到临时目录，不覆盖真实盯盘状态
+    os.environ.setdefault("INTRADAY_WATCH_STATE_PATH", str(workdir / "intraday_watch_state.json"))
+    for key in ("ENV_FILE", "DATABASE_URL", "DATABASE_PATH", "NEWS_RSS_ENABLED",
+                "INTRADAY_BAR_ARCHIVE_DIR", "INTRADAY_WATCH_STATE_PATH"):
+        _ISOLATED_ENV[key] = os.environ[key]
 
 
 _isolate_test_environment()
+
+
+@pytest.fixture(autouse=True)
+def _restore_isolated_env():
+    """Some tests pop DATABASE_PATH / ENV_FILE in tearDown; later tests would then fall back to
+    ``data/stock_analysis.db`` or the developer's ``.env`` (possibly a remote database).
+    Put the throwaway values back before each test; a test that sets its own value keeps it."""
+    for key, value in _ISOLATED_ENV.items():
+        os.environ.setdefault(key, value)
+    yield
 
 
 if "fake_useragent" not in sys.modules:

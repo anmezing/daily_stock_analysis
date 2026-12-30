@@ -18,6 +18,10 @@ Retries of one event (same ``event_id``) count once. Record-only candidates
 (``record_only=true``) are evaluated in their own group so a filter can be judged
 against the trades it skipped.
 
+Pullback diagnostics use the stage recorded at trigger time. Each archive is
+replayed independently through the recorded completed candle only. Revisions
+are possible and the archive filename cannot establish the original bar feed.
+
 Run: ``python -m src.services.intraday_signal_backtest --since 2026-12-01 [--until ...] [--format md|json]``
 """
 
@@ -53,6 +57,7 @@ class Bar:
     high: float
     low: float
     close: float
+    volume: Optional[float] = None
 
 
 def _session_close(day: date) -> datetime:
@@ -76,18 +81,28 @@ def load_bars(archive_dir: str, day: date, symbol: str) -> List[Bar]:
     several sources the one with more distinct regular-session start times wins
     (post-market rows do not count); sources are never mixed.
     """
+    _, bars = _execution_bars(_load_bar_sources(archive_dir, day, symbol))
+    return bars
+
+
+def _execution_bars(sources: Dict[str, List[Bar]]) -> Tuple[Optional[str], List[Bar]]:
+    return max(sources.items(), key=lambda pair: len(pair[1]), default=(None, []))
+
+
+def _load_bar_sources(archive_dir: str, day: date, symbol: str) -> Dict[str, List[Bar]]:
+    """Keep the individual archives for replay without changing the execution source rule."""
     day_dir = os.path.join(archive_dir, day.isoformat())
     if not os.path.isdir(day_dir):
-        return []
+        return {}
     open_at = datetime(day.year, day.month, day.day, 9, 30, tzinfo=_NY)
     close_at = _session_close(day)
-    best: List[Bar] = []
+    sources: Dict[str, List[Bar]] = {}
     prefix = f"{symbol.upper()}."
     for name in sorted(os.listdir(day_dir)):
         if not (name.upper().startswith(prefix) and name.endswith(".csv")):
             continue
         by_start: Dict[datetime, Bar] = {}
-        with open(os.path.join(day_dir, name), encoding="utf-8") as handle:
+        with open(os.path.join(day_dir, name), encoding="utf-8-sig") as handle:
             for rec in csv.DictReader(handle):
                 try:
                     start = datetime.strptime(rec["ts_et"], "%Y-%m-%d %H:%M").replace(tzinfo=_NY)
@@ -98,11 +113,9 @@ def load_bars(archive_dir: str, day: date, symbol: str) -> List[Bar]:
                     continue
                 if start < open_at or start + BAR_MINUTES > close_at:
                     continue
-                by_start[start] = Bar(start, *vals)  # 同一时刻后出现的行覆盖先前的行
-        rows = sorted(by_start.values(), key=lambda b: b.start)
-        if len(rows) > len(best):
-            best = rows
-    return best
+                by_start[start] = Bar(start, *vals, volume=_f(rec.get("volume")))  # 同时刻保留最后一行
+        sources[name[len(prefix):-4]] = sorted(by_start.values(), key=lambda b: b.start)
+    return sources
 
 
 def _f(value: Any) -> Optional[float]:
@@ -356,6 +369,8 @@ def collect_events(rows: Iterable[Any]) -> List[Dict[str, Any]]:
         details = {}
         try:
             details = json.loads(getattr(row, "details_json", None) or "{}") or {}
+            if not isinstance(details, dict):
+                details = {}
         except (TypeError, ValueError):
             details = {}
         delivered = bool(getattr(row, "sent_with_keyboard", None) or getattr(row, "sent_broadcast", None))
@@ -391,12 +406,107 @@ def _role(kind: str, row: Any, details: Dict[str, Any], delivered: bool) -> str:
     return "executed" if delivered else "undelivered"
 
 
+_OHLC = ("open", "high", "low", "close")
+
+
+def _v1(value: Any) -> Dict[str, Any]:
+    return value if isinstance(value, dict) and type(value.get("version")) is int and value["version"] == 1 else {}
+
+
+def _valid_ohlc(prices: Dict[str, Any]) -> bool:
+    return (
+        all(type(prices.get(k)) in (float, int) and math.isfinite(prices[k]) and prices[k] > 0 for k in _OHLC)
+        and prices["low"] <= min(prices["open"], prices["close"])
+        and max(prices["open"], prices["close"]) <= prices["high"]
+    )
+
+
+def _replay_bar(bars: Sequence[Bar], start: datetime, original: Dict[str, Any]) -> Dict[str, Any]:
+    """Compare the exact completed bar. Never substitute a nearby bar or pass later rows to the parser."""
+    prefix = [b for b in bars if b.start <= start]
+    if not prefix or prefix[-1].start != start:
+        return {"status": "unverifiable", "reason": "missing_bar"}
+    last = prefix[-1]
+    prices = {key: getattr(last, key) for key in _OHLC}
+    if not _valid_ohlc(prices):
+        return {"status": "unverifiable", "reason": "invalid_ohlc", "ohlc": prices}
+    check = {
+        "status": "unverifiable", "ohlc": prices,
+        "ohlc_match": all(math.isclose(prices[k], original[k], rel_tol=0, abs_tol=1e-8) for k in _OHLC),
+    }
+    # Two-bar reversals depend on the preceding candle. A gap must not silently
+    # turn a more distant bar into that candle.
+    if (start.hour, start.minute) != (9, 30) and (len(prefix) < 2 or prefix[-2].start != start - BAR_MINUTES):
+        return dict(check, reason="missing_previous_bar")
+    if len(prefix) >= 2 and not _valid_ohlc(vars(prefix[-2])):
+        return dict(check, reason="invalid_previous_bar")
+    try:
+        import pandas as pd
+        from src.core.us_intraday_metrics import analyze_us_intraday_bars
+
+        frame = pd.DataFrame(
+            [(b.open, b.high, b.low, b.close, b.volume) for b in prefix],
+            columns=["Open", "High", "Low", "Close", "Volume"],
+            index=pd.DatetimeIndex([b.start for b in prefix]),
+        )
+        parsed = analyze_us_intraday_bars(frame, now_et=start + BAR_MINUTES)
+        pattern = parsed.get("last_bar_pattern_5m")
+        if not pattern or parsed.get("regular_last_time_et") != original["start_et"]:
+            return dict(check, reason="missing_pattern")
+        check.update(pattern=pattern, pattern_match=pattern == original["pattern"],
+                     bullish_reversal=parsed.get("last_bar_bullish_reversal"),
+                     volume_ratio=parsed.get("last_bar_vol_ratio_5m"))
+        check["status"] = "match" if check["pattern_match"] and check["ohlc_match"] else "mismatch"
+        return check
+    except Exception:
+        # A diagnostic parser failure must never drop the original simulated trade.
+        return dict(check, reason="replay_failed")
+
+
+def _check_pullback(evidence: Dict[str, Any], day: Optional[date], triggered: Optional[datetime],
+                    sources: Dict[str, List[Bar]]) -> Dict[str, Any]:
+    unknown = {"status": "unverifiable", "by_source": {}}
+    bar = evidence.get("bar")
+    if not isinstance(bar, dict) or not isinstance(bar.get("pattern"), str) or not bar["pattern"]:
+        return dict(unknown, reason="missing_evidence")
+    if not day or not isinstance(triggered, datetime):
+        return dict(unknown, reason="missing_time")
+    tail = evidence.get("tail")
+    if isinstance(tail, dict) and tail.get("partial") is True and tail.get("start_et") == bar.get("start_et"):
+        return dict(unknown, reason="partial_bar")
+    try:
+        if not _valid_ohlc(bar):
+            return dict(unknown, reason="missing_ohlc")
+        start = datetime.strptime(f"{day} {bar.get('start_et')}", "%Y-%m-%d %H:%M").replace(tzinfo=_NY)
+        stamp = evidence.get("asof_et")
+        if not isinstance(stamp, str):
+            return dict(unknown, reason="missing_asof")
+        asof = datetime.fromisoformat(f"{day}T{stamp}" if stamp[2:3] == ":" else stamp)
+        asof = asof.astimezone(_NY) if asof.tzinfo else asof.replace(tzinfo=_NY)
+        decision = triggered if triggered.tzinfo else triggered.replace(tzinfo=timezone.utc)
+        if asof.date() != day or evidence.get("session_date") not in (None, day.isoformat()):
+            return dict(unknown, reason="session_mismatch")
+        if start.minute % 5 or start + BAR_MINUTES > min(asof, decision):
+            return dict(unknown, reason="not_completed")
+        if asof > decision:
+            return dict(unknown, reason="snapshot_after_decision")
+    except (TypeError, ValueError, OverflowError):
+        return dict(unknown, reason="invalid_evidence")
+    if not sources:
+        return dict(unknown, reason="missing_archive")
+    checks = {name: _replay_bar(bars, start, bar) for name, bars in sources.items()}
+    if all(item["status"] == "unverifiable" for item in checks.values()):
+        return dict(unknown, reason="no_comparable_bar", by_source=checks)
+    return {"status": "checked", "by_source": checks}
+
+
 def backtest_events(events: Sequence[Dict[str, Any]], *, archive_dir: str, cost: float) -> List[Dict[str, Any]]:
     results: List[Dict[str, Any]] = []
-    bar_cache: Dict[Tuple[str, date], List[Bar]] = {}
+    bar_cache: Dict[Tuple[str, date], Dict[str, List[Bar]]] = {}
     for ev in events:
         row = ev["delivered_row"] or ev["row"]
-        details = ev["delivered_details"] or ev["details"]
+        # Empty details on a delivered retry cannot inherit timing or levels from a failed attempt.
+        details = ev["delivered_details"] if ev["delivered"] else ev["details"]
         kind = str(getattr(row, "kind", "") or "")
         symbol = str(getattr(row, "symbol", "") or "")
         # 对照组：原触价未确认、之后才收在触发位上方的“重新突破”系统不给买点，按假设入场单列，
@@ -430,17 +540,30 @@ def backtest_events(events: Sequence[Dict[str, Any]], *, archive_dir: str, cost:
             day = date.fromisoformat(base["day"])
         except ValueError:
             day = alert_at.date() if alert_at else None
+        missing_levels = entry_like and (_f(details.get("shown_stop")) is None or _f(details.get("shown_target")) is None)
+        sources = {}
+        if day and alert_at and (not missing_levels or kind == "pullback_buy"):
+            cache_key = (symbol, day)
+            if cache_key not in bar_cache:
+                bar_cache[cache_key] = _load_bar_sources(archive_dir, day, symbol)
+            sources = bar_cache[cache_key]
+        source, bars = _execution_bars(sources)
+        if kind == "pullback_buy":
+            evidence = _v1(details.get("pullback_evidence"))
+            shadow = _v1(details.get("pullback_shadow"))
+            base.update(
+                setup=details.get("setup"), pullback_path=details.get("pullback_path"),
+                pullback_evidence=evidence or None, pullback_shadow=shadow or None,
+                pullback_check=_check_pullback(evidence, day, getattr(row, "triggered_at_utc", None), sources),
+                execution_archive_source=source if bars else None,
+            )
         if alert_at is None or day is None:
             results.append({**base, "status": "data_insufficient"})
             continue
-        if entry_like and (_f(details.get("shown_stop")) is None or _f(details.get("shown_target")) is None):
+        if missing_levels:
             # 缺少当时展示的止损或目标：无法按同样的价位评估，单列，不按"只看目标"去算
             results.append({**base, "status": "missing_levels"})
             continue
-        cache_key = (symbol, day)
-        if cache_key not in bar_cache:
-            bar_cache[cache_key] = load_bars(archive_dir, day, symbol)
-        bars = bar_cache[cache_key]
         if not bars:
             results.append({**base, "status": "data_insufficient"})
             continue
@@ -539,7 +662,78 @@ def summarize(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "latency_p95_s": round(latencies[min(len(latencies) - 1, int(len(latencies) * 0.95))], 2) if latencies else None,
         "duplicate_alert_rate_pct": _rate([n > 1 for n in per_day_kind.values()]),
     }
+    pullbacks = [r for r in results if r["kind"] == "pullback_buy"]
+    if pullbacks:
+        summary["_pullback_shadow"] = _summarize_pullbacks(pullbacks)
     return summary
+
+
+def _shadow_stage(row: Dict[str, Any]) -> str:
+    stage = _v1(row.get("pullback_shadow")).get("stage")
+    return stage if stage in ("observe", "candidate", "confirmed", "unknown") else "missing"
+
+
+def _shadow_net(row: Dict[str, Any]) -> Optional[float]:
+    if row.get("timing_uncertain") is not False or row.get("ambiguous"):
+        return None
+    if row.get("status") not in ("filled", "hypothetical"):
+        return None
+    net = _f(row.get("net_return_pct"))
+    return net if net is not None and math.isfinite(net) else None
+
+
+def _summarize_pullbacks(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Use recorded stages, never the later archive check, to partition existing trigger returns."""
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    delivered = 0
+    kept, skipped = [], []
+    for row in rows:
+        stage = _shadow_stage(row)
+        role = row.get("role")
+        groups.setdefault(f"{role}/{stage}", []).append(row)
+        if role != "executed" or not row.get("delivered"):
+            continue
+        delivered += 1
+        net = _shadow_net(row)
+        if stage in ("unknown", "missing") or net is None or row["status"] != "filled":
+            continue
+        (kept if stage == "confirmed" else skipped).append(net)
+
+    stats = {}
+    missing_inputs = ("missing_evidence", "missing_ohlc", "missing_asof", "invalid_evidence")
+    for label, items in sorted(groups.items()):
+        nets = [net for r in items if (net := _shadow_net(r)) is not None]
+        stats[label] = {
+            "events": len(items),
+            "evidence_missing": sum(
+                not _v1(r.get("pullback_evidence")) or (r.get("pullback_check") or {}).get("reason") in missing_inputs
+                for r in items
+            ),
+            "archive_checked": sum((r.get("pullback_check") or {}).get("status") == "checked" for r in items),
+            "timing_uncertain": sum(r.get("timing_uncertain") is not False for r in items),
+            "ambiguous": sum(bool(r.get("ambiguous")) for r in items),
+            "usable_returns": len(nets), "excluded_returns": len(items) - len(nets),
+            "avg_net_return_pct": _mean(nets), "win_rate_pct": _rate([n > 0 for n in nets]),
+        }
+    losses = [-n for n in skipped if n < 0]
+    gains = [n for n in skipped if n > 0]
+    compared = len(kept) + len(skipped)
+    return {
+        "scope": "仅回踩触发记录，按原入场时刻模拟，非延后成交策略回测。收益限时点可核验且无歧义的完整结果。"
+                 "仅保留 confirmed 的对照限可执行且已送达、阶段已知的样本，少亏和错失按等名义本金累加百分点。"
+                 "归档可修订，文件名不能证明逐根同源，归档量比仅按文件内成交量复算。归档核对不影响分组。",
+        "events": len(rows),
+        "stage_missing": sum(_shadow_stage(r) == "missing" for r in rows),
+        "stage_unknown": sum(_shadow_stage(r) == "unknown" for r in rows),
+        "by_role_stage": stats,
+        "delivered_confirmed_only": {
+            "delivered": delivered, "compared": compared, "excluded": delivered - compared,
+            "kept": len(kept), "skipped": len(skipped),
+            "baseline_avg_net_return_pct": _mean(kept + skipped), "kept_avg_net_return_pct": _mean(kept),
+            "losses_avoided": len(losses), "loss_avoided_pts": round(sum(losses), 3) if compared else None,
+            "wins_missed": len(gains), "gain_missed_pts": round(sum(gains), 3) if compared else None,
+        },
+    }
 
 
 def _group_stats(items: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
@@ -579,6 +773,54 @@ def _group_stats(items: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "early_exit_rate_pct": _rate([r["loss_avoided_pct"] < 0 for r in decided if r.get("loss_avoided_pct") is not None]),
         "recovered_above_level_rate_pct": _rate([bool(r["recovered_above_level"]) for r in decided if r.get("recovered_above_level") is not None]),
     }
+
+
+def _pullback_markdown(stats: Dict[str, Any], results: Sequence[Dict[str, Any]]) -> List[str]:
+    def cell(value: Any) -> str:
+        return str(value).replace("|", "\\|").replace("\n", " ") if value is not None else "—"
+
+    lines = [
+        "## 回踩影子对照", "", stats["scope"], "",
+        f"共 {stats['events']} 条，未记录有效阶段 {stats['stage_missing']} 条，明确为 unknown {stats['stage_unknown']} 条。",
+        "executed 为可执行且已送达，candidate 角色为仅记录的候选，其他角色均为假设交易。", "",
+        "| 角色/阶段 | 触发 | 缺证据 | 可核对归档 | 时点不确定 | 歧义 | 有效收益 | 排除收益 | 平均净收益% | 胜率% |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    columns = ("events", "evidence_missing", "archive_checked", "timing_uncertain", "ambiguous",
+               "usable_returns", "excluded_returns", "avg_net_return_pct", "win_rate_pct")
+    for label, group in stats["by_role_stage"].items():
+        lines.append(f"| {label} | " + " | ".join(cell(group[k]) for k in columns) + " |")
+    c = stats["delivered_confirmed_only"]
+    lines.extend([
+        "", f"已送达 {c['delivered']} 条，可对照 {c['compared']} 条，排除 {c['excluded']} 条。"
+        f"保留 {c['kept']} 条，跳过 {c['skipped']} 条，平均净收益从 {cell(c['baseline_avg_net_return_pct'])}% "
+        f"变为 {cell(c['kept_avg_net_return_pct'])}%。少亏 {c['losses_avoided']} 笔（{cell(c['loss_avoided_pts'])} 点），"
+        f"错失盈利 {c['wins_missed']} 笔（{cell(c['gain_missed_pts'])} 点）。", "",
+        "### 逐笔回踩", "",
+        "| 日期 | 标的 | 事件 | 角色/阶段 | 形态根 ET | 快照源/逐根源 | 原形态 | 单棒量比 | 归档核对 | 结果 | 净收益% |",
+        "|---|---|---|---|---|---|---|---:|---|---|---:|",
+    ])
+    for r in results:
+        if r["kind"] != "pullback_buy":
+            continue
+        evidence = r["pullback_evidence"] or {}
+        bar, volume = evidence.get("bar"), evidence.get("volume")
+        bar = bar if isinstance(bar, dict) else {}
+        ratio = volume.get("ratio") if isinstance(volume, dict) else None
+        check = r["pullback_check"]
+        comparisons = []
+        for source, item in check["by_source"].items():
+            if item["status"] == "unverifiable":
+                comparisons.append(f"{source} 不可核验 ({item['reason']})")
+            else:
+                comparisons.append(f"{source} {item['pattern']} 形态{'一致' if item['pattern_match'] else '不同'} "
+                                   f"OHLC{'一致' if item['ohlc_match'] else '不同'}")
+        values = [r["day"], r["symbol"], r["event_id"], f"{r['role']}/{_shadow_stage(r)}", bar.get("start_et"),
+                  f"{evidence.get('source') or '—'}/{bar.get('feed') or '—'}", bar.get("pattern"), ratio,
+                  " / ".join(comparisons) or f"不可核验 ({check.get('reason')})",
+                  "ambiguous" if r.get("ambiguous") else r["status"], r.get("net_return_pct")]
+        lines.append("| " + " | ".join(map(cell, values)) + " |")
+    return lines
 
 
 def run(argv: Optional[List[str]] = None) -> int:
@@ -624,6 +866,9 @@ def run(argv: Optional[List[str]] = None) -> int:
         lines = [f"# 盘中提醒分钟级回测 {since} ~ {until}", "",
                  f"> 单边成本 {cost * 10_000:.1f}bp；入场取提醒（含推送延迟）之后第一根K线开盘；同一根K线同时触及止损与目标记为歧义、不计胜负；缺K线不算对。", ""]
         for label, stats in summary.items():
+            if label == "_pullback_shadow":
+                lines.extend(_pullback_markdown(stats, results))
+                continue
             lines.append(f"## {label}")
             lines.extend(f"- {k}: {v}" for k, v in stats.items())
             lines.append("")

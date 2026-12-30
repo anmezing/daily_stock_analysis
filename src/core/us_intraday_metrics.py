@@ -322,6 +322,9 @@ def _same_time_rvol(
     cutoff_min: int,
     min_prior_days: int = 2,
     value_col: str = "Volume",
+    *,
+    basis: Optional[Dict[str, Any]] = None,
+    feed: Optional[str] = None,
 ) -> Optional[float]:
     if today_cum_vol <= 0 or cutoff_min < start_min:
         return None
@@ -343,15 +346,107 @@ def _same_time_rvol(
         return None
     ratio = today_cum_vol / avg_prior
     ratio = max(0.05, min(25.0, ratio))
+    if basis is not None:
+        # Only a successful calculation wins. SIP and IEX may have different cutoffs.
+        basis.update(
+            feed=feed, cutoff_et=f"{cutoff_min // 60:02d}:{cutoff_min % 60:02d}",
+            current=_safe_float(today_cum_vol), peers=[_safe_float(v) for v in prior_samples],
+        )
     return round(ratio, 2)
+
+
+def _pullback_bar(row: Optional[pd.Series], source: Optional[str]) -> Dict[str, Any]:
+    """Raw OHLCV from the selected row, before any candle-specific price fallbacks."""
+    feed = None
+    start = end = None
+    if row is not None:
+        start = row.name.strftime("%H:%M")
+        # Match the parser's five-minute bucket, including off-grid live ticks.
+        end = (row.name.floor("5min") + pd.Timedelta(minutes=5)).strftime("%H:%M")
+        tag = row.get("_is_sip")
+        if pd.notna(tag):
+            feed = "sip" if bool(tag) else "iex"
+        elif source == "yfinance":
+            feed = "yfinance"
+    bar = {
+        key.lower(): _safe_float(row.get(key)) if row is not None else None
+        for key in ("Open", "High", "Low", "Close", "Volume")
+    }
+    if row is not None and row.get("_volume_missing", False):
+        bar["volume"] = None
+    return dict(bar, start_et=start, end_et=end, feed=feed)
+
+
+def _pullback_evidence(
+    snap: Dict[str, Any], *, now_et: Optional[datetime], source: Optional[str],
+    candle: Optional[pd.Series], previous: Optional[pd.Series], previous2: Optional[pd.Series],
+    tail: pd.Series, volume_col: Optional[str], peers: List[Tuple[pd.Timestamp, float]],
+    rvol_basis: Dict[str, Any], ema20_raw: Optional[float], macd_raw: Optional[Dict[str, float]],
+) -> Dict[str, Any]:
+    """Freeze inputs used by this snapshot, without reselecting rows or recomputing signals."""
+    bar = _pullback_bar(candle, source)
+    body_ratio = None
+    o, h, low, c = (bar[k] for k in ("open", "high", "low", "close"))
+    if None not in (o, h, low, c) and h > low and low <= min(o, c) and max(o, c) <= h:
+        body_ratio = _safe_float(abs(c - o) / (h - low))
+    bar.update(
+        pattern=snap.get("last_bar_pattern_5m") if candle is not None else None,
+        clv=_safe_float(snap.get("last_bar_clv")) if candle is not None else None,
+        body_ratio=body_ratio,
+        bullish_reversal=snap.get("last_bar_bullish_reversal") if candle is not None else None,
+    )
+    current = bar["volume"] if volume_col == "Volume" else None
+    if volume_col == "_iex_vol" and candle is not None and not candle.get("_iex_vol_missing", False):
+        current = _safe_float(candle.get("_iex_vol"))
+    return {
+        "version": 1,
+        "source": source,
+        "session_date": snap.get("session_date"),
+        "asof_et": now_et.isoformat() if now_et is not None else None,
+        "bar": bar,
+        "prev_bar": _pullback_bar(previous, source) if previous is not None else None,
+        "prev2_bar": _pullback_bar(previous2, source) if previous2 is not None else None,
+        "tail": dict(_pullback_bar(tail, source), partial=snap.get("tail_bar_is_partial")),
+        "volume": {
+            "column": volume_col,
+            "feed": ("iex" if volume_col == "_iex_vol" else bar["feed"]) if volume_col else None,
+            "current": current,
+            "peers": [_safe_float(v) for _, v in peers],
+            "peer_starts_et": [ts.strftime("%H:%M") for ts, _ in peers],
+            "ratio": snap.get("last_bar_vol_ratio_5m"),
+        },
+        "indicators": {
+            "price": snap.get("regular_price"),
+            "vwap": _safe_float(snap.get("intraday_vwap")),
+            "above_vwap": snap.get("above_intraday_vwap"),
+            "rvol": snap.get("intraday_rvol"),
+            "rvol_basis": rvol_basis or None,
+            "ema20": _safe_float(snap.get("ema20_5m")),
+            "ema20_raw": _safe_float(ema20_raw),
+            "above_ema20": snap.get("above_ema20_5m"),
+            "macd_state": snap.get("macd_5m_state"),
+            "macd_dif": _safe_float(snap.get("macd_5m_dif")),
+            "macd_dea": _safe_float(snap.get("macd_5m_dea")),
+            "macd_hist": _safe_float(snap.get("macd_5m_hist")),
+            "macd_prev_hist": _safe_float(snap.get("macd_5m_prev_hist")),
+            "macd_raw": {k: _safe_float(v) for k, v in macd_raw.items()} if macd_raw else None,
+        },
+    }
 
 
 def analyze_us_intraday_bars(
     df_5m: Optional[pd.DataFrame],
     prev_regular_close: Optional[float] = None,
     now_et: Optional[datetime] = None,
+    *,
+    source: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Derive pre-market and regular-session metrics from 5m prepost bars."""
+    """Derive pre-market and regular-session metrics from 5m prepost bars.
+
+    Regular snapshots include best-effort pullback evidence. Its asof_et is the
+    cutoff used to classify bars, not the last trade or decision time. The optional
+    source labels the snapshot, while Alpaca feed identity comes from each row.
+    """
     if df_5m is None or getattr(df_5m, "empty", True):
         return {"status": "empty"}
 
@@ -454,7 +549,9 @@ def analyze_us_intraday_bars(
         else None
     )
 
-    def _compute_session_rvol(session_df: pd.DataFrame, total_vol: float, start_min: int) -> Optional[float]:
+    def _compute_session_rvol(
+        session_df: pd.DataFrame, total_vol: float, start_min: int, basis: Optional[Dict[str, Any]] = None,
+    ) -> Optional[float]:
         if session_df.empty:
             return None
         cutoff_min = int(session_df["_mod"].iloc[-1])
@@ -464,6 +561,7 @@ def analyze_us_intraday_bars(
                 today_cum_vol=total_vol,
                 start_min=start_min,
                 cutoff_min=cutoff_min,
+                basis=basis, feed="yfinance" if source == "yfinance" else None,
             )
         # Keep RVOL strictly apples-to-apples (SIP-vs-SIP or IEX-vs-IEX) so stitching a 2.5%-share
         # live IEX tail onto 100%-share consolidated SIP history never understates early-open RVOL.
@@ -480,6 +578,7 @@ def analyze_us_intraday_bars(
                 start_min=start_min,
                 cutoff_min=sip_cutoff,
                 value_col="Volume",
+                basis=basis, feed="sip",
             )
             if sip_rvol is not None:
                 return sip_rvol
@@ -491,6 +590,7 @@ def analyze_us_intraday_bars(
                 start_min=start_min,
                 cutoff_min=cutoff_min,
                 value_col="_iex_vol",
+                basis=basis, feed="iex",
             )
             if iex_rvol is not None:
                 return iex_rvol
@@ -503,6 +603,7 @@ def analyze_us_intraday_bars(
                 start_min=start_min,
                 cutoff_min=sip_cutoff,
                 value_col="Volume",
+                basis=basis, feed="sip",
             )
         return None
 
@@ -546,7 +647,8 @@ def analyze_us_intraday_bars(
         reg_vol = float(pd.to_numeric(reg_df["Volume"], errors="coerce").fillna(0.0).sum())
         reg_vwap = _compute_vwap(reg_df)
         reg_cutoff = int(reg_df["_mod"].iloc[-1])
-        reg_rvol = _compute_session_rvol(reg_df, reg_vol, _REG_OPEN_MIN)
+        rvol_basis: Dict[str, Any] = {}
+        reg_rvol = _compute_session_rvol(reg_df, reg_vol, _REG_OPEN_MIN, basis=rvol_basis)
         reg_change_pct = None
         if reg_price and resolved_prev_close and resolved_prev_close > 0:
             reg_change_pct = round((reg_price - resolved_prev_close) / resolved_prev_close * 100.0, 2)
@@ -556,7 +658,7 @@ def analyze_us_intraday_bars(
         orb_low = _safe_float(pd.to_numeric(orb_df["Low"], errors="coerce").min()) if not orb_df.empty else None
 
         last_row = reg_df.iloc[-1]
-        # Prefer the most recent COMPLETED 5m bar when the tail 5m bucket has <4m elapsed,
+        # Prefer the most recent COMPLETED 5m bar when the tail 5m bucket has <5m elapsed,
         # so opening 09:35:xx partial ticks (or duplicate live rows) cannot fake a confirmed 5m candle,
         # repaint MACD, or shift the 15-minute crash lookback window forward into a ~10-minute window.
         now_mod_for_reg: Optional[int] = None
@@ -719,6 +821,8 @@ def analyze_us_intraday_bars(
 
         # Local 5m bar volume ratio vs preceding completed bars (strictly feed-consistent: SIP-vs-SIP or IEX-vs-IEX)
         bar_vol_ratio_5m: Optional[float] = None
+        volume_col_used = None
+        peer_samples: List[Tuple[pd.Timestamp, float]] = []
         if len(completed_today_reg_df) >= 4:
             vol_col = "Volume"
             peer_df = completed_today_reg_df.iloc[:-1]
@@ -730,18 +834,19 @@ def analyze_us_intraday_bars(
                 else:
                     peer_df = peer_df.iloc[0:0]
             if not peer_df.empty and vol_col in peer_df.columns:
+                volume_col_used = vol_col
                 cur_bar_vol = _safe_float(candle_row.get(vol_col)) or 0.0
-                peer_vols = [
-                    float(v)
-                    for v in pd.to_numeric(peer_df[vol_col], errors="coerce").fillna(0.0).tolist()
-                    if v > 0
-                ][-5:]
+                values = pd.to_numeric(peer_df[vol_col], errors="coerce").fillna(0.0).tolist()
+                peer_samples = [(ts, float(v)) for ts, v in zip(peer_df.index, values) if v > 0][-5:]
+                peer_vols = [v for _, v in peer_samples]
                 if cur_bar_vol > 0 and len(peer_vols) >= 3:
                     avg_peer_vol = sum(peer_vols) / len(peer_vols)
                     if avg_peer_vol > 0:
                         bar_vol_ratio_5m = round(max(0.05, min(25.0, cur_bar_vol / avg_peer_vol)), 2)
 
         # Continuous Regular-Session 5m EMA20 & MACD(12, 26, 9) across prior regular days + today's completed bars
+        ema20_raw: Optional[float] = None
+        macd_raw: Optional[Dict[str, float]] = None
         ema20_5m: Optional[float] = None
         above_ema20_5m: Optional[bool] = None
         macd_5m_dif: Optional[float] = None
@@ -794,6 +899,11 @@ def analyze_us_intraday_bars(
                 hist_prev = float(hist_s.iloc[-2])
                 dif_2ago = float(dif_s.iloc[-3])
                 hist_2ago = float(hist_s.iloc[-3])
+                macd_raw = {
+                    "dif": dif_now, "dea": dea_now, "hist": hist_now,
+                    "prev_dif": dif_prev, "prev_dea": dea_prev, "prev_hist": hist_prev,
+                    "dif_2ago": dif_2ago, "hist_2ago": hist_2ago,
+                }
 
                 macd_5m_dif = round(dif_now, 4)
                 macd_5m_dea = round(dea_now, 4)
@@ -932,6 +1042,17 @@ def analyze_us_intraday_bars(
                 "regular_last_time_et": reg_df.index[-1].strftime("%H:%M"),
             }
         )
+        try:
+            # The legacy first-bucket fallback uses the live row. Never call it a completed candle.
+            payload["pullback_evidence"] = _pullback_evidence(
+                payload, now_et=now_et, source=source,
+                candle=candle_row if completed_regular_bars else None,
+                previous=prev_candle_row, previous2=prev2_candle_row, tail=last_row,
+                volume_col=volume_col_used, peers=peer_samples, rvol_basis=rvol_basis,
+                ema20_raw=ema20_raw, macd_raw=macd_raw,
+            )
+        except Exception as exc:
+            logger.debug("[USIntraday] Pullback evidence unavailable: %s", exc)
 
     # Effective latest price across sessions (post > regular > pre > prev_close)
     if not post_df.empty:
@@ -1051,7 +1172,9 @@ def fetch_us_extended_snapshot(
             if has_alpaca_credentials():
                 alpaca_df = fetch_alpaca_5m_bars(stock_code)
                 if alpaca_df is not None and not alpaca_df.empty:
-                    alpaca_parsed = analyze_us_intraday_bars(alpaca_df, prev_regular_close=prev_close, now_et=now_et)
+                    alpaca_parsed = analyze_us_intraday_bars(
+                        alpaca_df, prev_regular_close=prev_close, now_et=now_et, source="alpaca_iex",
+                    )
                     if alpaca_parsed.get("status") == "ok":
                         alpaca_parsed["symbol"] = yf_symbol
                         alpaca_parsed["source"] = "alpaca_iex"
@@ -1074,7 +1197,9 @@ def fetch_us_extended_snapshot(
                 prepost=True,
                 auto_adjust=False,
             )
-            parsed = analyze_us_intraday_bars(df_5m, prev_regular_close=prev_close, now_et=now_et)
+            parsed = analyze_us_intraday_bars(
+                df_5m, prev_regular_close=prev_close, now_et=now_et, source="yfinance",
+            )
             if parsed.get("status") == "ok":
                 parsed["symbol"] = yf_symbol
                 parsed["source"] = "yfinance"
@@ -1127,6 +1252,11 @@ def fetch_us_extended_snapshot(
 
     if result.get("status") != "ok" and now_ts < _YF_COOLDOWN_UNTIL and cached:
         return dict(cached[1])
+
+    # A premarket merge can change the snapshot label. Per-row regular feeds stay untouched.
+    evidence = result.get("pullback_evidence")
+    if isinstance(evidence, dict):
+        evidence["source"] = result.get("source")
 
     with _EXTENDED_CACHE_LOCK:
         _EXTENDED_CACHE[yf_symbol] = (now_ts, dict(result))

@@ -636,6 +636,8 @@ The backtesting module automatically validates historical AI analysis records ag
 
 `ANALYSIS_PROMPT_VERSION` (default `v1`), `DECISION_ENGINE` (default `legacy`) and `ANALYSIS_CALIBRATION_APPLY_ENABLED` (default `false`) are independent switches and all keep the old behaviour by default; the new decision layer's result is stored in `dashboard.decision_v2` as a shadow. The A/B/C/D offline comparison (`python -m src.services.decision_experiment_service`) and the minute-level backtest of intraday alerts (`python -m src.services.intraday_signal_backtest`, using 5m bars archived under `INTRADAY_BAR_ARCHIVE_DIR`) are described in [decision-experiments.md](decision-experiments.md) (Chinese).
 
+**Review US intraday pullbacks** with two read-only commands. Run `python -m src.services.signal_ledger_report --since 2026-06-01` to check [alerts and delivery](signal-ledger.md#7-只读查询). Run `python -m src.services.intraday_signal_backtest --since 2026-06-01 --format json` for event evidence, per-source checks and `summary._pullback_shadow`. Replace the date with the first trading day of interest. Shadow stages are recorded for comparison only. Live trading rules and alert delivery stay unchanged. No configuration change is needed. See [stages, sample counts and archive checks](decision-experiments.md#61-查询回踩影子对照) (in Chinese).
+
 ### Operation Advice Mapping
 
 | Operation Advice | Position | Expected Direction | Direction Check (`direction_correct`) |

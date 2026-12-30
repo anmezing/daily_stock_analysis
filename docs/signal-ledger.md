@@ -4,7 +4,7 @@
 >
 > **行号说明**：本文中的 `文件:行号` 是设计时的位置，实现后已整体后移；以文中给出的函数名为准（如 `_build_event`、`check_once`、`_check_afterhours_shocks`、`on_position_changed`、`_build_emergency_diagnosis`）。`_build_emergency_diagnosis` 实际对 `meta["ai_fallback"]` 无条件写入 `not bool(ai_advice)`。
 >
-> **怎么用**：服务器上 `docker exec stock-analyzer python -m src.services.signal_ledger_report --since 2026-12-26`（只读；`--symbol`、`--days`、`--format csv`、`--sample 3`、`--output 文件` 可选）。关闭记录：`.env` 中 `SIGNAL_LEDGER_ENABLED=false`（热加载）。
+> **查一次回踩**　先用 [§7 的只读命令](#7-只读查询)核对发送结果，再看 [§4.3 的事件字段](#43-盘中回踩事件)与[分钟回测的逐源核验和分母](decision-experiments.md#61-查询回踩影子对照)。只需已有账本和归档，无需更改配置。
 
 ## 1. 目标与边界
 
@@ -13,7 +13,7 @@
 **硬约束**
 
 1. 只记录、不交易：不调用券商接口，不改持仓。
-2. 不改变任何判断逻辑。允许的改动只有：给事件 dict 与盯盘计划 dict 追加**被动字段**（任何判断都不读取）。
+2. 账本字段不参与实盘判断。回踩影子只在原规则生成事件后记录，供离线对照。
 3. 不新增网络请求、定时任务或线程。后续走势只读已有的 `stock_daily` 与 `backtest_results`。
 4. 写入失败不影响主流程：每只股票的提醒发送完、在 `_SENTINEL_LOCK` 之外立即写入该股票的记录（经 `DatabaseManager._run_write_transaction`，沿用其 SQLite 锁冲突重试）；整轮共享一个"数据库失败"标志，首次数据库异常后本轮不再尝试，并用 warning 列出本轮跳过的条数与股票/类型；单条记录的序列化错误只跳过该条。账本相关的深拷贝、字段附加、写库全部在账本自己的 try/except 内，任何失败只放弃记录，提醒照发。
 5. 只记事实，不下结论：不新增胜率等统计；现有回测（`backtest_results`）结论原样展示并注明来源与口径。
@@ -125,6 +125,45 @@
 
 `check_once` 路径的事件另含 §4.1 第 3 条的 `reg_high` 等快照字段。
 
+### 4.3 盘中回踩事件
+
+只覆盖哨兵已生成的 `kind=pullback_buy`。可执行提醒保留 `actionable=true` 和 `entry_buy` 按钮，是否送达另看回执。盈亏比未通过的候选为 `sub_kind=rejected_reward_risk`、`record_only=true`、`actionable=false`，仅记录，无消息、无按钮。未生成事件的轮询、被去重的机会和其他类型提醒不进入回踩样本。
+
+**Telegram 文案** 将“观察”与“现行规则”分开。支撑区内和回踩后高于区间上沿分别描述。原形态码 `solid_bull` 没有实体长度下限，显示为“5m 阳线”，有数据时附实体占全幅比例。`converging_up` 显示为“负柱收缩（尚未金叉）”。按可用数据写明现价与 VWAP、5 分钟 EMA20 的关系，分别列同刻量比和单棒量比。单棒量比缺失会标明，数值不参与现行回踩放行。实盘买卖条件、阈值、去重、推送频率和按钮不变，影子阶段不随消息推送。
+
+**先看原判定**。`sentinel_alert_log.details_json` 中的 `decision_type` 是盯盘计划的决策类型，`setup` 是形态路径，`pullback_path` 标明实际分支。以下只解释分支差别，区间、形态、风险、禁买和盈亏比等检查仍按原规则执行。
+
+| `setup` | `pullback_path` | 分支含义 |
+| --- | --- | --- |
+| `support_stabilized` | `support_standard` | 支撑区内，非 `hold` 计划跳过观望专用转强检查，未统一要求现价不低于 VWAP |
+| 同上 | `hold_macd_anchor` | 观望计划，MACD 转好且现价不低于 VWAP 或 EMA20，若同时符合缩量分支优先记此项 |
+| 同上 | `hold_macd_low_volume_turn` | 观望计划，MACD 转好，同刻量比若已知须 ≤ 1.35。MACD 为金叉或多头时通过此项，否则还须为阳线且收盘位置 ≥ 0.60（位置缺失时只检查阳线） |
+| 同上 | `hold_anchor_rvol_no_macd` | 观望计划缺 MACD，要求现价不低于 VWAP 或 EMA20，且同刻量比 ≥ 1 |
+| `dip_reclaim` | `dip_reclaim` | 测试支撑后回到区间上沿以上，要求现价不低于 VWAP，EMA20 已知时也不得低于它 |
+
+MACD 转好包括 `golden_cross`、`bullish`、`converging_up`。对照时一并查看 `pullback_low`、`pullback_high`、`shown_stop`、`shown_target`、`reward_risk` 和落选候选的 `min_reward_risk`。原判定与 `pullback_shadow.stage` 可不同。
+
+### 4.4 快照与跨收线
+
+`details_json.pullback_evidence` 为版本 1 的快照，按原始取值记录，缺项可为 `null`。下表中的时间均按美东交易日理解。
+
+| 字段 | 核对方法 |
+| --- | --- |
+| `session_date`、`asof_et`、`source` | 交易日、解析时判断收线的截止时间、整份快照来源。缓存或合并行情时，快照标签无法说明每根 K 线的来源 |
+| `bar`、`prev_bar`、`prev2_bar`、`tail` | 最近可用已收形态根、前两根、报价尾根。各自含 `start_et`、`end_et`、`feed` 和 `open/high/low/close/volume`。缺根时不能按时间倒推。首根未收且没有已收根时，`bar.start_et` 为空 |
+| `bar.pattern`、`bullish_reversal`、`clv`、`body_ratio` | 形态码、看涨反转标记、收盘位置（收盘减最低再除以全幅）、实体占比（开收差绝对值除以全幅）。全幅为最高减最低 |
+| `volume` | 单棒量比 `ratio` 用形态根 `current` 除以当日此前最近 3–5 个同源正成交量 `peers` 的均值。按 `peer_starts_et`、`column` 和 `feed` 核实取样，少于 3 个参照无法计算 |
+| `indicators` | 尾根报价 `price`、`vwap`、`above_vwap` 可包含未收行情。5 分钟 EMA20 和 MACD 使用已收历史，记录 `ema20`、`ema20_raw`、`above_ema20`、`macd_state`、`macd_dif`、`macd_dea`、`macd_hist`、`macd_prev_hist` 及 `macd_raw` |
+| `indicators.rvol`、`rvol_basis` | 同刻量比用当日常规盘截至 `cutoff_et` 的累计量 `current` 除以历史同源同期累计量 `peers` 的均值，至少两个有效历史日。以实际成功计算的 `feed` 和截止时间为准 |
+
+两个量比都先限制在 0.05–25，再保留两位小数。Alpaca 同时刻可保留 SIP 的 OHLCV 和单独的 IEX 成交量。单棒取 `_iex_vol` 时应按该列复算，不能用 SIP 的 `Volume` 代替。单棒与同刻的来源和参照区间可能不同，不能从一个局部比值推断全市场缩量幅度。
+
+**非整五分钟尾根示例**　假设 `asof_et` 为 11:04:50，`tail.start_et=11:03` 且 `tail.partial=true`。解析器保留原始起点 11:03，计算区间时把分钟向下取整到 5 的倍数。该尾根属于 11:00–11:05，`tail.end_et=11:05`。若 11:04:59 完成判断，`partial_tail_crossed_close=false`。从 11:05:00 起即为 `true`，无需等到 11:08。跨界只加标记，仍保留原形态根和未收状态，不用后来收盘价重判。
+
+- `round_started_et`、`quote_fetched_et`、`decided_et` 分别为本轮启动、该股取价调用返回和判断完成时刻。返回时刻可能对应缓存。`quote_age_min` 按判断与尾根起点的时分相减，不能当作最后一笔成交的延迟。发送耗时另见 `dispatch_latency_s`。
+- 原本已收或尚未跨界时标记为假，未收状态未知或未收尾根缺有效起点时为 `null`。旧快照可取平铺的 `tail_bar_is_partial`、`regular_last_time_et` 标记跨界，不用这些字段补造影子证据。归档核验仍按已收形态根的精确起点匹配。
+- 采集异常可缺少整份证据。影子评估内部异常记 `unknown/evaluation_error`，哨兵调用失败或返回格式异常记 `unknown/shadow_error`（阶段与原因），保留原判断。旧事件不回填。以上字段均追加在已有 JSON 内，回退到此前代码时可保留账本与归档，无需迁表。
+
 ## 5. 前视偏差规则（D0 / D1 定义）
 
 只有日线时，D0 的最高/最低可能发生在提醒或分析之前。"D1"一律取"第一根 `date >` 参照日的日线"，不按日历推算。
@@ -149,20 +188,31 @@ D1 及以后：列开高低收；同一天同时满足"最高 ≥ 展示目标"�
 - 现有回测：按 `analysis_history_id` 关联 `backtest_results`，按 `engine_version` 与 `eval_window_days` 分行，原样显示 `start_price`（起点价）、`eval_status`、`direction_correct`、`stock_return_pct`，标"来源：系统现有回测，口径见 `BacktestService`"（盘前取信号价、盘后跳空取盘后价，部分情况按次日开盘入场）。
 - 提醒关联：`source_query_id` 在 `(query_id, code)` 上查不到时标"分析未入库"。
 
-## 7. 报表模块 `src/services/signal_ledger_report.py`
+## 7. 只读查询
 
-- 运行：`python -m src.services.signal_ledger_report --since 2026-12-26 [--until ...] [--symbol SPCX] [--days 5] [--format md|csv] [--sample 3]`；服务器上 `docker exec stock-analyzer python -m src.services.signal_ledger_report ...`。
+在仓库根目录运行，日期按美东交易日取闭区间。将示例日期和虚构代码 `DEMO` 换成已有记录的范围，省略 `--symbol DEMO` 可查全部标的。
+
+```bash
+python -m src.services.signal_ledger_report --since 2026-06-01 --until 2026-06-05 --symbol DEMO --days 3 --format md
+python -m src.services.signal_ledger_report --since 2026-06-01 --until 2026-06-05 --symbol DEMO --format csv
+```
+
+1. 先看报表头有无读取失败提示。Markdown 在“哨兵提醒”中列出记录编号、时间、价格、摘要、发送结果与日线事实。`--days` 控制后续交易日数（默认 5），`--sample` 从提醒与分析合并池随机抽样，`--output` 可另存报表。
+2. CSV 跳过开头的 `#` 说明行，筛 `type=alert`，看 `kind=pullback_buy` 或 `pullback_buy/rejected_reward_risk`，对照 `sent`、`shown_stop`、`shown_target`。报表按事件合并重试，保留首条摘要。`id` 是记录行号，与分钟回测的 `event_id` 含义不同。
+3. 账本报表不展开 `details_json`。用相同日期和标的运行[分钟回测 JSON 查询](decision-experiments.md#61-查询回踩影子对照)查看证据、分支与影子结果。若要查 `decision_type`、`quote_fetched_et`、`partial_tail_crossed_close` 等未投影字段，需按 `event_id` 只读核对原表各次尝试的 `details_json`。
+
+**重试时核对哪一行**　账本报表保留首条摘要，分钟回测按首次送达行取值。若首条失败而送达行详情为空，报表里首条的止损和目标不能用于送达行。回测也不沿用失败行的判断时点或发送耗时。即使有成功回执，仍可能缺价位且时点不确定，详见[重试示例](decision-experiments.md#61-查询回踩影子对照)。
+
 - 启动先 `setup_env()`，用 `create_engine` 建独立只读连接，**不**实例化 `DatabaseManager`（其初始化会执行 `create_all` 与迁移）：
   - SQLite：解析 `get_db_url()` 得到文件路径，构造 `sqlite:///file:<URL 编码的绝对路径>?mode=ro&uri=true`。
   - PostgreSQL：`create_engine(url, poolclass=NullPool).execution_options(postgresql_readonly=True)`，每个事务以 `BEGIN READ ONLY` 开始，**不**改会话默认值（避免在事务级连接池上把只读设置泄漏给主程序）；启动时执行 `SHOW transaction_read_only`，不为 `on` 则退出。
 - 代码匹配：各表代码先 `canonical_stock_code`。
 - 日线可信度提示（只提示，不修正）：每行显示 `data_source` 与 `updated_at`；声明 `stock_daily` 每次刷新会 upsert 近 220 天、历史 K 线可能被改写；Alpaca SIP 与 IEX 兜底都记为 `AlpacaFetcher` 无法区分；Alpaca 为拆股复权（`adjustment=split`）、yfinance 为分红复权（`auto_adjust=True`），提醒价为未复权价；复用 `BacktestService._has_suspicious_jump` 标疑似拆股窗口；盘中提醒若 D0 最高 < `reg_high` 或最低 > `reg_low`，标"日线口径不一致"。
 - 缺日线原因：当日尚未收盘（盘中不写当日日线，`pipeline.py:275-285`）；股票不在 `STOCK_LIST`（仅因持仓被监控的股票不刷新日线）；数据源失败。
-- `--sample N`：随机抽 N 条供人工核对。
 
 ## 8. 已知限制
 
-1. 只有日线，盘中提醒之后当日的先后顺序不可知（§5 已规避）。
+1. 账本报表只有日线，盘中提醒之后当日的先后顺序不可知（§5 已规避）。分钟回测另读已有归档。
 2. 日线口径与可改写性见 §7。
 3. `price` 是哨兵 5 分钟一轮的快照价，不是用户成交价。
 4. 上线前的历史提醒不回填。
@@ -175,6 +225,8 @@ D1 及以后：列开高低收；同一天同时满足"最高 ≥ 展示目标"�
 11. `record_only=true` 的候选没有推送原文（`message` 为空），报表标为“仅记录，未推送（候选）”。评估“过滤规则是否有效”时，应把这些候选与实际推送的同类提醒分组比较，而不是混在一起算胜率。
 
 ## 9. 测试
+
+回踩专项覆盖见 `tests/test_pullback_evidence.py`（行情和分源取样）、`tests/test_pullback_sentinel_integration.py`（原规则、文案、跨收线、候选和提醒入账）、`tests/test_pullback_shadow.py`（分层与缺证据）及 `tests/test_pullback_shadow_backtest.py`（逐源核对、分母和只读输出）。
 
 实际覆盖（`tests/test_signal_ledger.py`、`tests/test_signal_ledger_report.py`）：
 

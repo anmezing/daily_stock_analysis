@@ -3201,7 +3201,9 @@ class TestPositionTrackerSentinelAndTelegramClosedLoop(unittest.TestCase):
              patch.object(self.sentinel, "_dispatch_alert"):
             ev_reclaim = self.sentinel.check_once(force=True, now_et=datetime(2026, 12, 21, 10, 25, tzinfo=_NY_TZ))
         self.assertEqual([(e["symbol"], e["kind"]) for e in ev_reclaim], [("TSM", "pullback_buy")])
-        self.assertIn("夺回 VWAP 右侧转强", ev_reclaim[0]["message"])
+        self.assertIn("回踩后高于支撑区上沿（参考低点 $189.20）", ev_reclaim[0]["message"])
+        self.assertIn("不低于 VWAP $189.90", ev_reclaim[0]["message"])
+        self.assertEqual(ev_reclaim[0]["details"]["setup"], "dip_reclaim")
         self.assertIn("5m MACD 金叉转多", ev_reclaim[0]["message"])
 
         # 8d) Adversarial Repro 1: Partial-bar flash crash at 10:03 ET (tail_is_partial=True) MUST NOT fire

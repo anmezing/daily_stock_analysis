@@ -251,24 +251,86 @@ _PATTERN_5M_LABELS: Dict[str, str] = {
 }
 
 
-def _format_5m_tech_summary(snap: Dict[str, Any]) -> str:
+def _format_5m_tech_summary(snap: Dict[str, Any], *, pullback: bool = False) -> str:
     """Build a concise Telegram-safe (no underscores) 5m K-line + MACD + EMA20 summary."""
     parts: List[str] = []
     pat = str(snap.get("last_bar_pattern_5m") or "").strip()
     if pat in _PATTERN_5M_LABELS:
-        parts.append(_PATTERN_5M_LABELS[pat])
+        label = _PATTERN_5M_LABELS[pat]
+        if pullback:
+            # solid_bull 没有实体长度下限，直接展示本根实测比例。
+            label = {"solid_bull": "5m 阳线", "hammer": "5m 锤形线"}.get(pat, label)
+            evidence = snap.get("pullback_evidence")
+            bar = evidence.get("bar") if isinstance(evidence, dict) else None
+            body = _safe_float(bar.get("body_ratio")) if isinstance(bar, dict) else None
+            if body is not None and 0 <= body <= 1:
+                label += f"（实体占全幅 {body:.1%}）"
+        parts.append(label)
     macd_st = str(snap.get("macd_5m_state") or "").strip()
     if macd_st in _MACD_5M_LABELS:
-        parts.append(_MACD_5M_LABELS[macd_st])
+        if pullback and macd_st == "converging_up":
+            parts.append("5m MACD 负柱收缩（尚未金叉）")
+        else:
+            parts.append(_MACD_5M_LABELS[macd_st])
     ema20 = _safe_float(snap.get("ema20_5m"))
     if ema20 is not None:
         above_e = snap.get("above_ema20_5m")
-        e_prefix = "站上 " if above_e is True else ("受制 " if above_e is False else "")
+        upper, lower = ("不低于 ", "低于 ") if pullback else ("站上 ", "受制 ")
+        e_prefix = upper if above_e is True else (lower if above_e is False else "")
         parts.append(f"{e_prefix}5m EMA20 (${ema20:.2f})")
     bar_v = _safe_float(snap.get("last_bar_vol_ratio_5m"))
-    if bar_v is not None:
+    if pullback:
+        ratio = f"{bar_v:.2f}x（相对近期同源均量，不作买入条件）" if bar_v is not None else "缺失"
+        parts.append(f"单棒量比 {ratio}")
+    elif bar_v is not None:
         parts.append(f"近5m单棒量比 {bar_v:.2f}x")
     return " ｜ ".join(parts)
+
+
+def _pullback_audit(snap: Dict[str, Any], *, price: float, setup: str, path: str, decision: str) -> Dict[str, Any]:
+    """Record the live branch and an isolated experiment only after the live verdict."""
+    evidence = snap.get("pullback_evidence")
+    details = {
+        "setup": setup,
+        "pullback_path": path,
+        "decision_type": decision,
+        "pullback_evidence": signal_ledger.snapshot(evidence) if isinstance(evidence, dict) else None,
+    }
+    try:
+        from src.core.pullback_shadow import evaluate_pullback_shadow
+
+        shadow = evaluate_pullback_shadow(signal_ledger.snapshot(snap), price=price, setup=setup)
+        if not (
+            isinstance(shadow, dict) and shadow.get("version") == 1
+            and shadow.get("stage") in ("observe", "candidate", "confirmed", "unknown")
+            and isinstance(shadow.get("reasons"), list)
+            and all(isinstance(reason, str) for reason in shadow["reasons"])
+        ):
+            raise ValueError("Invalid pullback shadow result")
+        json.dumps(shadow, allow_nan=False)
+    except Exception:
+        logger.warning("[IntradaySentinel] 回踩影子评估不可用，保留原判断", exc_info=True)
+        shadow = {"version": 1, "stage": "unknown", "reasons": ["shadow_error"]}
+    details["pullback_shadow"] = shadow
+    return details
+
+
+def _partial_tail_crossed_close(snap: Dict[str, Any], decided_et: datetime) -> Optional[bool]:
+    """An originally partial tail is still in use at/after its 5m close. Never relabel it."""
+    evidence = snap.get("pullback_evidence")
+    tail = evidence.get("tail") if isinstance(evidence, dict) else None
+    if not isinstance(tail, dict):
+        tail = {}
+    partial = tail.get("partial", snap.get("tail_bar_is_partial"))
+    if partial is not True:
+        return False if partial is False else None
+    start = tail.get("start_et", snap.get("regular_last_time_et"))
+    if not isinstance(start, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", start):
+        return None
+    hour, minute = map(int, start.split(":"))
+    # The parser floors off-grid live ticks to their 5m bucket before testing completion.
+    bar_start = decided_et.replace(hour=hour, minute=minute // 5 * 5, second=0, microsecond=0)
+    return decided_et >= bar_start + timedelta(minutes=5)
 
 
 INTRADAY_EMERGENCY_SYSTEM_PROMPT = (
@@ -1546,7 +1608,7 @@ class IntradaySentinelService:
             # 行情时效按本组实际检查时刻计算，而不是轮次开始时刻
             check_et = current_et + timedelta(seconds=max(0.0, time.time() - round_start_ts))
             # Network fetches happen OUTSIDE _SENTINEL_LOCK so Telegram callbacks never stall
-            snapshots: Dict[str, Dict[str, Any]] = {}
+            snapshots: Dict[str, Tuple[Dict[str, Any], datetime]] = {}
             stale_quotes: List[Tuple[str, Dict[str, Any], str, Optional[int]]] = []
             entry_blocked: set = set()
             # 持仓股本轮没拿到可用行情（空结果 / 非当日 / 无价格）：单独提醒"持仓失联"，恢复后再提醒
@@ -1554,6 +1616,7 @@ class IntradaySentinelService:
             for sym in group:
                 held = sym in (live_positions or {})
                 snap = self.fetcher.get_us_extended_session(sym)
+                fetched_et = current_et + timedelta(seconds=max(0.0, time.time() - round_start_ts))
                 if not isinstance(snap, dict) or snap.get("status") != "ok" or not snap.get("has_regular"):
                     if held:
                         lost_held.append((sym, "未取到当日常规盘行情"))
@@ -1579,7 +1642,7 @@ class IntradaySentinelService:
                     if issue[0] == "stale":
                         continue
                     entry_blocked.add(sym)
-                snapshots[sym] = snap
+                snapshots[sym] = (snap, fetched_et)
 
             feed_event = None if group_index else self._track_held_quote_feed(
                 lost=lost_held,
@@ -1605,7 +1668,7 @@ class IntradaySentinelService:
             if not snapshots:
                 continue
 
-            for sym, snap in snapshots.items():
+            for sym, (snap, fetched_et) in snapshots.items():
                 price = float(snap["regular_price"])
                 pos = self.tracker.get_position(sym, current_price=price)
                 with _SENTINEL_LOCK:
@@ -1653,6 +1716,12 @@ class IntradaySentinelService:
                     # 前一组耗时跨过 5 分钟边界时，用轮次开始时刻会让回测拿到判断之前的开盘价。
                     # 推送耗时（dispatch_latency_s）从这个时刻起算，不会重复累加
                     decided_et = current_et + timedelta(seconds=max(0.0, time.time() - round_start_ts))
+                    for ev in events:
+                        if ev.get("kind") == "pullback_buy":
+                            ev.setdefault("details", {}).update({
+                                "quote_fetched_et": fetched_et.isoformat(timespec="seconds"),
+                                "partial_tail_crossed_close": _partial_tail_crossed_close(snap, decided_et),
+                            })
                     signal_ledger.annotate_events(
                         events,
                         trading_day=trading_day,
@@ -3252,6 +3321,7 @@ class IntradaySentinelService:
 
                 # B2. Support Pullback Stabilization (B2a) & Dip-Test VWAP/EMA20 Reclaim (B2b)
                 elif allow_pullback_entry and pb_low and pb_high:
+                    support_path = "support_standard"
                     if not watch.get("pullback_invalidated"):
                         # Ensure the completed confirmation candle itself actually formed near support (not $2 higher before a partial dump)
                         completed_bar_near_support = (
@@ -3291,11 +3361,13 @@ class IntradaySentinelService:
                                 )
                             )
                             hold_support_ok = bool(macd_inflecting_up and (reclaimed_fast_anchor or low_vol_exhaustion_turn))
+                            support_path = "hold_macd_anchor" if reclaimed_fast_anchor else "hold_macd_low_volume_turn"
                         else:
                             hold_support_ok = bool(
                                 (above_vwap is True or above_ema20_5m is True)
                                 and (rvol is not None and rvol >= 1.0)
                             )
+                            support_path = "hold_anchor_rvol_no_macd"
 
                         support_stabilized_entry = bool(
                             in_support_zone
@@ -3358,7 +3430,6 @@ class IntradaySentinelService:
                             details={"record_only": True, "reward_risk": pullback_rr, "shown_stop": pullback_stop,
                                      "shown_target": pullback_target, "actionable": False,
                                      "pullback_low": pb_low, "pullback_high": pb_high,
-                                     "setup": "dip_reclaim" if dip_reclaim_entry else "support_stabilized",
                                      "min_reward_risk": self._min_reward_risk(config)},
                             sub_kind="rejected_reward_risk",
                         )
@@ -3386,16 +3457,20 @@ class IntradaySentinelService:
                         size_line = f"\n• 建议仓位：{sizing['summary_text']}" if sizing.get("ready") else ""
                         reclaim_low_ref = tested_low if tested_low is not None else reg_low
                         setup_desc = (
-                            f"回踩测试支撑区（日内低点 ${reclaim_low_ref:.2f}）后夺回 VWAP 右侧转强"
+                            f"回踩后高于支撑区上沿（参考低点 ${reclaim_low_ref:.2f}）"
                             if (dip_reclaim_entry and reclaim_low_ref is not None)
-                            else f"回踩预设支撑区 *${pb_low:.2f}–${pb_high:.2f}* 出现5分钟企稳共振"
+                            else f"回踩预设支撑区 *${pb_low:.2f}–${pb_high:.2f}*"
                         )
+                        vwap_prefix = ""
+                        if vwap is not None:
+                            vwap_prefix = "不低于 " if above_vwap is True else ("低于 " if above_vwap is False else "")
+                        observation = _format_5m_tech_summary(snap, pullback=True)
                         msg = (
                             f"🟢 *【盘中回踩低吸触发】* {name} ({safe_sym})\n"
                             f"• 现价：*${price:.2f}*（{chg_text}）｜{setup_desc}\n"
-                            f"• 买卖力道：日内 VWAP {vwap_text}，同刻量比 {rvol_text}，{qqq_text}"
-                            f"{tech_line}\n"
-                            f"• 执行参考：可按低吸计划试仓；跌破 *${stop_ref:.2f}* 止损，目标位 *${tp_ref:.2f}*"
+                            f"• {vwap_prefix}VWAP {vwap_text}，同刻量比 {rvol_text}，{qqq_text}\n"
+                            f"• 观察：{observation}\n"
+                            f"• 现行规则：可按低吸计划试仓，跌破 *${stop_ref:.2f}* 止损，目标位 *${tp_ref:.2f}*"
                             f"（按现价含成本盈亏比 {pullback_rr:.2f}）"
                             f"{size_line}{sec_line}{macro_line}"
                         )
@@ -3408,7 +3483,6 @@ class IntradaySentinelService:
                                 "sizing_summary": sizing.get("summary_text") if sizing.get("ready") else None,
                                 "pullback_low": pb_low,
                                 "pullback_high": pb_high,
-                                "setup": "dip_reclaim" if dip_reclaim_entry else "support_stabilized",
                                 "actionable": True,
                             },
                         ))
@@ -3440,6 +3514,14 @@ class IntradaySentinelService:
                             sym, "knife_intercept", price, msg, buttons_mode="observe_only",
                             details={"pullback_low": pb_low, "pullback_high": pb_high},
                         ))
+
+                    for ev in events:
+                        if ev.get("kind") == "pullback_buy":
+                            ev["details"].update(_pullback_audit(
+                                snap, price=price, decision=decision_type,
+                                setup="dip_reclaim" if dip_reclaim_entry else "support_stabilized",
+                                path="dip_reclaim" if dip_reclaim_entry else support_path,
+                            ))
 
         # 入场类事件（触价、收线确认/未确认、回踩、落选候选）统一带上对照组元数据，回测按同一口径分组
         self._tag_entry_cohort(events, watch, session_day)

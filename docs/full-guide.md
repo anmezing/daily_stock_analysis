@@ -825,6 +825,8 @@ python main.py --debug
 
 `ANALYSIS_PROMPT_VERSION`（默认 `v1`）、`DECISION_ENGINE`（默认 `legacy`）与 `ANALYSIS_CALIBRATION_APPLY_ENABLED`（默认 `false`）三个开关相互独立，默认都保持旧行为；新决策层的结果写入 `dashboard.decision_v2` 作影子对照。A/B/C/D 离线对照（`python -m src.services.decision_experiment_service`）与盘中提醒的分钟级回测（`python -m src.services.intraday_signal_backtest`）的口径、指标和开启条件见 [决策层与离线对照](decision-experiments.md)。
 
+**美股盘中回踩复核**　先用 `python -m src.services.signal_ledger_report --since 2026-06-01` 查看[提醒与发送结果](signal-ledger.md#7-只读查询)，再用 `python -m src.services.intraday_signal_backtest --since 2026-06-01 --format json` 查看逐笔证据和 `summary._pullback_shadow`。两个命令只读，日期可替换。回踩影子只记录，不改变实盘条件或发送行为，无需修改配置。详见[阶段、分母和逐源核验](decision-experiments.md#61-查询回踩影子对照)。
+
 ### 成本、路径与基准
 
 每条回测记录同时保留：

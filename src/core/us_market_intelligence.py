@@ -579,14 +579,18 @@ def fetch_alpaca_5m_bars(
                 "Low": bar.get("l"),
                 "Close": bar.get("c"),
                 "Volume": bar.get("v", 0),
+                # Keep the legacy zero for metrics/archive, but distinguish an absent print in evidence.
+                "_volume_missing": bar.get("v") is None,
                 "_is_sip": True,
                 "_iex_vol": 0.0,
+                "_iex_vol_missing": True,
             }
         for ts, bar in zip(iex_idx, valid_iex):
             iex_v = float(bar.get("v", 0) or 0.0)
             if ts in by_ts:
                 # Keep SIP consolidated OHLCV, attach IEX venue volume for early-open apples-to-apples RVOL
                 by_ts[ts]["_iex_vol"] = iex_v
+                by_ts[ts]["_iex_vol_missing"] = bar.get("v") is None
             else:
                 by_ts[ts] = {
                     "Open": bar.get("o"),
@@ -594,8 +598,10 @@ def fetch_alpaca_5m_bars(
                     "Low": bar.get("l"),
                     "Close": bar.get("c"),
                     "Volume": bar.get("v", 0),
+                    "_volume_missing": bar.get("v") is None,
                     "_is_sip": False,
                     "_iex_vol": iex_v,
+                    "_iex_vol_missing": bar.get("v") is None,
                 }
 
         if not by_ts:
